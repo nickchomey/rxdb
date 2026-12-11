@@ -1108,4 +1108,70 @@ describe('flexsearch.test.ts', () => {
 
         await db.remove();
     });
+
+    it('$fts on a collection without FTS fields matches nothing', async () => {
+        const db = await createRxDatabase<Collections>({
+            name: randomToken(10),
+            storage: wrappedFlexSearchStorage({
+                storage: config.storage.getStorage()
+            }),
+            multiInstance: false
+        });
+        const collections = await db.addCollections({
+            humans: {
+                schema: schemas.human
+            }
+        });
+        await collections.humans.insert({
+            passportId: 'plain-1',
+            firstName: 'Alice',
+            lastName: 'Anderson',
+            age: 31
+        });
+
+        const docs = await collections.humans.find({
+            selector: { $fts: 'Ali' as never }
+        }).exec();
+        assert.strictEqual(docs.length, 0);
+
+        const docsWithFilter = await collections.humans.find({
+            selector: { $fts: 'Ali' as never, age: { $gt: 30 } }
+        }).exec();
+        assert.strictEqual(docsWithFilter.length, 0);
+
+        await db.remove();
+    });
+
+    it('throws an RxError for malformed $fts values', async () => {
+        const { db, collection } = await createDatabase({});
+        await collection.insert({
+            passportId: 'bad-1',
+            firstName: 'Alice',
+            lastName: 'Anderson',
+            age: 31
+        });
+
+        const malformedValues: unknown[] = [
+            42,
+            null,
+            { $eq: 42 },
+            { limit: 5 },
+            ['Ali']
+        ];
+        for (const malformed of malformedValues) {
+            let thrown: any;
+            try {
+                await collection.find({
+                    selector: { $fts: malformed as never }
+                }).exec();
+            } catch (err) {
+                thrown = err;
+            }
+            assert.ok(thrown, `expected $fts=${JSON.stringify(malformed)} to throw`);
+            assert.strictEqual(thrown.code, 'FTS1');
+            assert.strictEqual(thrown.rxdb, true);
+        }
+
+        await db.remove();
+    });
 });

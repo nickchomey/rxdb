@@ -1554,6 +1554,14 @@ export const ERROR_MESSAGES = {
         docs: 'https://rxdb.info/rx-storage.html'
     },
 
+    // plugins/flexsearch
+    FTS1: {
+        message: 'Invalid $fts selector value in a flexsearch plugin query',
+        cause: 'The $fts operator only accepts a string, an object with a string $eq property, or an options object with a string query property.',
+        fix: 'Use one of these shapes as the $fts value, for example $fts: "searchterm" or $fts: { query: "searchterm", limit: 10 }.',
+        docs: ''
+    },
+
     /**
      * Should never be thrown, use this for
      * null checks etc. so you do not have to increase the

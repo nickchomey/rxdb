@@ -4,6 +4,7 @@
  */
 
 import { flatClone } from '../utils/index.ts';
+import { newRxError } from '../../rx-error.ts';
 import type { MangoQuerySelector } from '../../types/index.d.ts';
 import type { RxPluginPrePrepareQueryArgs, RxPluginPrePrepareRxQueryArgs } from '../../types/rx-plugin.d.ts';
 import type { FlexSearchRuntimeState, FlexSearchSearchOptions } from './types.ts';
@@ -27,6 +28,7 @@ type RxQueryWithCollection = {
     collection: {
         database: { name: string };
         name: string;
+        schema: { primaryPath: string };
     };
 };
 
@@ -53,7 +55,8 @@ export function rewriteFtsSelector(args: RxPluginPrePrepareQueryArgs): void {
     const rewritten = buildRewrittenSelector(
         args.mangoQuery.selector as FlexSearchSelector,
         collection.database.name,
-        collection.name
+        collection.name,
+        collection.schema.primaryPath
     );
     if (!rewritten) {
         return;
@@ -82,7 +85,8 @@ export function rewriteFtsQueryObject(args: RxPluginPrePrepareRxQueryArgs): void
     const rewritten = buildRewrittenSelector(
         selector,
         collection.database.name,
-        collection.name
+        collection.name,
+        collection.schema.primaryPath
     );
     if (rewritten) {
         (queryObj as { selector: unknown }).selector = rewritten;
@@ -92,60 +96,73 @@ export function rewriteFtsQueryObject(args: RxPluginPrePrepareRxQueryArgs): void
 function buildRewrittenSelector(
     selector: FlexSearchSelector,
     databaseName: string,
-    collectionName: string
+    collectionName: string,
+    collectionPrimaryPath: string
 ): MangoQuerySelector<Record<string, unknown>> | undefined {
+    if (!Object.prototype.hasOwnProperty.call(selector, '$fts')) {
+        return undefined;
+    }
     const rewriteStart = performance.now();
-    const ftsValue = selector?.$fts;
+    const ftsValue = selector.$fts;
 
     // Normalize $fts value to string or FlexSearchSearchOptions:
     //   $fts: "term"           → search("term")
     //   $fts: { $eq: "term" }  → search("term") (legacy RxDB equality form)
-    //   $fts: { ... }          → search(options) — options.query carries the search term
+    //   $fts: { query: "term", … } → search(options) — options.query carries the search term
+    // Anything else is a malformed selector and must not silently pass through.
     let queryOrOptions: string | FlexSearchSearchOptions;
     if (typeof ftsValue === 'string') {
         queryOrOptions = ftsValue;
-    } else if (ftsValue && typeof ftsValue === 'object') {
+    } else if (ftsValue && typeof ftsValue === 'object' && !Array.isArray(ftsValue)) {
         const valueRecord = ftsValue as Record<string, unknown>;
-        queryOrOptions = typeof valueRecord.$eq === 'string'
-            ? valueRecord.$eq
-            : ftsValue as FlexSearchSearchOptions;
+        if (Object.prototype.hasOwnProperty.call(valueRecord, '$eq')) {
+            if (typeof valueRecord.$eq !== 'string') {
+                throw newRxError('FTS1', { ftsValue: ftsValue as any });
+            }
+            queryOrOptions = valueRecord.$eq;
+        } else if (typeof valueRecord.query === 'string') {
+            queryOrOptions = ftsValue as FlexSearchSearchOptions;
+        } else {
+            throw newRxError('FTS1', { ftsValue: ftsValue as any });
+        }
     } else {
-        return;
+        throw newRxError('FTS1', { ftsValue: ftsValue as any });
     }
 
     const state = getFlexSearchState(
         databaseName,
         collectionName
     );
-    if (!state) {
-        // Collection doesn't have FTS enabled, remove $fts and pass through
-        const passThroughSelector = flatClone(selector);
-        delete passThroughSelector.$fts;
-        return passThroughSelector as MangoQuerySelector<Record<string, unknown>>;
-    }
+    const primaryPath = state ? state.primaryPath : collectionPrimaryPath;
 
-    const searchStart = performance.now();
-    const matchingIds = searchFlexIds(state, queryOrOptions);
-    const searchDuration = performance.now() - searchStart;
-    console.log(`[FlexSearch] Query hook search: ${matchingIds.length} IDs found in ${searchDuration.toFixed(2)}ms`);
+    // Without FTS state the collection has no index, so $fts can never
+    // match: rewrite to an empty primary-key $in instead of dropping
+    // the $fts condition and returning unrelated documents.
+    let matchingIds: string[] = [];
+    if (state) {
+        const searchStart = performance.now();
+        matchingIds = searchFlexIds(state, queryOrOptions);
+        const searchDuration = performance.now() - searchStart;
+        console.log(`[FlexSearch] Query hook search: ${matchingIds.length} IDs found in ${searchDuration.toFixed(2)}ms`);
+    }
     const baseSelector = flatClone(selector);
     delete baseSelector.$fts;
 
     const idSelector: MangoQuerySelector<Record<string, unknown>> = {
-        [state.primaryPath]: {
+        [primaryPath]: {
             $in: matchingIds
         }
     };
 
     // Handle case where selector already has primary key constraint
-    if (Object.prototype.hasOwnProperty.call(baseSelector, state.primaryPath)) {
-        const primarySelector = baseSelector[state.primaryPath];
-        delete baseSelector[state.primaryPath];
+    if (Object.prototype.hasOwnProperty.call(baseSelector, primaryPath)) {
+        const primarySelector = baseSelector[primaryPath];
+        delete baseSelector[primaryPath];
         return {
             $and: [
                 baseSelector,
                 {
-                    [state.primaryPath]: primarySelector
+                    [primaryPath]: primarySelector
                 },
                 idSelector
             ]
