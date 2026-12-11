@@ -128,20 +128,24 @@ export function wrappedFlexSearchStorage<Internals, InstanceCreationOptions>(
                 collectionName: params.collectionName,
                 debug,
                 metaStorage,
+                // Replaced synchronously below, before the state is
+                // observable to any awaiter outside this tick.
+                ready: Promise.resolve(),
                 schemaHash: computeSchemaHash(params.schema),
                 metaDocumentId: FLEXSEARCH_META_DOC_ID
             };
 
             setFlexSearchState(params.databaseName, params.collectionName, state);
 
-            // Initialize from persisted snapshot or rebuild
-            state.initPromise = initializeIndexState(
+            // Initialize from persisted snapshot or rebuild through the
+            // write queue, so write catch-ups enqueued after this point
+            // run only after initialization has completed. `ready` is
+            // retained for the state's lifetime and can always be awaited.
+            state.ready = enqueueStateWork(state, () => initializeIndexState(
                 state,
                 instance,
                 params.databaseInstanceToken
-            ).finally(() => {
-                state.initPromise = undefined;
-            });
+            ));
 
             // Keep index in sync after writes by catching up from the last checkpoint.
             const originalInstanceBulkWrite = instance.bulkWrite.bind(instance);

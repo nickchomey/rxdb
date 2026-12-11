@@ -112,8 +112,8 @@ async function getDatabase(): Promise<WikiDatabase> {
             });
 
             const state = getFlexSearchState(db.name, 'items');
-            if (state?.initPromise) {
-                void state.initPromise.then(() => {
+            if (state) {
+                void state.ready.then(() => {
                     void updateStatus();
                 });
             }
@@ -146,9 +146,7 @@ async function updateStatus() {
     const docs = await state.metaStorage.findDocumentsById(['index-state'], false);
     const meta = docs[0] as FlexSearchMetaDocumentData | undefined;
     if (!meta?.serialized || meta.serialized.length === 0) {
-        snapshotStatus.textContent = state.initPromise
-            ? 'Initializing snapshot...'
-            : 'No persisted snapshot yet';
+        snapshotStatus.textContent = 'No persisted snapshot yet';
         return;
     }
 
@@ -158,7 +156,7 @@ async function updateStatus() {
 async function waitUntilIndexed(probeTerm: string) {
     const db = await getDatabase();
 
-    // Don't wait for initPromise here - it creates a deadlock!
+    // Don't wait for state.ready here!
     // This function is called during initial indexing, so init is already in progress.
 
     for (let i = 0; i < 80; i++) {

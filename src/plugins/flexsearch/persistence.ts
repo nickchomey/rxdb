@@ -189,12 +189,20 @@ async function readMetaDocument(
     if (!state.metaStorage) {
         return undefined;
     }
-    const docs = await state.metaStorage.findDocumentsById([state.metaDocumentId], false);
-    const doc = docs[0] as FlexSearchMetaDocumentData | undefined;
-    if (!doc || doc._deleted) {
+    try {
+        const docs = await state.metaStorage.findDocumentsById([state.metaDocumentId], false);
+        const doc = docs[0] as FlexSearchMetaDocumentData | undefined;
+        if (!doc || doc._deleted) {
+            return undefined;
+        }
+        return doc;
+    } catch (error) {
+        // A failed meta read must not reject initialization: the caller
+        // treats an undefined meta document as "no snapshot" and rebuilds
+        // the index from storage instead.
+        logDebug(state, 'Reading meta document failed, falling back to full rebuild');
         return undefined;
     }
-    return doc;
 }
 
 /**

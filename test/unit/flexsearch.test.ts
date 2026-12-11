@@ -1005,4 +1005,107 @@ describe('flexsearch.test.ts', () => {
 
         await db.remove();
     });
+
+    it('returns complete query results after ready when queried during init', async () => {
+        const name = randomToken(10);
+        const first = await createDatabase({ name });
+        await first.collection.bulkInsert(
+            Array.from({ length: 30 }, (_, i) => ({
+                passportId: `init-${i}`,
+                firstName: 'InitDoc',
+                lastName: 'Count',
+                age: 20 + i
+            }))
+        );
+        await first.db.close();
+
+        const second = await createDatabase({ name });
+        const state = getFlexSearchState(second.db.name, 'humans');
+        assert.ok(state);
+        assert.ok(state.ready, 'state.ready must exist while initialization is in progress');
+        const duringInit = second.collection.find({
+            selector: { $fts: 'InitDoc' as never }
+        }).exec();
+        await state.ready;
+        const docsDuringInit = await duringInit;
+        assert.strictEqual(docsDuringInit.length, 30);
+
+        await second.db.remove();
+    });
+
+    it('indexes writes made during initialization', async () => {
+        const { db, collection } = await createDatabase({});
+        const state = getFlexSearchState(db.name, 'humans');
+        assert.ok(state);
+        assert.ok(state.ready, 'state.ready must exist while initialization is in progress');
+
+        await collection.insert({
+            passportId: 'w1',
+            firstName: 'DuringInit',
+            lastName: 'Write',
+            age: 33
+        });
+        await state.ready;
+
+        await AsyncTestUtil.waitUntil(async () => {
+            const docs = await collection.find({
+                selector: { $fts: 'DuringInit' as never }
+            }).exec();
+            return docs.length === 1;
+        });
+        const docs = await collection.find({
+            selector: { $fts: 'DuringInit' as never }
+        }).exec();
+        assert.strictEqual(docs.length, 1);
+        assert.strictEqual(docs[0].passportId, 'w1');
+
+        await db.remove();
+    });
+
+    it('rebuilds when reading the meta document fails during init', async () => {
+        const name = randomToken(10);
+        const first = await createDatabase({ name });
+        await first.collection.insert({
+            passportId: 'm1',
+            firstName: 'MetaFail',
+            lastName: 'Rebuild',
+            age: 41
+        });
+        await first.db.close();
+
+        const baseStorage = config.storage.getStorage();
+        const failingMetaStorage = Object.assign({}, baseStorage, {
+            createStorageInstance: async (params: any) => {
+                const instance = await baseStorage.createStorageInstance(params);
+                if (params.collectionName.startsWith('_rxdb_flexsearch_meta_')) {
+                    (instance as any).findDocumentsById = async () => {
+                        throw new Error('simulated meta read failure');
+                    };
+                }
+                return instance;
+            }
+        });
+        const db = await createRxDatabase<Collections>({
+            name,
+            storage: wrappedFlexSearchStorage({ storage: failingMetaStorage as never }),
+            multiInstance: false
+        });
+        const collections = await db.addCollections({
+            humans: {
+                schema: getSchemaWithFts(['firstName'])
+            }
+        });
+        const state = getFlexSearchState(db.name, 'humans');
+        assert.ok(state);
+        assert.ok(state.ready, 'state.ready must exist while initialization is in progress');
+        await state.ready;
+
+        const docs = await collections.humans.find({
+            selector: { $fts: 'MetaFail' as never }
+        }).exec();
+        assert.strictEqual(docs.length, 1);
+        assert.strictEqual(docs[0].passportId, 'm1');
+
+        await db.remove();
+    });
 });

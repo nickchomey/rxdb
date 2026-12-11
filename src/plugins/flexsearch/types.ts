@@ -152,7 +152,14 @@ export type FlexSearchRuntimeState = {
     collectionName: string;
     debug?: boolean;
     changeStreamSubscription?: Subscription;
-    initPromise?: Promise<void>;
+    /**
+     * Resolves when index initialization (snapshot restore or rebuild,
+     * including catch-up) has completed. Initialization runs through
+     * the same write queue as write catch-ups, so awaiting `ready`
+     * also guarantees all writes made during initialization are indexed.
+     * Never cleared, so it can be awaited at any time after creation.
+     */
+    ready: Promise<void>;
     checkpoint?: RxStorageDefaultCheckpoint;
     writeQueue?: Promise<void>;
     metaStorage?: FlexSearchMetaStorageInstance;
