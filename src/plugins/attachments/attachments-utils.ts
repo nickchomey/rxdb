@@ -38,21 +38,24 @@ export async function fillWriteDataForAttachmentsChange<RxDocType>(
     originalDocument?: WithDeletedAndAttachments<RxDocType>
 ): Promise<WithDeletedAndAttachments<RxDocType>> {
 
-    if (
-        !newDocument._attachments ||
-        (
-            originalDocument &&
-            !originalDocument._attachments
-        )
-    ) {
+    /**
+     * The originalDocument can miss the _attachments field
+     * when the replication handler returns documents without it.
+     * It is then handled like a document without attachments.
+     */
+    if (!newDocument._attachments) {
         throw newRxError('AT4', {
             document: newDocument
         });
     }
 
+    if (newDocument._deleted) {
+        return newDocument;
+    }
+
     const docId: string = (newDocument as any)[primaryPath];
     const originalAttachmentsIds = new Set(
-        originalDocument && originalDocument._attachments
+        originalDocument && originalDocument._attachments && !originalDocument._deleted
             ? Object.keys(originalDocument._attachments)
             : []
     );

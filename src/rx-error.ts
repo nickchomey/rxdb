@@ -116,7 +116,8 @@ export function getErrorUrl(code: RxErrorKey) {
 }
 
 export function errorUrlHint(code: RxErrorKey) {
-    return '\nFind out more about this error here: ' + getErrorUrl(code) + ' \n';
+    return '\nFind out more about this error here: ' + getErrorUrl(code) + ' \n' +
+        'Still stuck? Ask in the RxDB Discord: https://rxdb.info/chat \n';
 }
 
 export function newRxError(
@@ -162,8 +163,7 @@ export function isBulkWriteConflictError<RxDocType>(
 
 const STORAGE_WRITE_ERROR_CODE_TO_MESSAGE: { [k: number]: string; } = {
     409: 'document write conflict',
-    422: 'schema validation error',
-    510: 'attachment data missing'
+    422: 'schema validation error'
 };
 
 export function rxStorageWriteErrorToRxError(err: RxStorageWriteError<any>): RxError {

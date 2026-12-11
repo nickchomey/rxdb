@@ -1,11 +1,12 @@
 import assert from 'assert';
-import { wait, waitUntil } from 'async-test-util';
+import { assertThrows, wait, waitUntil } from 'async-test-util';
 
-import config, { describeParallel } from './config.ts';
+import config from './config.ts';
 import {
     schemaObjects,
     schemas,
     isFastMode,
+    isNode,
     HumanDocumentType
 } from '../../plugins/test-utils/index.mjs';
 import {
@@ -15,17 +16,24 @@ import {
     RxCollection,
     RxJsonSchema,
     ensureNotFalsy,
-    removeRxDatabase
+    removeRxDatabase,
+    RxStorage
 } from '../../plugins/core/index.mjs';
 
 import { replicateRxCollection } from '../../plugins/replication/index.mjs';
 
 import { RxDBCleanupPlugin } from '../../plugins/cleanup/index.mjs';
 import { wrappedValidateAjvStorage } from '../../plugins/validate-ajv/index.mjs';
+import {
+    getRxStorageLocalstorage,
+    getLocalStorageMock
+} from '../../plugins/storage-localstorage/index.mjs';
 import { DEFAULT_CLEANUP_POLICY } from '../../plugins/cleanup/index.mjs';
+import { RxDBStatePlugin } from '../../plugins/state/index.mjs';
 addRxPlugin(RxDBCleanupPlugin);
+addRxPlugin(RxDBStatePlugin);
 
-describeParallel('cleanup.test.js', () => {
+describe('cleanup.test.js', () => {
     describe('basics', () => {
         it('should clean up the deleted documents', async () => {
             const db = await createRxDatabase({
@@ -93,6 +101,71 @@ describeParallel('cleanup.test.js', () => {
 
             await db.close();
         });
+        it('should release closed collections of an instance that is not the leader', async function () {
+            const gc = global.gc;
+            if (
+                !gc ||
+                !config.storage.hasMultiInstance ||
+                config.storage.name.includes('random-delay')
+            ) {
+                return;
+            }
+            this.timeout(60 * 1000);
+            const name = randomToken(10);
+            const storage = config.storage.getStorage();
+            const cleanupPolicy = {
+                minimumCollectionAge: 0
+            };
+            const leaderDb = await createRxDatabase({
+                name,
+                storage,
+                ignoreDuplicate: true,
+                cleanupPolicy
+            });
+            await leaderDb.waitForLeadership();
+            const otherDb = await createRxDatabase({
+                name,
+                storage,
+                ignoreDuplicate: true,
+                cleanupPolicy
+            });
+            assert.strictEqual(otherDb.isLeader(), false);
+
+            /**
+             * The collection is created and closed in its own function scope
+             * so that only the WeakRef points to it afterwards.
+             */
+            async function addAndCloseCollection(collectionName: string): Promise<WeakRef<object>> {
+                const cols = await otherDb.addCollections({
+                    [collectionName]: {
+                        schema: schemas.human
+                    }
+                });
+                const collection = cols[collectionName];
+                const ref = new WeakRef(collection);
+                await wait(50);
+                await collection.close();
+                return ref;
+            }
+            const weakRefs: WeakRef<object>[] = [];
+            for (let i = 0; i < 3; i++) {
+                weakRefs.push(await addAndCloseCollection('humans' + i));
+            }
+
+            const intervalId = setInterval(() => gc(), 100);
+            try {
+                await waitUntil(
+                    () => weakRefs.every(ref => !ref.deref()),
+                    10 * 1000,
+                    100
+                );
+            } finally {
+                clearInterval(intervalId);
+            }
+
+            await otherDb.close();
+            await leaderDb.close();
+        });
     });
     describe('cleanup and replication', () => {
         if (!config.storage.hasReplication) {
@@ -146,6 +219,50 @@ describeParallel('cleanup.test.js', () => {
             assert.ok(deletedDocInStorage[0]);
 
             await replicationState.cancel();
+            await db.remove();
+        });
+        it('cleanup() must resolve when a replication is canceled before its first sync', async () => {
+            const db = await createRxDatabase({
+                name: randomToken(10),
+                storage: config.storage.getStorage()
+            });
+            const cols = await db.addCollections({
+                humans: {
+                    schema: schemas.human
+                }
+            });
+            const collection: RxCollection<HumanDocumentType> = cols.humans;
+
+            let pullCalled: () => void = () => { };
+            const pullCalledPromise = new Promise<void>(res => pullCalled = res);
+            const replicationState = replicateRxCollection<HumanDocumentType, any>({
+                collection,
+                replicationIdentifier: 'my-rep-canceled',
+                deletedField: '_deleted',
+                retryTime: 10,
+                waitForLeadership: false,
+                pull: {
+                    handler() {
+                        pullCalled();
+                        return Promise.reject(new Error('offline'));
+                    }
+                },
+                live: true
+            });
+            await pullCalledPromise;
+
+            const doc = await collection.insert(schemaObjects.humanData());
+            await doc.remove();
+
+            const cleanupPromise = collection.cleanup(0);
+            await replicationState.cancel();
+
+            const result = await Promise.race([
+                cleanupPromise,
+                wait(isFastMode() ? 2000 : 5000).then(() => 'timeout')
+            ]);
+            assert.strictEqual(result, true);
+
             await db.remove();
         });
         /**
@@ -205,6 +322,218 @@ describeParallel('cleanup.test.js', () => {
         });
     });
     describe('issues', () => {
+        it('#8948 must find a document that was re-inserted after the cleanup purged its tombstone', async () => {
+            const db = await createRxDatabase({
+                name: randomToken(10),
+                storage: config.storage.getStorage(),
+                eventReduce: true
+            });
+            const cols = await db.addCollections({
+                humans: {
+                    schema: schemas.human
+                }
+            });
+            const collection: RxCollection<HumanDocumentType> = cols.humans;
+
+            const docData = schemaObjects.humanData('foobar');
+            await collection.insert(docData);
+            const doc = await collection.findOne(docData.passportId).exec(true);
+            await doc.remove();
+            await collection.cleanup(0);
+
+            // the cleanup purged the tombstone, so this write starts a new revision chain
+            await collection.insert(docData);
+
+            const byId = await collection.findOne(docData.passportId).exec();
+            assert.ok(byId, 'findOne() by primary key must return the re-inserted document');
+
+            const bySelector = await collection.find({
+                selector: { passportId: docData.passportId }
+            }).exec();
+            assert.strictEqual(bySelector.length, 1);
+
+            const latest = collection._docCache.getLatestDocumentDataIfExists(docData.passportId);
+            assert.strictEqual(ensureNotFalsy(latest)._deleted, false);
+
+            await db.close();
+        });
+        /**
+         * Runs on the storage of the test config and on the localStorage storage,
+         * because the localStorage storage has its own cleanup index.
+         */
+        const tombstoneBulkStorages: { name: string; getStorage: () => RxStorage<any, any>; }[] = [
+            {
+                name: config.storage.name,
+                getStorage: () => config.storage.getStorage()
+            },
+            {
+                name: 'localstorage with mock',
+                getStorage: () => wrappedValidateAjvStorage({
+                    storage: getRxStorageLocalstorage({ localStorage: getLocalStorageMock() })
+                })
+            }
+        ];
+        tombstoneBulkStorages.forEach(testStorage => it('must not purge a re-inserted document when its tombstone was written in the same bulk write as other tombstones (' + testStorage.name + ')', async () => {
+            const db = await createRxDatabase({
+                name: randomToken(10),
+                storage: testStorage.getStorage()
+            });
+            const cols = await db.addCollections({
+                humans: {
+                    schema: schemas.human
+                }
+            });
+            const collection: RxCollection<HumanDocumentType> = cols.humans;
+
+            const ids = ['a', 'b', 'c', 'd'];
+            const docsData = ids.map(id => schemaObjects.humanData(id));
+            await collection.bulkInsert(docsData);
+
+            // one bulk write, so all tombstones share the same _meta.lwt
+            const removeResult = await collection.bulkRemove(ids);
+            assert.strictEqual(removeResult.success.length, ids.length);
+            assert.strictEqual(removeResult.error.length, 0);
+
+            await collection.insert(docsData[0]);
+            await collection.cleanup(0);
+
+            const byId = await collection.findOne('a').exec();
+            assert.ok(byId, 'findOne() must return the live document after the cleanup');
+            const all = await collection.find().exec();
+            assert.deepStrictEqual(all.map(d => d.passportId), ['a']);
+            const bySelector = await collection.find({
+                selector: { firstName: docsData[0].firstName }
+            }).exec();
+            assert.deepStrictEqual(bySelector.map(d => d.passportId), ['a']);
+
+            // a second run must not throw
+            await collection.cleanup(0);
+
+            // the purged tombstones must not block new writes and later cleanups
+            await collection.bulkInsert(docsData.slice(1));
+            await collection.bulkRemove(['a', 'c']);
+            await collection.cleanup(0);
+            const remaining = await collection.find({ sort: [{ passportId: 'asc' }] }).exec();
+            assert.deepStrictEqual(remaining.map(d => d.passportId), ['b', 'd']);
+
+            await db.close();
+        }));
+        it('must throw a CONFLICT when an outdated document instance writes to a document that was re-inserted after the cleanup', async () => {
+            const db = await createRxDatabase({
+                name: randomToken(10),
+                storage: config.storage.getStorage()
+            });
+            const cols = await db.addCollections({
+                humans: {
+                    schema: schemas.human
+                }
+            });
+            const collection: RxCollection<HumanDocumentType> = cols.humans;
+
+            const docData = schemaObjects.humanData('foobar');
+            docData.firstName = 'old';
+            const oldDoc = await collection.insert(docData);
+            await oldDoc.remove();
+            await collection.cleanup(0);
+
+            const newDoc = await collection.insert(Object.assign({}, docData, { firstName: 'new' }));
+            assert.strictEqual(newDoc.firstName, 'new');
+
+            await assertThrows(
+                () => oldDoc.patch({ age: 99 }),
+                'RxError',
+                'CONFLICT'
+            );
+
+            const stored = await collection.findOne(docData.passportId).exec(true);
+            assert.strictEqual(stored.firstName, 'new');
+            assert.strictEqual(stored.age, docData.age);
+
+            // writes on the current document instance still work
+            await stored.patch({ age: 50 });
+            const afterPatch = await collection.findOne(docData.passportId).exec(true);
+            assert.strictEqual(afterPatch.firstName, 'new');
+            assert.strictEqual(afterPatch.age, 50);
+
+            await db.close();
+        });
+        it('incremental writes of an outdated document instance and incrementalUpsert() must resolve when the document was re-inserted after the cleanup', async () => {
+            const db = await createRxDatabase({
+                name: randomToken(10),
+                storage: config.storage.getStorage()
+            });
+            const cols = await db.addCollections({
+                humans: {
+                    schema: schemas.human
+                }
+            });
+            const collection: RxCollection<HumanDocumentType> = cols.humans;
+            let preSaveCalls = 0;
+            collection.preSave(() => {
+                preSaveCalls++;
+                if (preSaveCalls > 50) {
+                    throw new Error('too many preSave calls: ' + preSaveCalls);
+                }
+            }, false);
+
+            const otherDoc = await collection.insert(schemaObjects.humanData('other'));
+            const docData = schemaObjects.humanData('foobar');
+            const firstDoc = await collection.insert(docData);
+            const oldDoc = await firstDoc.incrementalPatch({ age: 10 });
+            await oldDoc.incrementalPatch({ age: 20 });
+            await oldDoc.getLatest().remove();
+            await collection.cleanup(0);
+            await collection.insert(docData);
+
+            await Promise.all([
+                otherDoc.incrementalPatch({ age: 30 }),
+                collection.incrementalUpsert(Object.assign({}, docData, { firstName: 'upserted' })),
+                oldDoc.incrementalPatch({ age: 40 })
+            ]);
+
+            const stored = await collection.findOne(docData.passportId).exec(true);
+            assert.strictEqual(stored.firstName, 'upserted');
+            assert.strictEqual(stored.age, 40);
+
+            await db.close();
+        });
+        it('incrementalUpsert() must write the document when its deleted state was purged by the cleanup', async () => {
+            const db = await createRxDatabase({
+                name: randomToken(10),
+                storage: config.storage.getStorage()
+            });
+            const cols = await db.addCollections({
+                humans: {
+                    schema: schemas.human
+                }
+            });
+            const collection: RxCollection<HumanDocumentType> = cols.humans;
+
+            await collection.bulkInsert([
+                schemaObjects.humanData('a', 10),
+                schemaObjects.humanData('b', 20),
+                schemaObjects.humanData('c', 30)
+            ]);
+            const doc = await collection.findOne('a').exec(true);
+            await doc.remove();
+            await collection.cleanup(0);
+
+            const docData = schemaObjects.humanData('a', 40);
+            docData.firstName = 'upserted';
+            await collection.incrementalUpsert(docData);
+
+            const stored = await collection.findOne('a').exec(true);
+            assert.strictEqual(stored.firstName, 'upserted');
+            const all = await collection.find({ sort: [{ passportId: 'asc' }] }).exec();
+            assert.deepStrictEqual(all.map(d => d.passportId), ['a', 'b', 'c']);
+            assert.strictEqual(await collection.count().exec(), 3);
+
+            await stored.incrementalPatch({ age: 50 });
+            const afterPatch = await collection.findOne('a').exec(true);
+            assert.strictEqual(afterPatch.age, 50);
+
+            await db.close();
+        });
         it('minimumDeletedTime not respected', async () => {
             const dbName = 'test-cleanup-' + Date.now() + '-' + randomToken(10);
             try {
@@ -242,6 +571,219 @@ describeParallel('cleanup.test.js', () => {
             assert.strictEqual(calls[2], DEFAULT_CLEANUP_POLICY.minimumDeletedTime);
 
             await col.database.remove();
+        });
+        it('should correctly loop cleanup when storage cleanup returns false (batched cleanup)', async () => {
+            /**
+             * Some storages like FoundationDB clean up in batches
+             * and return false from cleanup() to indicate more work is needed.
+             * The cleanup loop must continue calling cleanup() until all calls return true.
+             * @link https://github.com/pubkey/rxdb/issues/cleanup-batched
+             */
+            const baseStorage = config.storage.getStorage();
+            const origCreateStorageInstance = baseStorage.createStorageInstance.bind(baseStorage);
+
+            /**
+             * Wrap the storage to simulate batched cleanup:
+             * - First cleanup() call returns false without cleaning (more work needed)
+             * - Second cleanup() call does the real cleanup and returns true
+             */
+            const wrappedStorage: typeof baseStorage = Object.assign(
+                {},
+                baseStorage,
+                {
+                    createStorageInstance(params: any) {
+                        return origCreateStorageInstance(params).then((instance: any) => {
+                            const origCleanup = instance.cleanup.bind(instance);
+                            let cleanupCallCount = 0;
+                            instance.cleanup = function (minimumDeletedTime: number) {
+                                cleanupCallCount++;
+                                if (cleanupCallCount === 1) {
+                                    // simulate batched cleanup: not done yet
+                                    return Promise.resolve(false);
+                                }
+                                return origCleanup(minimumDeletedTime);
+                            };
+                            return instance;
+                        });
+                    }
+                }
+            );
+
+            const db = await createRxDatabase({
+                name: randomToken(10),
+                storage: wrappedStorage,
+                cleanupPolicy: {
+                    awaitReplicationsInSync: false,
+                    minimumCollectionAge: 200000,
+                    minimumDeletedTime: 0,
+                    runEach: 200000,
+                    waitForLeadership: false
+                }
+            });
+            const cols = await db.addCollections({
+                humans: {
+                    schema: schemas.human
+                }
+            });
+            const collection: RxCollection<HumanDocumentType> = cols.humans;
+
+            const doc = await collection.insert(schemaObjects.humanData());
+            const docPrimary = doc.primary;
+            const deletedDoc = await doc.remove();
+
+            /**
+             * The storage only purges documents whose _meta.lwt is lower than its own now().
+             * When the storage runs in another JavaScript context (like the worker storage),
+             * its now() has its own sub-millisecond counter and can return a value lower
+             * than the lwt that was set in the main thread during the same millisecond.
+             * So wait until the clock has passed the lwt, otherwise the real cleanup call
+             * can randomly skip the document.
+             */
+            const deletedLwt = deletedDoc.toJSON(true)._meta.lwt;
+            await waitUntil(() => Date.now() > deletedLwt + 1);
+
+            // cleanup() should loop internally: first call returns false, second does real work
+            await collection.cleanup(0);
+
+            // Verify the deleted document was actually cleaned up from storage
+            const docsInStorage = await collection.storageInstance.findDocumentsById(
+                [docPrimary],
+                true
+            );
+            const deletedDocStillExists = !!docsInStorage.find(
+                (d: any) => d[collection.schema.primaryPath] === docPrimary
+            );
+            assert.strictEqual(
+                deletedDocStillExists,
+                false,
+                'deleted document should be removed after cleanup even when storage returns false on first call'
+            );
+
+            await db.close();
+        });
+        it('cleanup() should return true as stated by the TypeScript return type', async () => {
+            /**
+             * RxCollection.cleanup() is declared to return Promise<boolean>
+             * where true means all cleanable documents have been removed.
+             * But the cleanup plugin implementation returns Promise<void> (undefined at runtime),
+             * so the return value does not match the declared type.
+             */
+            const db = await createRxDatabase({
+                name: randomToken(10),
+                storage: config.storage.getStorage(),
+                cleanupPolicy: {
+                    awaitReplicationsInSync: false,
+                    minimumCollectionAge: 200000,
+                    minimumDeletedTime: 0,
+                    runEach: 200000,
+                    waitForLeadership: false
+                }
+            });
+            const cols = await db.addCollections({
+                humans: {
+                    schema: schemas.human
+                }
+            });
+            const collection: RxCollection<HumanDocumentType> = cols.humans;
+
+            // insert and delete a document
+            const doc = await collection.insert(schemaObjects.humanData());
+            await doc.remove();
+
+            // cleanup(0) should return true when done
+            const result = await collection.cleanup(0);
+            assert.strictEqual(typeof result, 'boolean', 'cleanup() must return a boolean, not ' + typeof result);
+            assert.strictEqual(result, true, 'cleanup() must return true when all deleted documents have been cleaned up');
+
+            // also test cleanup without arguments
+            const result2 = await collection.cleanup();
+            assert.strictEqual(typeof result2, 'boolean', 'cleanup() without args must also return a boolean');
+            assert.strictEqual(result2, true);
+
+            await db.close();
+        });
+        it('closing the database while the RxState cleanup waits for idle must not cause an unhandled rejection', async () => {
+            const db = await createRxDatabase({
+                name: randomToken(10),
+                storage: config.storage.getStorage(),
+                multiInstance: false,
+                cleanupPolicy: {
+                    minimumCollectionAge: 0,
+                    minimumDeletedTime: 0,
+                    runEach: 10,
+                    waitForLeadership: false
+                }
+            });
+            await db.addState();
+
+            const unhandled: any[] = [];
+            const nodeHandler = (err: any) => unhandled.push(err);
+            const browserHandler = (event: any) => {
+                event.preventDefault();
+                unhandled.push(event.reason);
+            };
+            /**
+             * The listener is prepended so that the test fails with an assertion
+             * before the global handlers of the test setup exit the process.
+             */
+            const otherNodeHandlers = isNode ? process.listeners('unhandledRejection') : [];
+            if (isNode) {
+                process.removeAllListeners('unhandledRejection');
+                process.on('unhandledRejection', nodeHandler);
+            } else if (typeof window !== 'undefined') {
+                window.addEventListener('unhandledrejection', browserHandler, true);
+            }
+
+            try {
+                await db.close();
+                await wait(isFastMode() ? 100 : 300);
+            } finally {
+                if (isNode) {
+                    process.removeListener('unhandledRejection', nodeHandler);
+                    otherNodeHandlers.forEach(handler => process.on('unhandledRejection', handler));
+                } else if (typeof window !== 'undefined') {
+                    window.removeEventListener('unhandledrejection', browserHandler, true);
+                }
+            }
+
+            assert.deepStrictEqual(
+                unhandled.map(err => err && err.code ? err.code : err),
+                []
+            );
+        });
+        it('must not start a cleanup timer on a removed collection when a collection with the same name is added again', async () => {
+            const db = await createRxDatabase({
+                name: randomToken(10),
+                storage: config.storage.getStorage(),
+                multiInstance: false,
+                cleanupPolicy: {
+                    minimumCollectionAge: 0,
+                    minimumDeletedTime: 0,
+                    runEach: 200000,
+                    waitForLeadership: false
+                }
+            });
+            await db.addCollections({
+                humans: {
+                    schema: schemas.human
+                }
+            });
+            const oldCollection: RxCollection<HumanDocumentType> = db.humans;
+            await wait(isFastMode() ? 100 : 300);
+
+            await oldCollection.remove();
+            await db.addCollections({
+                humans: {
+                    schema: schemas.human
+                }
+            });
+            await db.humans.insert(schemaObjects.humanData());
+            await wait(isFastMode() ? 50 : 150);
+
+            assert.ok(oldCollection.closed);
+            assert.strictEqual(oldCollection.timeouts.size, 0);
+
+            await db.close();
         });
         it('fields with umlauts and emojis could break the state after cleanup in some storages', async () => {
             type DocType = {

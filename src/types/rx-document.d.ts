@@ -11,7 +11,6 @@ import type {
     RxAttachmentCreatorBase64
 } from './rx-attachment.d.ts';
 import type { RxDocumentData, WithDeleted } from './rx-storage.d.ts';
-import type { RxChangeEvent } from './rx-change-event.d.ts';
 import type { DeepReadonly, MaybePromise, PlainJsonValue } from './util.d.ts';
 import type { UpdateQuery } from './plugins/update.d.ts';
 import type { CRDTEntry } from './plugins/crdt.d.ts';
@@ -23,7 +22,7 @@ export type RxDocument<RxDocumentType = {}, OrmMethods = {}, Reactivity = unknow
     RxDocumentType,
     OrmMethods,
     Reactivity
-> & RxDocumentType & OrmMethods & ExtendObservables<RxDocumentType> & ExtendReactivity<RxDocumentType, Reactivity>;
+> & RxDocumentType & OrmMethods & ExtendObservables<RxDocumentType> & ExtendReactivity<RxDocumentType, Reactivity> & ExtendPopulate<RxDocumentType>;
 
 
 /**
@@ -32,12 +31,27 @@ export type RxDocument<RxDocumentType = {}, OrmMethods = {}, Reactivity = unknow
  * an observable.
  * TODO how to do this for the nested fields?
  */
-type ExtendObservables<RxDocumentType> = {
+type ExtendObservables<RxDocumentType> = ObservableGetters<RxDocumentType> & RequiredObservableGetters<RxDocumentType>;
+
+type ObservableGetters<RxDocumentType> = {
     [P in keyof RxDocumentType as `${string & P}$`]: Observable<RxDocumentType[P]>;
+};
+
+type RequiredObservableGetters<RxDocumentType> = {
+    readonly [P in keyof RxDocumentType & string as `${P}$`]: {};
 };
 
 type ExtendReactivity<RxDocumentType, Reactivity> = {
     [P in keyof RxDocumentType as `${string & P}$$`]: Reactified<Reactivity, RxDocumentType[P]>;
+};
+
+/**
+ * RxDocument.parent_ resolves with the same value as RxDocument.populate('parent').
+ * The schema is not known to the document type, so each top level field
+ * gets the getter. At runtime it throws on a field that has no ref.
+ */
+type ExtendPopulate<RxDocumentType> = {
+    [P in keyof RxDocumentType & string as `${P}_`]: Promise<any>;
 };
 
 /**
@@ -80,7 +94,7 @@ export type RxDocumentMeta = {
 
 export declare interface RxDocumentBase<RxDocType, OrmMethods = {}, Reactivity = unknown> {
     isInstanceOfRxDocument: true;
-    collection: RxCollection<RxDocType, OrmMethods, Reactivity>;
+    collection: RxCollection<RxDocType, OrmMethods, {}, {}, Reactivity>;
     readonly deleted: boolean;
 
     readonly $: Observable<RxDocument<RxDocType, OrmMethods, Reactivity>>;
@@ -100,7 +114,6 @@ export declare interface RxDocumentBase<RxDocType, OrmMethods = {}, Reactivity =
      * of the document. Lazily initialized on first property access.
      */
     _propertyCache: Map<string, any> | undefined;
-    $emit(cE: RxChangeEvent<RxDocType>): void;
     _saveData(newData: any, oldData: RxDocumentData<RxDocType>): Promise<RxDocument<RxDocType, OrmMethods, Reactivity>>;
     // /internal things
 
@@ -132,10 +145,6 @@ export declare interface RxDocumentBase<RxDocType, OrmMethods = {}, Reactivity =
 
     remove(): Promise<RxDocument<RxDocType, OrmMethods, Reactivity>>;
     incrementalRemove(): Promise<RxDocument<RxDocType, OrmMethods, Reactivity>>;
-
-    // only for temporary documents
-    set(objPath: string, value: any): RxDocument<RxDocType, OrmMethods, Reactivity>;
-    save(): Promise<boolean>;
 
     // attachments
     putAttachment(

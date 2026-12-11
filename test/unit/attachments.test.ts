@@ -1,5 +1,5 @@
 import assert from 'assert';
-import config, { describeParallel } from './config.ts';
+import config from './config.ts';
 import AsyncTestUtil, { randomBoolean } from 'async-test-util';
 
 import {
@@ -18,13 +18,14 @@ import {
     clone,
     createRxDatabase,
     randomToken,
+    RxDatabase,
     RxDocument,
+    RxAttachment,
     RxJsonSchema,
     MigrationStrategies,
     WithAttachmentsData,
     RxCollection,
     ensureNotFalsy,
-    b64DecodeUnicode,
     RxStorageInstance,
     blobToBase64String,
     createBlobFromBase64,
@@ -47,7 +48,7 @@ addRxPlugin(RxDBUpdatePlugin);
 
 const STATIC_FILE_SERVER_URL = 'http://localhost:18001/';
 
-describeParallel('attachments.test.ts', () => {
+describe('attachments.test.ts', () => {
     if (!config.storage.hasAttachments) {
         return;
     }
@@ -163,6 +164,63 @@ describeParallel('attachments.test.ts', () => {
             assert.strictEqual(attachment.type, 'text/plain');
             c.database.close();
         });
+        it('should not copy the attachments when an RxDocument instance is inserted into another collection', async () => {
+            const c = await humansCollection.createAttachments(1);
+            const other = await humansCollection.createAttachments(0);
+            const doc = await c.findOne().exec(true);
+            await doc.putAttachment({
+                id: 'cat.txt',
+                data: createBlob('meow', 'text/plain'),
+                type: 'text/plain'
+            });
+            const withAttachment = doc.getLatest();
+            assert.strictEqual(withAttachment.allAttachments().length, 1);
+
+            const copy = await other.insert(withAttachment);
+            assert.deepStrictEqual(copy.toJSON(), withAttachment.toJSON());
+            assert.strictEqual(copy.allAttachments().length, 0);
+
+            // upsert() into the own collection keeps the stored attachments
+            const upserted = await c.upsert(withAttachment);
+            assert.strictEqual(upserted.allAttachments().length, 1);
+
+            c.database.close();
+            other.database.close();
+        });
+        it('should store and return an empty attachment', async () => {
+            const c = await humansCollection.createAttachments(1);
+            const doc = await c.findOne().exec(true);
+
+            const attachment = await doc.putAttachment({
+                id: 'empty.txt',
+                data: createBlob('', 'text/plain'),
+                type: 'text/plain'
+            });
+            assert.strictEqual(attachment.id, 'empty.txt');
+            assert.strictEqual(attachment.length, 0);
+            assert.strictEqual(await attachment.getStringData(), '');
+
+            const updated = await doc.getLatest().putAttachment({
+                id: 'empty.txt',
+                data: createBlob('meow', 'text/plain'),
+                type: 'text/plain'
+            });
+            assert.strictEqual(await updated.getStringData(), 'meow');
+            const emptyAgain = await doc.getLatest().putAttachment({
+                id: 'empty.txt',
+                data: createBlob('', 'text/plain'),
+                type: 'text/plain'
+            });
+            assert.strictEqual(emptyAgain.length, 0);
+
+            const found = ensureNotFalsy(doc.getLatest().getAttachment('empty.txt'));
+            assert.strictEqual(found.type, 'text/plain');
+            const blob = await found.getData();
+            assert.strictEqual(blob.size, 0);
+            assert.strictEqual(await found.getStringData(), '');
+
+            await c.database.remove();
+        });
         it('should insert two attachments', async () => {
             const c = await humansCollection.createAttachments(1);
             let doc = await c.findOne().exec(true);
@@ -217,6 +275,145 @@ describeParallel('attachments.test.ts', () => {
                 type: 'text/plain'
             });
             await c.database.close();
+        });
+    });
+    describe('attachment ids that are names of Object.prototype members', () => {
+        const ids = ['constructor', 'toString', 'hasOwnProperty', 'valueOf', '__proto__'];
+        async function createTwoInstances() {
+            const name = randomToken(10);
+            type Collections = { humans: RxCollection<HumanDocumentType, {}, {}>; };
+            const schemaJson: RxJsonSchema<HumanDocumentType> = clone(schemas.human);
+            schemaJson.attachments = {};
+            const dbs: RxDatabase<Collections>[] = [];
+            const collections: RxCollection<HumanDocumentType, {}, {}>[] = [];
+            for (let i = 0; i < 2; i++) {
+                const db = await createRxDatabase<Collections>({
+                    name,
+                    storage: config.storage.getStorage(),
+                    multiInstance: true,
+                    ignoreDuplicate: true
+                });
+                const cols = await db.addCollections<Collections>({
+                    humans: {
+                        schema: schemaJson
+                    }
+                });
+                dbs.push(db);
+                collections.push(cols.humans);
+            }
+            return { dbs, collections };
+        }
+        it('should return null on a document without attachments', async () => {
+            const c = await humansCollection.createAttachments(1);
+            const doc = await c.findOne().exec(true);
+            ids.forEach(id => assert.ok(doc.getAttachment(id) === null, id));
+            assert.strictEqual(doc.allAttachments().length, 0);
+            await c.database.close();
+        });
+        ids.forEach(id => {
+            it('should store, read and remove the attachment with the id "' + id + '"', async () => {
+                const c = await humansCollection.createAttachments(1);
+                let doc = await c.findOne().exec(true);
+                const putResult = await doc.putAttachment({
+                    id,
+                    data: createBlob('meow ' + id, 'text/plain'),
+                    type: 'text/plain'
+                });
+                assert.strictEqual(putResult.id, id);
+                assert.strictEqual(putResult.type, 'text/plain');
+                assert.strictEqual(await putResult.getStringData(), 'meow ' + id);
+
+                // reload via a second query
+                doc = await c.findOne(doc.primary).exec(true);
+                const attachment = ensureNotFalsy(doc.getAttachment(id), 'attachment missing ' + id);
+                assert.strictEqual(attachment.id, id);
+                assert.strictEqual(attachment.type, 'text/plain');
+                assert.strictEqual(attachment.length, ('meow ' + id).length);
+                assert.strictEqual(await attachment.getStringData(), 'meow ' + id);
+                assert.deepStrictEqual(doc.allAttachments().map(a => a.id), [id]);
+                ids
+                    .filter(otherId => otherId !== id)
+                    .forEach(otherId => assert.ok(doc.getAttachment(otherId) === null, otherId));
+
+                // overwrite with other data
+                await doc.putAttachment({
+                    id,
+                    data: createBlob('woof', 'text/plain'),
+                    type: 'text/plain'
+                });
+                doc = await c.findOne(doc.primary).exec(true);
+                assert.strictEqual(await ensureNotFalsy(doc.getAttachment(id)).getStringData(), 'woof');
+
+                // an update of the document must keep the attachment
+                await doc.incrementalPatch({ age: 7 });
+                doc = await c.findOne(doc.primary).exec(true);
+                assert.strictEqual(doc.age, 7);
+                assert.strictEqual(await ensureNotFalsy(doc.getAttachment(id)).getStringData(), 'woof');
+
+                await ensureNotFalsy(doc.getAttachment(id)).remove();
+                doc = await c.findOne(doc.primary).exec(true);
+                assert.ok(doc.getAttachment(id) === null, id);
+                assert.strictEqual(doc.allAttachments().length, 0);
+
+                await c.database.close();
+            });
+        });
+        it('should store all of them on the same document and read them from another instance', async () => {
+            if (!config.storage.hasMultiInstance) {
+                return;
+            }
+            const { dbs, collections } = await createTwoInstances();
+            const docData = schemaObjects.humanData();
+            await collections[0].insert(docData);
+            const doc = await collections[0].findOne(docData.passportId).exec(true);
+            const half = Math.ceil(ids.length / 2);
+            await doc.putAttachments(
+                ids.slice(0, half).map(id => ({
+                    id,
+                    data: createBlob('meow ' + id, 'text/plain'),
+                    type: 'text/plain'
+                }))
+            );
+            for (const id of ids.slice(half)) {
+                await doc.getLatest().putAttachmentBase64({
+                    id,
+                    length: ('meow ' + id).length,
+                    data: await blobToBase64String(createBlob('meow ' + id, 'text/plain')),
+                    type: 'text/plain'
+                });
+            }
+            assert.deepStrictEqual(
+                doc.getLatest().allAttachments().map(a => a.id).sort(),
+                ids.slice(0).sort()
+            );
+
+            await AsyncTestUtil.waitUntil(async () => {
+                const otherDoc = await collections[1].findOne(docData.passportId).exec(true);
+                return otherDoc.allAttachments().length === ids.length;
+            });
+            const doc2 = await collections[1].findOne(docData.passportId).exec(true);
+            for (const id of ids) {
+                const attachment = ensureNotFalsy(doc2.getAttachment(id), 'attachment missing ' + id);
+                assert.strictEqual(attachment.type, 'text/plain');
+                assert.strictEqual(await attachment.getStringData(), 'meow ' + id);
+            }
+
+            // removing one must keep the others
+            await ensureNotFalsy(doc2.getAttachment('toString')).remove();
+            await ensureNotFalsy(doc2.getLatest().getAttachment('__proto__')).remove();
+            const remaining = ids.filter(id => id !== 'toString' && id !== '__proto__');
+            assert.deepStrictEqual(
+                doc2.getLatest().allAttachments().map(a => a.id).sort(),
+                remaining.slice(0).sort()
+            );
+            for (const id of remaining) {
+                assert.strictEqual(
+                    await ensureNotFalsy(doc2.getLatest().getAttachment(id)).getStringData(),
+                    'meow ' + id
+                );
+            }
+
+            await Promise.all(dbs.map(db => db.close()));
         });
     });
     describe('.getAttachment()', () => {
@@ -331,7 +528,12 @@ describeParallel('attachments.test.ts', () => {
             const promises: Promise<any>[] = [];
             while (x > 0) {
                 x--;
-                if (randomBoolean()) {
+                /**
+                 * The first operation is always an add,
+                 * otherwise the reads would wait forever when
+                 * randomBoolean() never returns true.
+                 */
+                if (x === 9 || randomBoolean()) {
                     // add
                     const id = randomStringWithSpecialChars(10, 14) + '-att';
                     promises.push(
@@ -384,6 +586,28 @@ describeParallel('attachments.test.ts', () => {
             assert.strictEqual(dataString, dat);
             c.database.remove();
         });
+        it('should settle when it is called after the database was closed', async () => {
+            const c = await humansCollection.createAttachments(1);
+            let doc = await c.findOne().exec(true);
+            await doc.putAttachment({
+                id: 'cat.txt',
+                data: createBlob('meow', 'text/plain'),
+                type: 'text/plain'
+            });
+            doc = await c.findOne().exec(true);
+            const attachment = ensureNotFalsy(doc.getAttachment('cat.txt'));
+            await c.database.close();
+
+            let timeout: ReturnType<typeof setTimeout> | undefined;
+            const settled = await Promise.race([
+                attachment.getData().then(() => true, () => true),
+                new Promise<boolean>(res => {
+                    timeout = setTimeout(() => res(false), 2000);
+                })
+            ]);
+            clearTimeout(timeout);
+            assert.strictEqual(settled, true, 'getData() must settle');
+        });
     });
     describe('RxAttachment.getStringData()', () => {
         it('should get the data as string', async () => {
@@ -421,6 +645,49 @@ describeParallel('attachments.test.ts', () => {
             doc = await c.findOne().exec(true);
             const shouldBeNull = doc.getAttachment('cat.txt');
             assert.strictEqual(null, shouldBeNull);
+
+            c.database.remove();
+        });
+        it('should resolve putAttachment() when a later write of the same batch removes the attachment', async () => {
+            const c = await humansCollection.createAttachments(1);
+            let doc = await c.findOne().exec(true);
+            await doc.putAttachment({
+                id: 'cat.txt',
+                data: createBlob('meow', 'text/plain'),
+                type: 'text/plain'
+            });
+            doc = doc.getLatest();
+            const attachment = ensureNotFalsy(doc.getAttachment('cat.txt'));
+
+            /**
+             * The slow modifier keeps the write queue busy
+             * so that the following two writes run in the same batch.
+             */
+            const slowWrite = doc.incrementalModify(async (docData) => {
+                await promiseWait(100);
+                return docData;
+            });
+            const newData = createBlob('meow I am a kitty with a knife', 'text/jpeg');
+            const putPromise = doc.putAttachment({
+                id: 'cat.txt',
+                data: newData,
+                type: 'text/jpeg'
+            });
+            await promiseWait(20);
+            const removePromise = attachment.remove();
+
+            await slowWrite;
+            const putResult = await putPromise;
+            await removePromise;
+
+            assert.strictEqual(putResult.id, 'cat.txt');
+            assert.strictEqual(putResult.type, 'text/jpeg');
+            assert.strictEqual(putResult.length, newData.size);
+            assert.strictEqual(putResult.digest, await c.database.hashFunction(newData));
+            assert.strictEqual(putResult.doc.getAttachment('cat.txt'), null);
+
+            doc = await c.findOne().exec(true);
+            assert.strictEqual(doc.getAttachment('cat.txt'), null);
 
             c.database.remove();
         });
@@ -491,6 +758,30 @@ describeParallel('attachments.test.ts', () => {
 
                 await c.database.close();
             });
+            it('should store the decoded base64 data when the type contains a comma or a hash', async () => {
+                const c = await humansCollection.createAttachments(1);
+                const doc = await c.findOne().exec(true);
+                const dataString = await blobToBase64String(createBlob('hello', 'text/plain'));
+
+                const types = [
+                    'multipart/mixed; boundary="a,b"',
+                    'application/x#y'
+                ];
+                for (const [index, type] of types.entries()) {
+                    const attachment = await doc.getLatest().putAttachmentBase64({
+                        id: 'file' + index,
+                        length: 5,
+                        data: dataString,
+                        type
+                    });
+                    assert.strictEqual(attachment.type, type);
+                    assert.strictEqual(attachment.length, 5);
+                    assert.strictEqual(await attachment.getStringData(), 'hello');
+                    assert.strictEqual(await attachment.getDataBase64(), dataString);
+                }
+
+                await c.database.close();
+            });
         });
     });
     describe('schema', () => {
@@ -521,14 +812,39 @@ describeParallel('attachments.test.ts', () => {
             });
 
 
-            // the data stored in the storage must be encrypted
+            /**
+             * The data stored in the storage must be encrypted.
+             * Encryption plugins can store the ciphertext as binary
+             * which is not valid base64, so the raw stored data is compared.
+             */
             const lowLevelStorage: RxStorageInstance<HumanDocumentType, any, any> = (doc.collection.storageInstance.originalStorageInstance as any).originalStorageInstance;
             const encryptedData = await lowLevelStorage.getAttachmentData(doc.primary, 'cat.txt', attachment.digest);
-            const dataStringBase64 = await blobToString(encryptedData);
-            const dataString = b64DecodeUnicode(dataStringBase64);
-            assert.notStrictEqual(dataString, insertData);
+            const storedString = await blobToString(encryptedData);
+            assert.ok(!storedString.includes(insertData));
 
             // getting the data again must be decrypted
+            const data = await attachment.getStringData();
+            assert.strictEqual(data, insertData);
+            c.database.close();
+        });
+        it('should re-insert a removed document with an encrypted inline attachment', async () => {
+            const c = await createEncryptedAttachmentsCollection(0);
+            const docData = schemaObjects.humanData();
+            const doc = await c.insert(docData);
+            await doc.remove();
+
+            const insertData = 'foo bar aaa';
+            await c.insert({
+                ...docData,
+                _attachments: [{
+                    id: 'cat.txt',
+                    type: 'text/plain',
+                    data: createBlob(insertData, 'text/plain')
+                }]
+            });
+
+            const reInserted = await c.findOne(docData.passportId).exec(true);
+            const attachment = ensureNotFalsy(reInserted.getAttachment('cat.txt'));
             const data = await attachment.getStringData();
             assert.strictEqual(data, insertData);
             c.database.close();
@@ -576,6 +892,146 @@ describeParallel('attachments.test.ts', () => {
 
             assert.strictEqual(emitted[0].length, 1);
             assert.ok(emitted[0][0].doc);
+
+            sub.unsubscribe();
+            await c.database.close();
+        });
+        it('should have the latest document reference on emitted attachments', async () => {
+            const c = await createEncryptedAttachmentsCollection(1);
+            const doc = await c.findOne().exec(true);
+
+            // Add first attachment
+            await doc.putAttachment({
+                id: 'a1.txt',
+                data: createBlob('data1', 'text/plain'),
+                type: 'text/plain'
+            });
+
+            // Subscribe to allAttachments$ on the current doc
+            const emitted: any[] = [];
+            const sub = doc.allAttachments$
+                .subscribe((attachments: any[]) => emitted.push(attachments));
+
+            // Wait for the first emission (should have 1 attachment)
+            await AsyncTestUtil.waitUntil(() => emitted.length >= 1);
+            assert.strictEqual(emitted[emitted.length - 1].length, 1);
+
+            // Add a second attachment
+            const latestDoc = doc.getLatest();
+            await latestDoc.putAttachment({
+                id: 'a2.txt',
+                data: createBlob('data2', 'text/plain'),
+                type: 'text/plain'
+            });
+
+            // Wait for the emission with 2 attachments
+            await AsyncTestUtil.waitUntil(() => {
+                return emitted.length >= 2 && emitted[emitted.length - 1].length === 2;
+            });
+            const latestEmission = emitted[emitted.length - 1];
+            assert.strictEqual(latestEmission.length, 2);
+
+            // The attachment's doc reference should be the latest version
+            // which knows about both attachments
+            for (const attachment of latestEmission) {
+                const attachmentsFromDoc = attachment.doc.allAttachments();
+                assert.strictEqual(
+                    attachmentsFromDoc.length,
+                    2,
+                    'attachment.doc should reference the latest document version with all attachments, ' +
+                    'but got ' + attachmentsFromDoc.length + ' attachments'
+                );
+            }
+
+            sub.unsubscribe();
+            await c.database.close();
+        });
+        it('should only emit when the set of attachments actually changes', async () => {
+            const c = await humansCollection.createAttachments(1);
+            let doc = await c.findOne().exec(true);
+            await doc.putAttachment({
+                id: 'a.txt',
+                data: createBlob('hello', 'text/plain'),
+                type: 'text/plain'
+            });
+            doc = doc.getLatest();
+
+            const emitted: RxDocument[] = [];
+            const sub = doc.allAttachments$
+                .subscribe((attachments: any[]) => emitted.push(attachments as any));
+
+            // Wait for the initial emission (1 attachment)
+            await AsyncTestUtil.waitUntil(() => emitted.length === 1);
+            assert.strictEqual((emitted[0] as any).length, 1);
+
+            // Update the document's non-attachment fields multiple times.
+            // Attachments do not change during these writes.
+            doc = await doc.getLatest().incrementalPatch({ age: 10 });
+            doc = await doc.getLatest().incrementalPatch({ age: 20 });
+            doc = await doc.getLatest().incrementalPatch({ age: 30 });
+
+            // Give any pending emissions time to propagate.
+            await promiseWait(200);
+
+            assert.strictEqual(
+                emitted.length,
+                1,
+                'allAttachments$ should not emit when attachments are unchanged, but emitted ' +
+                emitted.length + ' times'
+            );
+
+            // Now actually change the attachments and verify we DO get an emission.
+            await doc.getLatest().putAttachment({
+                id: 'b.txt',
+                data: createBlob('world', 'text/plain'),
+                type: 'text/plain'
+            });
+
+            await AsyncTestUtil.waitUntil(() => emitted.length === 2);
+            assert.strictEqual((emitted[1] as any).length, 2);
+
+            sub.unsubscribe();
+            await c.database.close();
+        });
+        it('should emit when an existing attachment is replaced with other content', async () => {
+            const c = await humansCollection.createAttachments(1);
+            let doc = await c.findOne().exec(true);
+            const firstAttachment = await doc.putAttachment({
+                id: 'a.txt',
+                data: createBlob('hello', 'text/plain'),
+                type: 'text/plain'
+            });
+            doc = doc.getLatest();
+
+            const emitted: RxAttachment<HumanDocumentType>[][] = [];
+            const sub = doc.allAttachments$
+                .subscribe(attachments => emitted.push(attachments));
+            await AsyncTestUtil.waitUntil(() => emitted.length === 1);
+            assert.strictEqual(emitted[0].length, 1);
+            assert.strictEqual(emitted[0][0].digest, firstAttachment.digest);
+
+            const replacedAttachment = await doc.getLatest().putAttachment({
+                id: 'a.txt',
+                data: createBlob('other content with another length', 'text/plain'),
+                type: 'text/plain'
+            });
+            assert.notStrictEqual(replacedAttachment.digest, firstAttachment.digest);
+
+            await AsyncTestUtil.waitUntil(() => emitted.length === 2);
+            assert.strictEqual(emitted[1].length, 1);
+            const emittedAttachment = emitted[1][0];
+            assert.strictEqual(emittedAttachment.id, 'a.txt');
+            assert.strictEqual(emittedAttachment.digest, replacedAttachment.digest);
+            assert.strictEqual(emittedAttachment.length, replacedAttachment.length);
+            assert.strictEqual(
+                await emittedAttachment.getStringData(),
+                'other content with another length'
+            );
+
+            // an unrelated field update must still not emit
+            await doc.getLatest().incrementalPatch({ age: 10 });
+            await promiseWait(200);
+            assert.strictEqual(emitted.length, 2);
 
             sub.unsubscribe();
             await c.database.close();
@@ -869,6 +1325,80 @@ describeParallel('attachments.test.ts', () => {
 
             db2.close();
         });
+        it('should store the data of a later write after the attachment data was changed during migration', async () => {
+            const dbName = randomToken(10);
+            type DocData = {
+                id: string;
+            };
+            const schema0: RxJsonSchema<DocData> = {
+                version: 0,
+                primaryKey: 'id',
+                type: 'object',
+                properties: {
+                    id: {
+                        type: 'string',
+                        maxLength: 100
+                    }
+                },
+                attachments: {},
+                required: ['id']
+            };
+            const schema1: RxJsonSchema<DocData> = clone(schema0);
+            schema1.version = 1;
+
+            const db = await createRxDatabase({
+                name: dbName,
+                storage: config.storage.getStorage(),
+            });
+            const col = await db.addCollections({
+                heroes: {
+                    schema: schema0
+                }
+            });
+            const doc: RxDocument<DocData> = await col.heroes.insert({
+                id: 'alice'
+            });
+            await doc.putAttachment({
+                id: 'foobar',
+                data: createBlob('barfoo1', 'text/plain'),
+                type: 'text/plain'
+            });
+            await db.close();
+
+            const db2 = await createRxDatabase({
+                name: dbName,
+                storage: config.storage.getStorage(),
+            });
+            const migrationStrategies: MigrationStrategies = {
+                1: async (oldDoc: RxDocumentWriteData<DocData>) => {
+                    const attachments = ensureNotFalsy(oldDoc._attachments);
+                    attachments.foobar = {
+                        ...attachments.foobar,
+                        data: await createBlob('barfoo2', attachments.foobar.type)
+                    };
+                    return oldDoc;
+                }
+            };
+            const col2 = await db2.addCollections({
+                heroes: {
+                    schema: schema1,
+                    migrationStrategies
+                }
+            });
+
+            const doc2: RxDocument<DocData> = await col2.heroes.findOne().exec(true);
+            assert.strictEqual(await ensureNotFalsy(doc2.getAttachment('foobar')).getStringData(), 'barfoo2');
+
+            await doc2.putAttachment({
+                id: 'foobar',
+                data: createBlob('barfoo1', 'text/plain'),
+                type: 'text/plain'
+            });
+            const doc3: RxDocument<DocData> = await col2.heroes.findOne().exec(true);
+            assert.strictEqual(await ensureNotFalsy(doc3.getAttachment('foobar')).getStringData(), 'barfoo1');
+
+            await db2.close();
+        });
     });
     describe('orm', () => {
         it('should be able to call the defined function', async () => {
@@ -1065,6 +1595,68 @@ describeParallel('attachments.test.ts', () => {
 
             db.close();
         });
+        it('should read the attachment when the encryption is wrapped around the compression', async () => {
+            const db = await createRxDatabase({
+                name: randomToken(10),
+                password: await getPassword(),
+                storage: getEncryptedStorage(
+                    wrappedAttachmentsCompressionStorage({
+                        storage: config.storage.getStorage()
+                    })
+                ),
+                multiInstance: false,
+                eventReduce: true,
+                ignoreDuplicate: true
+            });
+
+            const schemaJson = clone(schemas.human);
+            schemaJson.attachments = {
+                encrypted: true,
+                compression: 'gzip'
+            };
+
+            const collections = await db.addCollections({
+                human: { schema: schemaJson }
+            });
+            const c = collections.human;
+
+            await c.bulkInsert([schemaObjects.humanData()]);
+            const doc = await c.findOne().exec(true);
+
+            const textData = 'encrypted and compressed data '.repeat(20);
+            const attachment = await doc.putAttachment({
+                id: 'secret.txt',
+                data: createBlob(textData, 'text/plain'),
+                type: 'text/plain'
+            });
+            assert.strictEqual(await attachment.getStringData(), textData);
+
+            // a write to the document must not break the attachment
+            const patchedDoc = await doc.getLatest().incrementalPatch({ firstName: 'foobar' });
+            assert.strictEqual(
+                await ensureNotFalsy(patchedDoc.getAttachment('secret.txt')).getStringData(),
+                textData
+            );
+
+            // read the document from the storage
+            const queriedDoc = await c.findOne().exec(true);
+            assert.strictEqual(
+                await ensureNotFalsy(queriedDoc.getAttachment('secret.txt')).getStringData(),
+                textData
+            );
+
+            // non-compressible types must work too
+            const binaryData = new Uint8Array([1, 2, 3, 255, 254]);
+            const binaryAttachment = await queriedDoc.putAttachment({
+                id: 'photo.jpg',
+                data: new Blob([binaryData], { type: 'image/jpeg' }),
+                type: 'image/jpeg'
+            });
+            const retrievedBytes = new Uint8Array(await (await binaryAttachment.getData()).arrayBuffer());
+            assert.deepStrictEqual(Array.from(retrievedBytes), Array.from(binaryData));
+
+            db.close();
+        });
     });
     describe('inline attachments on insert/upsert', () => {
         it('insert with inline attachments computes digest and length', async () => {
@@ -1088,6 +1680,32 @@ describeParallel('attachments.test.ts', () => {
             const retrievedData = await attachment.getData();
             const text = await blobToString(retrievedData);
             assert.strictEqual(text, 'hello inline');
+            col.database.close();
+        });
+        it('insert of a deleted document must store the data of an attachment that the deleted document had', async () => {
+            const col = await humansCollection.createAttachments(0);
+            const docData = schemaObjects.humanData();
+            const getInsertData = () => ({
+                ...clone(docData),
+                _attachments: [
+                    {
+                        id: 'inline.txt',
+                        type: 'text/plain',
+                        data: createBlob('hello inline', 'text/plain')
+                    }
+                ]
+            });
+            const doc = await col.insert(getInsertData());
+            await doc.remove();
+
+            const reInserted = await col.insert(getInsertData());
+            const attachment = ensureNotFalsy(reInserted.getAttachment('inline.txt'));
+            const text = await blobToString(await attachment.getData());
+            assert.strictEqual(text, 'hello inline');
+
+            const docFromQuery = await col.findOne(docData.passportId).exec(true);
+            const textAfterQuery = await ensureNotFalsy(docFromQuery.getAttachment('inline.txt')).getStringData();
+            assert.strictEqual(textAfterQuery, 'hello inline');
             col.database.close();
         });
         it('bulkInsert with inline attachments', async () => {
@@ -1122,6 +1740,23 @@ describeParallel('attachments.test.ts', () => {
                 assert.ok(text.includes('content'));
             }
             col.database.close();
+        });
+        it('bulkInsert with inline attachments must not freeze the Blob of the caller', async () => {
+            const col = await humansCollection.createAttachments(0);
+            const testBlob = createBlob('hello inline', 'text/plain');
+            const docData = schemaObjects.humanData();
+            (docData as any)._attachments = [
+                {
+                    id: 'inline.txt',
+                    type: 'text/plain',
+                    data: testBlob
+                }
+            ];
+            await col.bulkInsert([docData]);
+
+            assert.strictEqual(Object.isFrozen(testBlob), false);
+            assert.strictEqual(await blobToString(testBlob), 'hello inline');
+            await col.database.close();
         });
         it('upsert with inline attachments on new document', async () => {
             const col = await humansCollection.createAttachments(0);
@@ -1242,6 +1877,48 @@ describeParallel('attachments.test.ts', () => {
             assert.strictEqual(allAtts.length, 1);
             assert.strictEqual(allAtts[0].id, 'keep.txt');
             col.database.close();
+        });
+        it('insert with inline attachments of a document that was removed before', async () => {
+            const col = await humansCollection.createAttachments(0);
+            const docData = schemaObjects.humanData('reinserted');
+            const doc = await col.insert(docData);
+            await doc.remove();
+
+            await col.insert({
+                ...docData,
+                _attachments: [
+                    {
+                        id: 'inline.txt',
+                        type: 'text/plain',
+                        data: createBlob('reinserted content', 'text/plain')
+                    }
+                ]
+            });
+
+            const found = await col.findOne('reinserted').exec(true);
+            const attachment = ensureNotFalsy(found.getAttachment('inline.txt'));
+            const text = await blobToString(await attachment.getData());
+            assert.strictEqual(text, 'reinserted content');
+            await col.database.close();
+        });
+        it('incrementalUpsert() of a removed document must not keep the attachments of the removed document', async () => {
+            const col = await humansCollection.createAttachments(0);
+            const docData = schemaObjects.humanData('reupserted');
+            const doc = await col.insert(docData);
+            await doc.putAttachment({
+                id: 'removed.txt',
+                type: 'text/plain',
+                data: createBlob('removed content', 'text/plain')
+            });
+            await doc.getLatest().remove();
+
+            const upserted = await col.incrementalUpsert(docData);
+            assert.deepStrictEqual(upserted.allAttachments().map(a => a.id), []);
+            assert.strictEqual(upserted.getAttachment('removed.txt'), null);
+
+            const found = await col.findOne('reupserted').exec(true);
+            assert.deepStrictEqual(found.allAttachments().map(a => a.id), []);
+            await col.database.close();
         });
     });
     describe('issues', () => {
@@ -1609,6 +2286,44 @@ describeParallel('attachments.test.ts', () => {
                 'AT3'
             );
             await db.close();
+        });
+    });
+    describe('attachment data cleanup on remove', () => {
+        it('should remove attachment binary data from storage when an individual attachment is removed', async () => {
+            const c = await humansCollection.createAttachments(1);
+            let doc = await c.findOne().exec(true);
+            const attachmentId = 'cat.txt';
+            const attachment = await doc.putAttachment({
+                id: attachmentId,
+                data: createBlob('meow I am a kitty with a knife', 'text/plain'),
+                type: 'text/plain'
+            });
+            const digest = attachment.digest;
+
+            // Verify attachment data is stored
+            const dataBefore = await c.storageInstance.getAttachmentData(doc.primary, attachmentId, digest);
+            assert.ok(dataBefore);
+
+            // Remove the individual attachment
+            doc = doc.getLatest();
+            const att = ensureNotFalsy(doc.getAttachment(attachmentId));
+            await att.remove();
+
+            // Verify attachment metadata is removed from the document
+            doc = await c.findOne().exec(true);
+            const shouldBeNull = doc.getAttachment(attachmentId);
+            assert.strictEqual(shouldBeNull, null);
+
+            // The attachment binary data should also be removed from storage
+            let hasThrown = false;
+            try {
+                await c.storageInstance.getAttachmentData(doc.primary, attachmentId, digest);
+            } catch (err) {
+                hasThrown = true;
+            }
+            assert.ok(hasThrown, 'Removed attachment binary data should be cleaned up from storage');
+
+            await c.database.remove();
         });
     });
 });

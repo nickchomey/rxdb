@@ -4,10 +4,29 @@
 // There are various equivalent ways to declare your Docusaurus config.
 // See: https://docusaurus.io/docs/api/docusaurus-config
 
+import { readFileSync } from 'node:fs';
 import type { Config } from '@docusaurus/types';
 import rehypePrettyCode from 'rehype-pretty-code';
 import type { Options as RehypePrettyCodeOptions, Theme } from 'rehype-pretty-code';
 import { createCssVariablesTheme, ThemeRegistrationAny } from 'shiki';
+import { EU_EEA_REGION_CODES } from './src/theme/eu-consent';
+import remarkArticleByline from './src/remark/article-byline';
+import remarkTableIcons from './src/remark/table-icons';
+
+/**
+ * Query for CSS imports that are loaded on demand,
+ * see the custom-webpack-tweaks plugin.
+ */
+const LAZY_CSS_QUERY = /lazy-css/;
+
+/**
+ * The RxDB version from the root package.json, used for the
+ * softwareVersion field of the JSON-LD structured data so it
+ * stays in sync with each release.
+ */
+const rxdbVersion: string = JSON.parse(
+    readFileSync(new URL('../package.json', import.meta.url), 'utf8')
+).version;
 
 const rehypePrettyCodeOptions: RehypePrettyCodeOptions = {
     theme: createCssVariablesTheme({
@@ -22,19 +41,61 @@ const rehypePrettyCodeOptions: RehypePrettyCodeOptions = {
 
 /** @type {import('@docusaurus/types').Config} */
 const config: Config = {
-    title: 'RxDB - JavaScript Database',
+    /**
+     * Docusaurus appends this to every page title as `<page title> | <title>`
+     * (see useTitleFormatter in @docusaurus/theme-common), so it doubles as the
+     * sitewide title suffix. Keep it short: Google truncates titles around 60
+     * characters and treats repeated boilerplate as a reason to rewrite the
+     * title link, which loses us control of the search listing.
+     * @link https://developers.google.com/search/docs/appearance/title-link
+     *
+     * Pages that need the longer descriptive form set it explicitly (the
+     * homepage and /consulting/ pass HOME_TITLE below).
+     */
+    title: 'RxDB',
     tagline: 'Realtime JavaScript Database',
-    favicon: '/img/favicon.png',
-    // Add multiple sizes + Apple touch icon (+ optional SVG)
+    favicon: '/files/logo/logo.svg',
     headTags: [
+        /**
+         * Google Consent Mode v2 default. For EU/EEA (and UK) regions the
+         * analytics and ad storage is denied until the visitor accepts in the
+         * client-side consent banner (see src/theme/consent-manager.ts).
+         * Google detects the region server-side from the IP, so this stays
+         * accurate independent of the timezone heuristic used to decide
+         * whether the banner is shown. The commands are queued on dataLayer
+         * before gtag.js boots, so the default applies to the very first hit.
+         *
+         * gtag.js itself is loaded by src/theme/Root.tsx after the analytics
+         * consent was given, on the first interaction of the visitor or 3 seconds
+         * after the page load. The config command then sends
+         * the page_view of the first page. Page views of client-side navigations
+         * are sent by the enhanced measurement of the GA4 data stream
+         * (browser history events).
+         */
+        {
+            tagName: 'script',
+            attributes: { type: 'text/javascript' },
+            innerHTML: `
+                window.dataLayer = window.dataLayer || [];
+                function gtag(){dataLayer.push(arguments);}
+                gtag('consent', 'default', {
+                    ad_storage: 'denied',
+                    ad_user_data: 'denied',
+                    ad_personalization: 'denied',
+                    analytics_storage: 'denied',
+                    wait_for_update: 500,
+                    region: ${JSON.stringify(EU_EEA_REGION_CODES)}
+                });
+                gtag('set', 'ads_data_redaction', true);
+                gtag('js', new Date());
+                gtag('config', 'G-62D63SY3S0');
+            `.replace(/\s+/g, ' ').trim(),
+        },
         { tagName: 'meta', attributes: { name: 'theme-color', content: '#ed168f' } },
-        { tagName: 'link', attributes: { rel: 'icon', type: 'image/svg+xml', href: '/files/logo/logo.svg' } },
+        // Provide the favicon as .ico in addition to the .svg set via the `favicon`
+        // field above, so browsers that do not support SVG favicons fall back to the .ico.
+        { tagName: 'link', attributes: { rel: 'icon', type: 'image/x-icon', href: '/files/logo/icon.ico' } },
         { tagName: 'link', attributes: { rel: 'apple-touch-icon', href: '/img/apple-touch-icon.png', sizes: '180x180' } },
-        { tagName: 'link', attributes: { rel: 'preconnect', href: 'https://consentcdn.cookiebot.com/' } },
-        { tagName: 'link', attributes: { rel: 'preconnect', href: 'https://consent.cookiebot.com/' } },
-        { tagName: 'link', attributes: { rel: 'preconnect', href: 'https://region1.analytics.google.com/' } },
-        { tagName: 'link', attributes: { rel: 'preconnect', href: 'https://www.redditstatic.com/' } },
-        { tagName: 'link', attributes: { rel: 'preconnect', href: 'https://pixel-config.reddit.com/' } },
         {
             tagName: 'script',
             attributes: { type: 'application/ld+json' },
@@ -46,6 +107,13 @@ const config: Config = {
                 'operatingSystem': 'Any',
                 'description': 'A fast, local-first, reactive NoSQL database for JavaScript applications. Supports offline-first sync, real-time replication, and works across browsers, Node.js, Electron, React Native, and Flutter.',
                 'url': 'https://rxdb.info',
+                'softwareVersion': rxdbVersion,
+                'license': 'https://github.com/pubkey/rxdb/blob/master/LICENSE.txt',
+                'downloadUrl': 'https://www.npmjs.com/package/rxdb',
+                'softwareHelp': {
+                    '@type': 'CreativeWork',
+                    'url': 'https://rxdb.info/quickstart.html',
+                },
                 'offers': {
                     '@type': 'Offer',
                     'price': '0',
@@ -64,6 +132,42 @@ const config: Config = {
                 },
             }),
         },
+        {
+            tagName: 'script',
+            attributes: { type: 'application/ld+json' },
+            innerHTML: JSON.stringify({
+                '@context': 'https://schema.org',
+                '@graph': [
+                    {
+                        '@type': 'Organization',
+                        '@id': 'https://rxdb.info/#organization',
+                        'name': 'RxDB',
+                        'url': 'https://rxdb.info',
+                        'logo': 'https://rxdb.info/files/logo/logo.svg',
+                        'foundingDate': '2016',
+                        'founder': {
+                            '@type': 'Person',
+                            'name': 'Daniel Meyer',
+                            'url': 'https://github.com/pubkey',
+                        },
+                        'sameAs': [
+                            'https://github.com/pubkey/rxdb',
+                            'https://twitter.com/rxdbjs',
+                            'https://www.linkedin.com/company/rxdb',
+                            'https://www.npmjs.com/package/rxdb',
+                        ],
+                    },
+                    {
+                        '@type': 'WebSite',
+                        '@id': 'https://rxdb.info/#website',
+                        'name': 'RxDB',
+                        'url': 'https://rxdb.info',
+                        'inLanguage': 'en',
+                        'publisher': { '@id': 'https://rxdb.info/#organization' },
+                    },
+                ],
+            }),
+        },
     ],
 
     // Set the production url of your site here
@@ -77,8 +181,43 @@ const config: Config = {
     organizationName: 'pubkey', // Usually your GitHub org/user name.
     projectName: 'rxdb', // Usually your repo name.
 
+    future: {
+        /**
+         * Docusaurus Faster: Rspack bundler, SWC loader and minifier,
+         * Lightning CSS minifier and SSG worker threads.
+         * @link https://docusaurus.io/blog/releases/3.6#docusaurus-faster
+         */
+        faster: {
+            swcJsLoader: true,
+            swcJsMinimizer: true,
+            /**
+             * The SWC HTML minifier also minifies the CSS inside inline <style> tags.
+             * Components like the docs animations render <style>{`...`}</style>,
+             * so the minified CSS in the HTML no longer matches the text that React
+             * renders on the client. React then throws a hydration error (#418) and
+             * renders the whole page content again, which delays the
+             * Largest Contentful Paint. The Terser HTML minifier keeps the CSS as is.
+             */
+            swcHtmlMinimizer: false,
+            lightningCssMinimizer: true,
+            mdxCrossCompilerCache: true,
+            rspackBundler: true,
+            rspackPersistentCache: true,
+            ssgWorkerThreads: true,
+        },
+        v4: {
+            /**
+             * Required by the ssgWorkerThreads option of experimental_faster.
+             */
+            removeLegacyPostBuildHeadAttribute: true,
+        },
+    },
     onBrokenLinks: 'throw',
-    onBrokenMarkdownLinks: 'throw',
+    markdown: {
+        hooks: {
+            onBrokenMarkdownLinks: 'throw',
+        },
+    },
 
     // Even if you don't use internationalization, you can use this field to set
     // useful metadata like html lang. For example, if your site is Chinese, you
@@ -87,6 +226,9 @@ const config: Config = {
         defaultLocale: 'en',
         locales: ['en'],
     },
+    clientModules: [
+        './src/client-modules/prefetch-on-hover.ts',
+    ],
     plugins: [
         [
             'docusaurus-plugin-llms',
@@ -110,6 +252,7 @@ All data access is reactive through RxJS Observables so that UI components updat
 
 Source code: https://github.com/pubkey/rxdb
 Website: https://rxdb.info
+Community and support: For help beyond these docs, the RxDB Discord is the fastest place to reach maintainers: https://rxdb.info/chat/
 
 Topic-specific documentation files:
 - [Core API](https://rxdb.info/llms-api.txt): RxDatabase, RxSchema, RxCollection, RxDocument, RxQuery
@@ -161,6 +304,7 @@ Topic-specific documentation files:
                     'rx-storage-sharding.md',
                     'rx-storage-localstorage-meta-optimizer.md',
                     'electron.md',
+                    'tauri-database.md',
                     // Replication
                     'replication.md',
                     'replication-http.md',
@@ -203,6 +347,7 @@ Topic-specific documentation files:
                     'fulltext-search.md',
                     'query-optimizer.md',
                     'webmcp.md',
+                    'dbviewer.md',
                     'third-party-plugins.md',
                     // Performance
                     'rx-storage-performance.md',
@@ -267,8 +412,25 @@ Topic-specific documentation files:
         function myWebpackTweaks() {
             return {
                 name: 'custom-webpack-tweaks',
-                configureWebpack(_config, _isServer, _utils) {
+                configureWebpack(webpackConfig, _isServer, _utils) {
+                    /**
+                     * Docusaurus merges all CSS into a single render-blocking
+                     * styles.css, including the CSS of lazy loaded chunks.
+                     * Stylesheets imported with the ?lazy-css query are excluded
+                     * from that and emitted as their own hashed file instead.
+                     * The import returns the URL of that file so the code can
+                     * load it with loadStylesheet() when it is needed.
+                     */
+                    webpackConfig.module.rules.forEach((rule: any) => {
+                        if (rule && rule.test instanceof RegExp && rule.test.test('x.css')) {
+                            rule.resourceQuery = { not: LAZY_CSS_QUERY };
+                        }
+                    });
                     return {
+                        // Emit source maps in the production build so tools like
+                        // Lighthouse can map the minified bundle back to the source
+                        // and give more detailed optimization tips.
+                        devtool: 'source-map',
                         resolve: {
                             alias: {
                                 // we no longer use prism, and highlight with Shiki on the server
@@ -282,6 +444,14 @@ Topic-specific documentation files:
                              * use html-preload on them.
                              */
                             rules: [
+                                {
+                                    test: /\.css$/i,
+                                    resourceQuery: LAZY_CSS_QUERY,
+                                    type: 'asset/resource',
+                                    generator: {
+                                        filename: 'assets/css/[name].[contenthash:8][ext]',
+                                    },
+                                },
                                 {
                                     test: /\.(woff(2)?|ttf|eot|otf)$/,
                                     type: 'asset/resource',
@@ -298,21 +468,6 @@ Topic-specific documentation files:
         },
     ],
     scripts: [
-        // {
-        //   id: 'CookieDeclaration',
-        //   src: 'https://consent.cookiebot.com/c429ebbd-6e92-4150-b700-ca186e06bc7c/cd.js',
-        //   type: 'text/javascript'
-        // }
-
-        // already included via google tag manager
-        // {
-        //   id: 'Cookiebot',
-        //   src: 'https://consent.cookiebot.com/uc.js?cbid=c429ebbd-6e92-4150-b700-ca186e06bc7c',
-        //   'data-cbid': 'c429ebbd-6e92-4150-b700-ca186e06bc7c',
-        //   'data-blockingmode': 'auto',
-        //   type: 'text/javascript',
-        //   async: true
-        // },
         /*
          * Pipedrive embedded chat.
          * Disabled because people should fill out the premium form
@@ -323,10 +478,6 @@ Topic-specific documentation files:
         //   type: 'text/javascript',
         //   async: true
         // }
-        // {
-        //   src: 'https://www.googletagmanager.com/gtag/js?id=G-62D63SY3S0',
-        //   async: true,
-        // },
     ],
 
     presets: [
@@ -334,18 +485,22 @@ Topic-specific documentation files:
             'classic',
             /** @type {import('@docusaurus/preset-classic').Options} */
             {
-                gtag: {
-                    trackingID: 'G-62D63SY3S0',
-                    anonymizeIP: false,
-                },
-                googleTagManager: {
-                    containerId: 'GTM-PL63TR5',
-                },
+                /**
+                 * Analytics is not loaded through the preset because the preset
+                 * injects the script directly into the head. gtag.js is loaded
+                 * by src/theme/Root.tsx after the consent, on the first interaction
+                 * or 3 seconds after the page load.
+                 */
                 sitemap: {
                     lastmod: 'date',
                     changefreq: 'weekly',
                     priority: 0.5,
                     filename: 'sitemap.xml',
+                    /**
+                     * The pages in /sem/ are landing pages for ads,
+                     * they must not be found via the search engines.
+                     */
+                    ignorePatterns: ['/sem/**'],
                 },
                 docs: {
                     sidebarPath: './sidebars.js',
@@ -353,17 +508,18 @@ Topic-specific documentation files:
                     path: './docs',
                     showLastUpdateTime: true,
                     breadcrumbs: false,
+                    remarkPlugins: [remarkArticleByline, remarkTableIcons],
                     // I disabled the editUrl because it just confuses users and does not look professional
                     // editUrl: 'https://github.com/pubkey/rxdb/tree/master/docs-src/',
                     beforeDefaultRehypePlugins: [
                         [rehypePrettyCode, rehypePrettyCodeOptions],
                     ],
                 },
-                // blog: {
-                //   showReadingTime: true,
-                //   editUrl:
-                //     'https://github.com/pubkey/rxdb/tree/master/docs/',
-                // },
+                /**
+                 * The docs have no blog. Without this, the preset
+                 * generates an empty /blog/ page.
+                 */
+                blog: false,
                 theme: {
                     customCss: './src/css/custom.css',
                 },
@@ -391,6 +547,8 @@ Topic-specific documentation files:
             logo: {
                 alt: 'RxDB',
                 src: 'files/logo/logo_text_white.svg',
+                width: 107,
+                height: 38,
             },
             items: [
                 {
@@ -411,6 +569,11 @@ Topic-specific documentation files:
                     dropdown: 'storages'
                 },
                 {
+                    href: '/premium/',
+                    label: 'Pricing',
+                    position: 'left',
+                },
+                {
                     href: '/consulting/',
                     label: 'Support',
                     position: 'left',
@@ -419,6 +582,7 @@ Topic-specific documentation files:
                     to: '/chat/',
                     target: '_blank',
                     label: ' ',
+                    'aria-label': 'Discord',
                     position: 'right',
                     className: 'navbar-icon navbar__item navbar-icon-discord'
                 },
@@ -426,6 +590,7 @@ Topic-specific documentation files:
                     to: '/code/',
                     target: '_blank',
                     label: ' ',
+                    'aria-label': 'GitHub',
                     position: 'right',
                     className: 'navbar-icon navbar__item navbar-icon-github'
                 },

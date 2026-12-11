@@ -8,21 +8,24 @@ import type {
     RxCollection,
     RxDatabase,
     RxDocument,
+    RxDocumentData,
     RxDocumentWriteData,
     RxLocalDocument,
     RxLocalDocumentData
 } from '../../types/index.d.ts';
 
 import {
+    distinctUntilChanged,
     filter,
     map,
     startWith,
-    mergeMap
+    concatMap
 } from 'rxjs';
 import { Observable } from 'rxjs';
 
-import { getLocalDocStateByParent } from './local-documents-helper.ts';
+import { getLocalDocStateByParent, throwLocalDocumentWriteError } from './local-documents-helper.ts';
 import { getSingleDocument, writeSingle } from '../../rx-storage-helper.ts';
+import { isRxDatabase } from '../../rx-database.ts';
 
 
 
@@ -53,31 +56,60 @@ export async function insertLocal<DocData extends Record<string, any> = any, Rea
             document: docData
         },
         'local-document-insert'
-    ).then(newDocData => state.docCache.getCachedRxDocument(newDocData) as any);
+    ).then(
+        newDocData => state.docCache.getCachedRxDocument(newDocData) as any,
+        err => throwLocalDocumentWriteError(this, id, err)
+    );
 }
 
 /**
  * save the local-document-data
  * overwrites existing if exists
  */
-export function upsertLocal<DocData extends Record<string, any> = any, Reactivity = unknown>(
+export async function upsertLocal<DocData extends Record<string, any> = any, Reactivity = unknown>(
     this: any,
     id: string,
     data: DocData
 ): Promise<RxLocalDocument<DocData, any, Reactivity>> {
-    return this.getLocal(id)
-        .then((existing: RxDocument) => {
-            if (!existing) {
+    const state = await getLocalDocStateByParent(this);
+    while (true) {
+        try {
+            const docDataFromCache = state.docCache.getLatestDocumentDataIfExists(id);
+
+            if (!docDataFromCache) {
                 // create new one
-                const docPromise = this.insertLocal(id, data);
-                return docPromise;
+                return await this.insertLocal(id, data);
             } else {
-                // update existing
-                return existing.incrementalModify(() => {
-                    return data;
-                });
+                /**
+                 * Update the existing document. The write can run on a deleted state,
+                 * for example when a remove was queued before, so it also un-deletes it.
+                 */
+                const writeResult = await state.incrementalWriteQueue.addWrite(
+                    docDataFromCache,
+                    (docData: any) => {
+                        docData.data = data;
+                        docData._deleted = false;
+                        return docData;
+                    }
+                );
+                return state.docCache.getCachedRxDocument(writeResult) as any;
             }
-        });
+        } catch (error: any) {
+            const err = error && error.code === 'CONFLICT' ? error.parameters.writeError : error;
+            if (err && err.status === 409) {
+                if (err.documentInDb) {
+                    state.docCache.getCachedRxDocument(err.documentInDb);
+                } else {
+                    const latestDoc = await getSingleDocument(state.storageInstance, id);
+                    if (latestDoc) {
+                        state.docCache.getCachedRxDocument(latestDoc);
+                    }
+                }
+                continue;
+            }
+            throw error;
+        }
+    }
 }
 
 export async function getLocal<DocData = any, Reactivity = unknown>(this: any, id: string): Promise<RxLocalDocument<DocData, any, Reactivity> | null> {
@@ -87,25 +119,61 @@ export async function getLocal<DocData = any, Reactivity = unknown>(this: any, i
     // check in doc-cache
     const found = docCache.getLatestDocumentDataIfExists(id);
     if (found) {
+        if (found._deleted) {
+            return null;
+        }
         return Promise.resolve(
             docCache.getCachedRxDocument(found) as any
         );
     }
 
-    // if not found, check in storage instance
-    return getSingleDocument(state.storageInstance, id)
-        .then((docData) => {
-            if (!docData) {
-                return null;
+    /**
+     * If not found, check in storage instance.
+     * Change events of documents that are not in the doc-cache are not stored anywhere.
+     * So when the document is written while the read is running,
+     * the read is repeated because its result might be an older state.
+     */
+    let docData: RxDocumentData<RxLocalDocumentData> | undefined;
+    let changedWhileReading = true;
+    while (changedWhileReading) {
+        changedWhileReading = false;
+        const sub = docCache.changes$.subscribe(events => {
+            if (events.some(event => event.documentId === id)) {
+                changedWhileReading = true;
             }
-            return state.docCache.getCachedRxDocument(docData) as any;
         });
+        try {
+            docData = await getSingleDocument(state.storageInstance, id);
+        } finally {
+            sub.unsubscribe();
+        }
+    }
+    if (!docData) {
+        return null;
+    }
+
+    /**
+     * Another call might have added a newer state to the doc-cache
+     * while the read was running, so return the latest known state.
+     */
+    docCache.getCachedRxDocument(docData);
+    const latest = docCache.getLatestDocumentData(id);
+    if (latest._deleted) {
+        return null;
+    }
+    return docCache.getCachedRxDocument(latest) as any;
 }
 
 export function getLocal$<DocData = any, Reactivity = unknown>(this: RxCollection, id: string): Observable<RxLocalDocument<DocData, any, Reactivity> | null> {
+    /**
+     * The event stream of a RxDatabase contains the events of all its collections.
+     * A local document of a collection can have the same id as a local document of the database,
+     * so events that belong to a collection must be skipped when the parent is the database.
+     */
+    const parentIsDatabase = isRxDatabase(this);
     return this.$.pipe(
         startWith(null),
-        mergeMap(async (cE: RxChangeEvent<RxLocalDocumentData> | null) => {
+        concatMap(async (cE: RxChangeEvent<RxLocalDocumentData> | null) => {
             if (cE) {
                 return {
                     changeEvent: cE
@@ -117,10 +185,14 @@ export function getLocal$<DocData = any, Reactivity = unknown>(this: RxCollectio
                 };
             }
         }),
-        mergeMap(async (changeEventOrDoc: { changeEvent?: RxChangeEvent<RxLocalDocumentData>; doc?: any }) => {
+        concatMap(async (changeEventOrDoc: { changeEvent?: RxChangeEvent<RxLocalDocumentData>; doc?: any }) => {
             if (changeEventOrDoc.changeEvent) {
                 const cE = changeEventOrDoc.changeEvent;
-                if (!cE.isLocal || cE.documentId !== id) {
+                if (
+                    !cE.isLocal ||
+                    cE.documentId !== id ||
+                    (parentIsDatabase && cE.collectionName)
+                ) {
                     return {
                         use: false
                     };
@@ -141,6 +213,12 @@ export function getLocal$<DocData = any, Reactivity = unknown>(this: RxCollectio
         filter((filterFlagged: { use: boolean; doc?: any }) => filterFlagged.use),
         map((filterFlagged: { use: boolean; doc?: any }) => {
             return filterFlagged.doc as any;
+        }),
+        distinctUntilChanged((
+            prev: RxLocalDocument<DocData, any, Reactivity> | null,
+            curr: RxLocalDocument<DocData, any, Reactivity> | null
+        ) => {
+            return (prev ? prev.revision : '') === (curr ? curr.revision : '');
         })
     );
 }

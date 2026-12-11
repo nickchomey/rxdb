@@ -13,6 +13,7 @@ import {
     readFolder,
     initDriveStructure,
     fillFileIfEtagMatches,
+    getFileEtag,
     DriveStructure,
     startTransaction,
     commitTransaction,
@@ -21,6 +22,7 @@ import {
     TRANSACTION_BLOCKED_FLAG,
     getDocumentFiles,
     insertDocumentFiles,
+    docIdFromFileName,
     isTransactionTimedOut,
     fetchDocumentContents,
     fetchChanges,
@@ -31,12 +33,15 @@ import {
     listFilesInFolder,
     handleUpstreamBatch,
     GoogleDriveCheckpointType,
+    GoogleDriveSpace,
     SyncOptionsGoogleDrive,
     GoogleDriveOptions,
     replicateGoogleDrive,
     SignalingState,
     cleanupOldSignalingMessages,
-    SignalingOptions
+    SignalingOptions,
+    readMessages,
+    insertMultipartFile
 } from '../src/plugins/replication-google-drive/index.ts';
 import config from './unit/config.ts';
 import {
@@ -45,10 +50,12 @@ import {
     ensureReplicationHasNoErrors,
     humansCollection,
     awaitCollectionsHaveEqualState,
-    isNode
+    isNode,
+    runReplicationBaseTestSuite
 } from '../plugins/test-utils/index.mjs';
 import { RxDBDevModePlugin } from '../plugins/dev-mode/index.mjs';
 import { RxDBLeaderElectionPlugin } from '../plugins/leader-election/index.mjs';
+import { RxDBAttachmentsPlugin } from '../plugins/attachments/index.mjs';
 
 import {
     startServer
@@ -59,7 +66,7 @@ import {
     RxReplicationWriteToMasterRow,
     WithDeletedAndAttachments
 } from '../src/index.ts';
-import { SimplePeerWrtc } from '../src/plugins/replication-webrtc/index.ts';
+import { SimplePeerWrtc, createSimplePeerWrtc } from '../src/plugins/replication-webrtc/index.ts';
 import Peer from 'simple-peer';
 
 
@@ -94,6 +101,7 @@ let wrtc: SimplePeerWrtc = 'not loaded' as any;
 describe('replication-google-drive.test.ts', function () {
     addRxPlugin(RxDBDevModePlugin);
     addRxPlugin(RxDBLeaderElectionPlugin);
+    addRxPlugin(RxDBAttachmentsPlugin);
     this.timeout(200 * 1000);
     let server: any;
     let serverUrl: string;
@@ -104,7 +112,7 @@ describe('replication-google-drive.test.ts', function () {
     async function syncOnce(
         collection: RxCollection<any, any, any, any>,
         googleDrive: GoogleDriveOptions,
-        syncOptions?: Pick<SyncOptionsGoogleDrive<any>, 'pull' | 'push'>
+        syncOptions?: Pick<SyncOptionsGoogleDrive<any>, 'pull' | 'push' | 'attachments'>
     ) {
         const replicationState = await replicateGoogleDrive({
             replicationIdentifier: 'foobar',
@@ -113,9 +121,11 @@ describe('replication-google-drive.test.ts', function () {
             live: false,
             pull: syncOptions?.pull ?? {},
             push: syncOptions?.push ?? {},
+            attachments: syncOptions?.attachments,
         });
         ensureReplicationHasNoErrors(replicationState as any);
         await replicationState.awaitInitialReplication();
+        await replicationState.cancel();
     }
 
     async function sync(
@@ -152,6 +162,7 @@ describe('replication-google-drive.test.ts', function () {
         authToken: string;
         apiEndpoint: string;
         folderPath: string;
+        space: GoogleDriveSpace;
         initData: DriveStructure;
         transactionTimeout: number;
         signalingOptions: SignalingOptions;
@@ -162,6 +173,7 @@ describe('replication-google-drive.test.ts', function () {
             authToken: 'valid-token',
             apiEndpoint: serverUrl,
             folderPath: 'rxdb-test-folder-' + randomToken(8),
+            space: 'drive',
             transactionTimeout: 500,
             initData: null as any,
             signalingOptions: { wrtc }
@@ -169,15 +181,11 @@ describe('replication-google-drive.test.ts', function () {
     });
 
     describe('init', () => {
-        it('import WebRTC polyfills on Node.js', () => {
+        it('import WebRTC polyfills on Node.js', async () => {
             if (isNode) {
-                // eslint-disable-next-line @typescript-eslint/no-require-imports
-                wrtc = require('wrtc');
-                // // @ts-ignore
-                // const wrtcModule = await import('node-datachannel/polyfill');
-                // wrtc = wrtcModule.default as any;
-                // const wsModule = await import('ws');
-                // webSocketConstructor = wsModule.WebSocket as unknown as SimplePeerWebSocketConstructor;
+                // @ts-ignore
+                const wrtcModule = await import('node-datachannel/polyfill');
+                wrtc = createSimplePeerWrtc(wrtcModule.default) as any;
             }
         });
     });
@@ -335,6 +343,7 @@ describe('replication-google-drive.test.ts', function () {
                 authToken: 'valid-token',
                 apiEndpoint: serverUrl,
                 folderPath: 'test-folder-' + Math.random(),
+                space: 'drive',
                 transactionTimeout: 1000,
                 initData: null as any,
                 signalingOptions: { wrtc }
@@ -419,6 +428,7 @@ describe('replication-google-drive.test.ts', function () {
                 authToken: 'valid-token',
                 apiEndpoint: serverUrl,
                 folderPath: 'test-folder-' + Math.random(),
+                space: 'drive',
                 transactionTimeout: 1000,
                 initData: null as any,
                 signalingOptions: { wrtc }
@@ -450,6 +460,24 @@ describe('replication-google-drive.test.ts', function () {
                 docs.map(d => (d as any)[PRIMARY_PATH])
             );
             assert.strictEqual(found.files.length, 10);
+        });
+        it('getDocumentFiles() with quotes, backslashes and query keywords in the ids', async () => {
+            const ids = ['a\'b\'c', 'a\\b', 'ab\\', 'a\\\'b', 'x or y', 'x and y', 'a(b', 'a)b'];
+            await insertDocumentFiles(
+                options,
+                options.initData,
+                PRIMARY_PATH,
+                ids.map(id => schemaObjects.humanData(id))
+            );
+            const found = await getDocumentFiles(
+                options,
+                options.initData,
+                ids
+            );
+            assert.deepStrictEqual(
+                found.files.map(f => docIdFromFileName(f.name)).sort(),
+                ids.slice(0).sort()
+            );
         });
         it('fetchDocumentContents()', async () => {
             const docs = new Array(10).fill(0).map(() => schemaObjects.humanData());
@@ -490,10 +518,11 @@ describe('replication-google-drive.test.ts', function () {
                 ids
             );
             const fileMetaByDocId: any = {};
-            found.files.forEach((file, i) => {
-                const docId = docs[i][PRIMARY_PATH];
-                fileMetaByDocId[docId] = { fileId: file.id, etag: ensureNotFalsy(file.etag) };
-            });
+            await Promise.all(found.files.map(async (file) => {
+                const docId = docIdFromFileName(file.name);
+                const etag = await getFileEtag(options, ensureNotFalsy(file.id));
+                fileMetaByDocId[docId] = { fileId: file.id, etag };
+            }));
             await updateDocumentFiles(
                 options,
                 PRIMARY_PATH,
@@ -525,10 +554,11 @@ describe('replication-google-drive.test.ts', function () {
                 ids
             );
             const fileMetaByDocId: any = {};
-            found.files.forEach(file => {
-                const docId = file.name.split('.')[0];
-                fileMetaByDocId[docId] = { fileId: file.id, etag: ensureNotFalsy(file.etag) };
-            });
+            await Promise.all(found.files.map(async (file) => {
+                const docId = docIdFromFileName(file.name);
+                const etag = await getFileEtag(options, ensureNotFalsy(file.id));
+                fileMetaByDocId[docId] = { fileId: file.id, etag };
+            }));
 
             await updateDocumentFiles(
                 options,
@@ -556,6 +586,7 @@ describe('replication-google-drive.test.ts', function () {
                 authToken: 'valid-token',
                 apiEndpoint: serverUrl,
                 folderPath: 'test-folder-' + Math.random(),
+                space: 'drive',
                 transactionTimeout: 1000,
                 initData: null as any,
                 signalingOptions: { wrtc }
@@ -658,11 +689,12 @@ describe('replication-google-drive.test.ts', function () {
                     options.initData,
                     [firstDoc.passportId]
                 );
+                const etag = await getFileEtag(options, ensureNotFalsy(docFiles.files[0].id));
                 await updateDocumentFiles(
                     options,
                     PRIMARY_PATH,
                     [firstDoc],
-                    { [firstDoc.passportId]: { fileId: docFiles.files[0].id, etag: ensureNotFalsy(docFiles.files[0].etag) } }
+                    { [firstDoc.passportId]: { fileId: docFiles.files[0].id, etag } }
                 );
 
                 const changesAfterUpdate = await fetchChanges<HumanDocumentType>(
@@ -684,6 +716,7 @@ describe('replication-google-drive.test.ts', function () {
                 authToken: 'valid-token',
                 apiEndpoint: serverUrl,
                 folderPath: 'test-folder-' + Math.random(),
+                space: 'drive',
                 transactionTimeout: 1000,
                 initData: null as any,
                 signalingOptions: { wrtc }
@@ -700,6 +733,24 @@ describe('replication-google-drive.test.ts', function () {
                     rows
                 );
                 assert.deepStrictEqual(conflictResult.conflicts, []);
+            });
+            it('should not have a conflict on updates of documents with dots in the id', async () => {
+                const docs = ['a.b', 'a.b.c', '1.0', 'foo.json'].map(id => schemaObjects.humanData(id));
+                await insertDocumentFiles(
+                    options,
+                    options.initData,
+                    PRIMARY_PATH,
+                    docs.map(doc => toRxDocumentData(doc))
+                );
+                const rows = docs.map(doc => toWriteRow(Object.assign({}, doc, { firstName: 'changed' }), doc));
+                const conflictResult = await fetchConflicts(
+                    options,
+                    options.initData,
+                    PRIMARY_PATH,
+                    rows
+                );
+                assert.deepStrictEqual(conflictResult.conflicts, []);
+                assert.strictEqual(conflictResult.nonConflicts.length, docs.length);
             });
         });
         describe('WAL file', () => {
@@ -796,6 +847,35 @@ describe('replication-google-drive.test.ts', function () {
                     options.initData.docsFolderId
                 );
                 assert.strictEqual(docsFiles.length, 20);
+            });
+            it('process a wal file with document ids that are names of Object.prototype members', async () => {
+                const ids = ['constructor', 'toString', 'hasOwnProperty', 'valueOf', '__proto__'];
+                async function processRows(age: number) {
+                    await writeToWal(
+                        options,
+                        options.initData,
+                        ids.map(id => toWriteRow(schemaObjects.humanData(id, age)))
+                    );
+                    await processWalFile(
+                        options,
+                        options.initData,
+                        PRIMARY_PATH
+                    );
+                    const docsFiles = await listFilesInFolder(
+                        options,
+                        options.initData.docsFolderId
+                    );
+                    const contents = await fetchDocumentContents<WithDeletedAndAttachments<HumanDocumentType>>(
+                        options,
+                        docsFiles.map(d => d.id)
+                    );
+                    assert.deepStrictEqual(
+                        contents.ordered.map(doc => doc.passportId + ':' + doc.age).sort(),
+                        ids.map(id => id + ':' + age).sort()
+                    );
+                }
+                await processRows(1);
+                await processRows(2);
             });
             it('process a non-empty wal file with updates', async () => {
                 const rows = new Array(10).fill(0).map((_, i) => toWriteRow(schemaObjects.humanData('doc-' + i)));
@@ -938,6 +1018,163 @@ describe('replication-google-drive.test.ts', function () {
             c1.database.close();
             c2.database.close();
         });
+
+        it('should push an update of a document with an attachment when attachments are disabled', async () => {
+            const c1 = await humansCollection.createAttachments(0);
+            const doc = await c1.insert(schemaObjects.humanData('att-disabled-update', 1));
+            await doc.putAttachment({
+                id: 'local.txt',
+                data: new Blob(['local'], { type: 'text/plain' }),
+                type: 'text/plain'
+            });
+            async function pushOnce() {
+                const replicationState = await replicateGoogleDrive<any>({
+                    replicationIdentifier: 'push-only',
+                    collection: c1,
+                    googleDrive: options,
+                    live: false,
+                    push: {},
+                    attachments: false
+                });
+                ensureReplicationHasNoErrors(replicationState as any);
+                await replicationState.awaitInitialReplication();
+                await replicationState.cancel();
+            }
+            await pushOnce();
+            await doc.getLatest().incrementalPatch({ age: 99 });
+            await pushOnce();
+
+            assert.strictEqual(doc.getLatest().age, 99, 'the local update must not be reverted');
+
+            const c2 = await humansCollection.createAttachments(0);
+            await syncOnce(c2, options, { attachments: false });
+            const doc2 = await c2.findOne('att-disabled-update').exec(true);
+            assert.strictEqual(doc2.age, 99, 'the update must be pushed');
+
+            await c1.database.close();
+            await c2.database.close();
+        });
+    });
+    /**
+     * Base replication tests shared across all replication backends.
+     * Each test gets a fresh server state via the `beforeEach` above, so
+     * `cleanUpServer` is a no-op here.
+     */
+    runReplicationBaseTestSuite({
+        cleanUpServer: async () => { /* fresh folder path from beforeEach */ },
+        startReplication: async (collection: RxCollection<any>) => {
+            const replicationState = await replicateGoogleDrive<any>({
+                replicationIdentifier: 'foobar-base-suite',
+                collection,
+                googleDrive: options,
+                live: true,
+                pull: {},
+                push: {},
+            });
+            ensureReplicationHasNoErrors(replicationState as any);
+            return replicationState;
+        },
+        syncOnce: (collection: RxCollection<any>) => syncOnce(collection, options),
+        getAllServerDocs: async () => {
+            const initData = await initDriveStructure(options);
+            /**
+             * The WAL must be read before the files are listed.
+             * A concurrent processWalFile() first writes the document files
+             * and then clears the WAL, so reading in this order
+             * always sees a pushed document in at least one of both places.
+             */
+            const walContent = await readWalContent<any>(options, initData);
+            const files = await listFilesInFolder(options, initData.docsFolderId);
+            const contents = await fetchDocumentContents<any>(options, files.map(f => f.id));
+            const docs: any[] = [...contents.ordered];
+            if (walContent.rows) {
+                const existingIds = new Set(docs.map((d: any) => d[PRIMARY_PATH]));
+                for (const row of walContent.rows) {
+                    const docId = (row.newDocumentState as any)[PRIMARY_PATH];
+                    if (existingIds.has(docId)) {
+                        const idx = docs.findIndex((d: any) => d[PRIMARY_PATH] === docId);
+                        docs[idx] = row.newDocumentState;
+                    } else {
+                        existingIds.add(docId);
+                        docs.push(row.newDocumentState);
+                    }
+                }
+            }
+            return docs;
+        },
+        softDeletes: true,
+        isDeleted: (doc: any) => doc._deleted === true,
+        getPrimaryOfServerDoc: (doc: any) => doc.passportId,
+        syncOnceWithAttachments: (collection: RxCollection<any>) => syncOnce(collection, options),
+        syncOnceWithAttachmentsDisabled: (collection: RxCollection<any>) => syncOnce(collection, options, {
+            attachments: false
+        })
+    });
+    describe('appDataFolder space', () => {
+        function appDataOptions(folderPath: string = '') {
+            return {
+                oauthClientId: 'mock-client-id',
+                authToken: 'valid-token',
+                apiEndpoint: serverUrl,
+                folderPath,
+                space: 'appDataFolder' as const,
+                transactionTimeout: 500,
+                initData: null as any,
+                signalingOptions: { wrtc }
+            };
+        }
+        it('initDriveStructure() should not throw with empty folderPath', async () => {
+            const initData = await initDriveStructure(appDataOptions());
+            assert.ok(initData.replicationIdentifier);
+            assert.strictEqual(initData.rootFolderId, 'appDataFolder');
+        });
+        it('should scope list requests to the appDataFolder space and parent there', async () => {
+            const originalFetch = globalThis.fetch;
+            const listUrls: string[] = [];
+            const createBodies: any[] = [];
+            globalThis.fetch = ((input: any, init: any) => {
+                const url = typeof input === 'string' ? input : input.url;
+                const method = (init && init.method) || 'GET';
+                if (url.includes('/drive/v3/files') && method === 'GET') {
+                    listUrls.push(url);
+                }
+                if (
+                    url.includes('/drive/v3/files') &&
+                    method === 'POST' &&
+                    init && typeof init.body === 'string'
+                ) {
+                    try {
+                        createBodies.push(JSON.parse(init.body));
+                    } catch (_err) { }
+                }
+                return originalFetch(input, init);
+            }) as any;
+            try {
+                await initDriveStructure(appDataOptions('app-' + randomToken(8)));
+            } finally {
+                globalThis.fetch = originalFetch;
+            }
+            assert.ok(listUrls.length > 0, 'should have made list requests');
+            assert.ok(
+                listUrls.every(u => u.includes('spaces=appDataFolder')),
+                'every files.list request must scope to the appDataFolder space'
+            );
+            const rootChild = createBodies.find(b => b.parents && b.parents.includes('appDataFolder'));
+            assert.ok(rootChild, 'the top folder must be created with parent appDataFolder');
+        });
+        it('should round-trip documents through the appDataFolder', async () => {
+            const folderPath = 'app-' + randomToken(8);
+            const c1 = await humansCollection.create(1);
+            const c2 = await humansCollection.create(0);
+
+            await syncOnce(c1, appDataOptions(folderPath));
+            await syncOnce(c2, appDataOptions(folderPath));
+
+            await awaitCollectionsHaveEqualState(c1, c2);
+
+            c1.database.close();
+            c2.database.close();
+        });
     });
     describe('WebRTC signaling', () => {
         beforeEach(async () => {
@@ -946,6 +1183,7 @@ describe('replication-google-drive.test.ts', function () {
                 authToken: 'valid-token',
                 apiEndpoint: serverUrl,
                 folderPath: 'test-folder-' + Math.random(),
+                space: 'drive',
                 transactionTimeout: 1000,
                 initData: null as any,
                 signalingOptions: { wrtc }
@@ -983,6 +1221,84 @@ describe('replication-google-drive.test.ts', function () {
             );
             await state.close();
         });
+        it('should not read new messages on visibilitychange after close()', async () => {
+            const g: any = globalThis;
+            const hadWindow = Object.prototype.hasOwnProperty.call(g, 'window');
+            const hadDocument = Object.prototype.hasOwnProperty.call(g, 'document');
+            const previousWindow = g.window;
+            const previousDocument = g.document;
+            if (!hadWindow) {
+                g.window = new EventTarget();
+            }
+            if (!hadDocument) {
+                g.document = new EventTarget();
+            }
+            try {
+                const state = new SignalingState(
+                    options,
+                    options.initData,
+                    { wrtc }
+                );
+                await state.processNewMessages();
+                state.close();
+
+                let resetCalls = 0;
+                state.resetReadLoop = () => {
+                    resetCalls++;
+                    return Promise.resolve();
+                };
+                g.window.dispatchEvent(new Event('online'));
+                g.document.dispatchEvent(new Event('visibilitychange'));
+                assert.strictEqual(resetCalls, 0);
+            } finally {
+                if (!hadWindow) {
+                    delete g.window;
+                } else {
+                    g.window = previousWindow;
+                }
+                if (!hadDocument) {
+                    delete g.document;
+                } else {
+                    g.document = previousDocument;
+                }
+            }
+        });
+        it('should not create peers from a read that was queued when close() was called', async () => {
+            const otherState = new SignalingState(
+                options,
+                options.initData,
+                { wrtc }
+            );
+            await otherState.sendMessage({ i: 'exist' });
+
+            const state = new SignalingState(
+                options,
+                options.initData,
+                { wrtc }
+            );
+            state.close();
+            // resolves after the reads that were queued before close()
+            await state.processNewMessages();
+            assert.strictEqual(state.peerBySenderId.size, 0);
+
+            otherState.close();
+        });
+        it('should not skip a message that was sent in the same millisecond as an already read one', async () => {
+            const processedMessageIds = new Set<string>();
+            const signalingFolderId = options.initData.signalingFolderId;
+
+            /**
+             * now() can return the same millisecond with a different
+             * decimal part, like 1794000000000.01 and 1794000000000.02
+             */
+            await insertMultipartFile(options, signalingFolderId, 'sender_1794000000000.01_msgone.json', { nr: 1 });
+            const firstRead = await readMessages(options, options.initData, processedMessageIds);
+            assert.deepStrictEqual(firstRead.map(m => m.data), [{ nr: 1 }]);
+
+            await insertMultipartFile(options, signalingFolderId, 'sender_1794000000000.02_msgtwo.json', { nr: 2 });
+            const secondRead = await readMessages(options, options.initData, processedMessageIds);
+            assert.deepStrictEqual(secondRead.map(m => m.data), [{ nr: 2 }]);
+        });
         it('two clients should now about each other', async () => {
             const state1 = new SignalingState(
                 options,
@@ -1017,6 +1333,24 @@ describe('replication-google-drive.test.ts', function () {
             await state1.close();
             await state2.close();
         });
+        it('a new session should connect to a peer that already has signaling messages for an earlier session', async () => {
+            const signalingOptions: SignalingOptions = { wrtc, config: { iceServers: [] } };
+            const isConnectedTo = (state: SignalingState, other: SignalingState) => {
+                const peer = state.peerBySenderId.get(other.sessionId);
+                return !!peer && peer.connected;
+            };
+            const stayingState = new SignalingState(options, options.initData, signalingOptions);
+            let reconnectingState = new SignalingState(options, options.initData, signalingOptions);
+            for (let i = 0; i < 6; i++) {
+                const state = reconnectingState;
+                await waitUntil(() => isConnectedTo(stayingState, state) && isConnectedTo(state, stayingState), 15000);
+                state.close();
+                reconnectingState = new SignalingState(options, options.initData, signalingOptions);
+                stayingState.resetReadLoop();
+            }
+            reconnectingState.close();
+            stayingState.close();
+        });
     });
     describe('live replication', () => {
         beforeEach(async () => {
@@ -1025,6 +1359,7 @@ describe('replication-google-drive.test.ts', function () {
                 authToken: 'valid-token',
                 apiEndpoint: serverUrl,
                 folderPath: 'test-folder-' + Math.random(),
+                space: 'drive',
                 transactionTimeout: 1000,
                 initData: null as any,
                 signalingOptions: { wrtc, config: { iceServers: [] } }
@@ -1073,6 +1408,105 @@ describe('replication-google-drive.test.ts', function () {
 
             collectionA.database.close();
             collectionB.database.close();
+        });
+        it('should sync a write that happens while the WebRTC connection is dropped', async () => {
+            const collectionA = await humansCollection.createHumanWithTimestamp(0, 'aa' + randomToken(10), false);
+            const collectionB = await humansCollection.createHumanWithTimestamp(0, 'bb' + randomToken(10), false);
+
+            const replicationStateA = await sync(collectionA, options, options.signalingOptions);
+            const replicationStateB = await sync(collectionB, options, options.signalingOptions);
+            const signalingA = ensureNotFalsy(replicationStateA.signalingState);
+            const signalingB = ensureNotFalsy(replicationStateB.signalingState);
+            await waitUntil(() => {
+                const peerA = signalingA.peerBySenderId.get(signalingB.sessionId);
+                const peerB = signalingB.peerBySenderId.get(signalingA.sessionId);
+                return !!peerA && peerA.connected && !!peerB && peerB.connected;
+            }, 20 * 1000);
+
+            // drop the WebRTC connection
+            ensureNotFalsy(signalingA.peerBySenderId.get(signalingB.sessionId)).destroy();
+            await waitUntil(() => signalingA.peerBySenderId.size === 0 && signalingB.peerBySenderId.size === 0, 10 * 1000);
+            await replicationStateB.awaitInSync();
+            await wait(500);
+
+            await collectionA.insert(schemaObjects.humanWithTimestampData({ id: 'while-dropped', name: 'x' }));
+            await replicationStateA.awaitInSync();
+
+            await waitUntil(async () => {
+                const doc = await collectionB.findOne('while-dropped').exec();
+                return !!doc;
+            }, 20 * 1000, 200);
+
+            collectionA.database.close();
+            collectionB.database.close();
+        });
+        it('pause() directly after the creation should pause the started replication', async () => {
+            const collection = await humansCollection.createHumanWithTimestamp(0, 'aa' + randomToken(10), false);
+            const replicationState = await replicateGoogleDrive<any>({
+                replicationIdentifier: 'foobar',
+                collection,
+                googleDrive: options,
+                signalingOptions: options.signalingOptions,
+                live: true,
+                pull: {},
+                push: {}
+            });
+            const signalingState = ensureNotFalsy(replicationState.signalingState);
+
+            await replicationState.pause();
+            assert.strictEqual(replicationState.isPaused(), true);
+            assert.strictEqual(signalingState.closed, true);
+
+            const startPromise = replicationState.start();
+            await replicationState.pause();
+            await startPromise;
+            assert.strictEqual(replicationState.isPaused(), true);
+            assert.strictEqual(ensureNotFalsy(replicationState.signalingState).closed, true);
+
+            await replicationState.start();
+            assert.strictEqual(replicationState.isPaused(), false);
+            assert.strictEqual(ensureNotFalsy(replicationState.signalingState).closed, false);
+            await replicationState.awaitInitialReplication();
+
+            await replicationState.cancel();
+            await collection.database.close();
+        });
+        it('pause() should close the signaling state and start() should open a new one', async () => {
+            const collectionA = await humansCollection.createHumanWithTimestamp(0, 'aa' + randomToken(10), false);
+            const collectionB = await humansCollection.createHumanWithTimestamp(0, 'bb' + randomToken(10), false);
+            const collectionC = await humansCollection.createHumanWithTimestamp(0, 'cc' + randomToken(10), false);
+            const collectionD = await humansCollection.createHumanWithTimestamp(0, 'dd' + randomToken(10), false);
+            const replicationState = await sync(collectionA, options, options.signalingOptions);
+            const firstSignalingState = ensureNotFalsy(replicationState.signalingState);
+            assert.strictEqual(firstSignalingState.closed, false);
+
+            await replicationState.pause();
+            assert.strictEqual(firstSignalingState.closed, true);
+
+            await collectionC.insert(schemaObjects.humanWithTimestampData({ id: 'during-pause' }));
+            await syncOnce(collectionC, options);
+
+            await replicationState.start();
+            const secondSignalingState = ensureNotFalsy(replicationState.signalingState);
+            assert.ok(secondSignalingState !== firstSignalingState);
+            assert.strictEqual(secondSignalingState.closed, false);
+            await waitUntil(async () => !!(await collectionA.findOne('during-pause').exec()), 20000);
+
+            await collectionD.insert(schemaObjects.humanWithTimestampData({ id: 'after-resume' }));
+            await syncOnce(collectionD, options);
+            await sync(collectionB, options, options.signalingOptions);
+            await waitUntil(async () => !!(await collectionA.findOne('after-resume').exec()), 20000);
+
+            await replicationState.cancel();
+            assert.strictEqual(secondSignalingState.closed, true);
+
+            await assertThrows(() => replicationState.start(), 'RxError', 'RC_START_CANCELED');
+            assert.ok(replicationState.signalingState === secondSignalingState);
+
+            await collectionA.database.close();
+            await collectionB.database.close();
+            await collectionC.database.close();
+            await collectionD.database.close();
         });
     });
 });

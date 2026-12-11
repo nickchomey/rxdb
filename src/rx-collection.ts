@@ -21,7 +21,8 @@ import {
     normalizeInlineAttachments,
     createRxCollectionStorageInstance,
     removeCollectionStorages,
-    ensureRxCollectionIsNotClosed
+    ensureRxCollectionIsNotClosed,
+    isWriteAllowed
 } from './rx-collection-helper.ts';
 import {
     createRxQuery,
@@ -51,10 +52,12 @@ import {
     runAsyncPluginHooks,
     runPluginHooks
 } from './hooks.ts';
+import { fillPrimaryKey } from './rx-schema-helper.ts';
 
 import {
     Subscription,
     Observable,
+    ReplaySubject,
     Subject
 } from 'rxjs';
 
@@ -66,10 +69,13 @@ import type {
     RxDocument,
     RxDumpCollection,
     RxDumpCollectionAny,
+    RxDumpOptions,
+    RxDumpImportConflictMode,
     MangoQuery,
     MangoQueryNoLimit,
     RxCacheReplacementPolicy,
     RxStorageWriteError,
+    RxStorageWriteErrorConflict,
     RxDocumentData,
     RxStorageInstanceCreationParams,
     BulkWriteRow,
@@ -87,7 +93,8 @@ import type {
     MangoQuerySelectorAndIndex,
     MigrationStrategies,
     WebMCPOptions,
-    WebMCPLogEvent
+    WebMCPLogEvent,
+    WithInlineAttachments
 } from './types/index.d.ts';
 
 import {
@@ -163,7 +170,8 @@ export class RxCollectionBase<
         public options: any = {},
         public cacheReplacementPolicy: RxCacheReplacementPolicy = defaultCacheReplacementPolicy,
         public statics: KeyFunctionMap = {},
-        public conflictHandler: RxConflictHandler<RxDocumentType> = defaultConflictHandler
+        public conflictHandler: RxConflictHandler<RxDocumentType> = defaultConflictHandler,
+        public liveQueryUpdateThrottleTime: number | undefined = undefined
     ) {
         _applyHookFunctions(this.asRxCollection);
 
@@ -228,6 +236,20 @@ export class RxCollectionBase<
     public onClose: (() => MaybePromise<any>)[] = [];
     public closed = false;
 
+    /**
+     * Emits once and completes when the collection gets closed.
+     * Replays that emit to late subscribers so that observables
+     * which are subscribed after the close can complete directly.
+     */
+    public readonly closed$ = new ReplaySubject<void>(1);
+
+    /**
+     * Set to true while a schema migration is running for this collection.
+     * Writes are blocked while this is true to ensure the migration
+     * replication can fill the new storage without external interference.
+     */
+    public migrationInProgress = false;
+
     public onRemove: (() => MaybePromise<any>)[] = [];
 
     public async prepare(): Promise<void> {
@@ -239,11 +261,12 @@ export class RxCollectionBase<
              * while not awaiting the database.close() call to improve the test times.
              * So when reopening collections and the OPEN_COLLECTIONS size is full,
              * we retry after some times to account for this.
+             * Use a higher retry count to account for slow storage backends like MongoDB
+             * where tests hold collections open for several seconds.
              */
             let count = 0;
-            let startTime = 0;
-            while (count < 35 && OPEN_COLLECTIONS.size >= NON_PREMIUM_COLLECTION_LIMIT) {
-                startTime = Date.now();
+            const startTime = Date.now();
+            while (count < 60 && OPEN_COLLECTIONS.size >= NON_PREMIUM_COLLECTION_LIMIT) {
                 await this.promiseWait(30);
                 count++;
             }
@@ -283,7 +306,7 @@ export class RxCollectionBase<
             this.storageInstance,
             this.schema.primaryPath,
             (newData, oldData) => beforeDocumentUpdateWrite(this as any, newData, oldData),
-            result => this._runHooks('post', 'save', result)
+            result => this._runHooks('post', 'save', result, this._docCache.getCachedRxDocument(result))
         );
 
         this.$ = this.eventBulks$.pipe(
@@ -308,6 +331,7 @@ export class RxCollectionBase<
                 return createNewRxDocument(this.asRxCollection, documentConstructor, docData);
             }
         );
+        this._subs.push(this._docCache.changesSub);
 
 
         const listenToRemoveSub = this.database.internalStore.changeStream().pipe(
@@ -375,9 +399,9 @@ export class RxCollectionBase<
     }
 
     async insert(
-        json: RxDocumentType | RxDocument
-    ): Promise<RxDocument<RxDocumentType, OrmMethods>> {
-        ensureRxCollectionIsNotClosed(this);
+        json: WithInlineAttachments<RxDocumentType> | RxDocument<RxDocumentType>
+    ): Promise<RxDocument<RxDocumentType, OrmMethods, Reactivity>> {
+        isWriteAllowed(this);
         const writeResult = await this.bulkInsert([json as any]);
 
         const isError = writeResult.error[0];
@@ -387,14 +411,14 @@ export class RxCollectionBase<
     }
 
     async insertIfNotExists(
-        json: RxDocumentType | RxDocument
-    ): Promise<RxDocument<RxDocumentType, OrmMethods>> {
+        json: RxDocumentType | RxDocument<RxDocumentType>
+    ): Promise<RxDocument<RxDocumentType, OrmMethods, Reactivity>> {
         const writeResult = await this.bulkInsert([json as any]);
         if (writeResult.error.length > 0) {
             const error = writeResult.error[0];
             if (error.status === 409) {
                 const conflictDocData = error.documentInDb;
-                return mapDocumentsDataToCacheDocs(this._docCache, [conflictDocData])[0];
+                return mapDocumentsDataToCacheDocs(this._docCache, [conflictDocData])[0] as any;
 
             } else {
                 throw error;
@@ -404,12 +428,12 @@ export class RxCollectionBase<
     }
 
     async bulkInsert(
-        docsData: RxDocumentType[]
+        docsData: (WithInlineAttachments<RxDocumentType> | RxDocument<RxDocumentType>)[]
     ): Promise<{
-        success: RxDocument<RxDocumentType, OrmMethods>[];
+        success: RxDocument<RxDocumentType, OrmMethods, Reactivity>[];
         error: RxStorageWriteError<RxDocumentType>[];
     }> {
-        ensureRxCollectionIsNotClosed(this);
+        isWriteAllowed(this);
         /**
          * Optimization shortcut,
          * do nothing when called with an empty array
@@ -434,9 +458,16 @@ export class RxCollectionBase<
         if (this.hasHooks('pre', 'insert')) {
             insertRows = await Promise.all(
                 docsData.map(docData => {
-                    const useDocData = fillObjectDataBeforeInsert(this.schema, docData);
+                    const useDocData = fillObjectDataBeforeInsert(this.schema, docData, true);
                     return this._runHooks('pre', 'insert', useDocData)
                         .then(() => {
+                            if (typeof this.schema.jsonSchema.primaryKey !== 'string') {
+                                fillPrimaryKey(
+                                    this.schema.primaryPath as any,
+                                    this.schema.jsonSchema as any,
+                                    useDocData as any
+                                );
+                            }
                             ids.add((useDocData as any)[primaryPath]);
                             return { document: useDocData };
                         });
@@ -503,14 +534,21 @@ export class RxCollectionBase<
             insertRows,
             RX_COLLECTION_BULK_INSERT_CONTEXT
         );
+        if (overwritable.isDevMode()) {
+            overwritable.deepFreezeWhenDevMode(
+                getWrittenDocumentsFromBulkWriteResponse(primaryPath, insertRows, results)
+            );
+        }
 
 
         /**
          * Often the user does not need to access the RxDocuments of the bulkInsert() call.
          * So we transform the data to RxDocuments only if needed to use less CPU performance.
          */
-        let rxDocuments: RxDocument<RxDocumentType, OrmMethods>[];
+        let rxDocuments: RxDocument<RxDocumentType, OrmMethods, Reactivity>[];
         const collection = this;
+        const changeEventBuffer = this._changeEventBuffer;
+        const counterAfterWrite = changeEventBuffer.getCounter();
         const ret = {
             get success() {
                 if (!rxDocuments) {
@@ -519,7 +557,16 @@ export class RxCollectionBase<
                         insertRows,
                         results
                     );
-                    rxDocuments = mapDocumentsDataToCacheDocs<RxDocumentType, OrmMethods>(collection._docCache, success);
+                    rxDocuments = mapDocumentsDataToCacheDocs<RxDocumentType, OrmMethods>(collection._docCache, success) as any;
+                    /**
+                     * The written states are older than the stored ones
+                     * when the documents have been changed in the meantime.
+                     */
+                    if (changeEventBuffer.getCounter() !== counterAfterWrite) {
+                        collection._docCache.onChangeEvents(
+                            changeEventBuffer.getFrom(counterAfterWrite + 1) || changeEventBuffer.getBuffer()
+                        );
+                    }
                 }
                 return rxDocuments;
             },
@@ -555,10 +602,10 @@ export class RxCollectionBase<
          */
         idsOrDocs: string[] | RxDocument<RxDocumentType>[]
     ): Promise<{
-        success: RxDocument<RxDocumentType, OrmMethods>[];
+        success: RxDocument<RxDocumentType, OrmMethods, Reactivity>[];
         error: RxStorageWriteError<RxDocumentType>[];
     }> {
-        ensureRxCollectionIsNotClosed(this);
+        isWriteAllowed(this);
         const primaryPath = this.schema.primaryPath;
         /**
          * Optimization shortcut,
@@ -571,17 +618,18 @@ export class RxCollectionBase<
             };
         }
 
-        let rxDocumentMap: Map<string, RxDocument<RxDocumentType, OrmMethods>>;
+        let rxDocumentMap: Map<string, RxDocument<RxDocumentType, OrmMethods, Reactivity>>;
         if (typeof idsOrDocs[0] === 'string') {
             rxDocumentMap = await this.findByIds(idsOrDocs as string[]).exec();
         } else {
             rxDocumentMap = new Map();
-            (idsOrDocs as RxDocument<RxDocumentType, OrmMethods>[]).forEach(d => rxDocumentMap.set(d.primary, d));
+            (idsOrDocs as RxDocument<RxDocumentType, OrmMethods, Reactivity>[]).forEach(d => rxDocumentMap.set(d.primary, d));
         }
 
         const docsData: RxDocumentData<RxDocumentType>[] = [];
         const docsMap: Map<string, RxDocumentData<RxDocumentType>> = new Map();
-        Array.from(rxDocumentMap.values()).forEach(rxDocument => {
+        const rxDocuments = Array.from(rxDocumentMap.values());
+        rxDocuments.forEach(rxDocument => {
             const data: RxDocumentData<RxDocumentType> = rxDocument.toMutableJSON(true) as any;
             docsData.push(data);
             docsMap.set(rxDocument.primary, data);
@@ -593,11 +641,16 @@ export class RxCollectionBase<
                 return this._runHooks('pre', 'remove', doc, rxDocumentMap.get(primary));
             })
         );
-        const removeDocs: BulkWriteRow<RxDocumentType>[] = docsData.map(doc => {
+        /**
+         * The preRemove hooks are allowed to mutate the plain data,
+         * so the previous state must be the stored state of the RxDocument.
+         * Storages derive the old index strings from it.
+         */
+        const removeDocs: BulkWriteRow<RxDocumentType>[] = docsData.map((doc, idx) => {
             const writeDoc = flatClone(doc);
             writeDoc._deleted = true;
             return {
-                previous: doc,
+                previous: rxDocuments[idx]._data,
                 document: writeDoc
             };
         });
@@ -613,11 +666,11 @@ export class RxCollectionBase<
             results
         );
 
-        const deletedRxDocuments: RxDocument<RxDocumentType, OrmMethods>[] = [];
+        const deletedRxDocuments: RxDocument<RxDocumentType, OrmMethods, Reactivity>[] = [];
         const successIds: string[] = success.map(d => {
             const id = d[primaryPath] as string;
             const doc = this._docCache.getCachedRxDocument(d);
-            deletedRxDocuments.push(doc);
+            deletedRxDocuments.push(doc as any);
             return id;
         });
 
@@ -643,16 +696,54 @@ export class RxCollectionBase<
     /**
      * same as bulkInsert but overwrites existing document with same primary
      */
-    async bulkUpsert(docsData: Partial<RxDocumentType>[], options?: UpsertOptions): Promise<{
-        success: RxDocument<RxDocumentType, OrmMethods>[];
+    async bulkUpsert(docsData: (WithInlineAttachments<Partial<RxDocumentType>> | RxDocument<RxDocumentType>)[], options?: UpsertOptions): Promise<{
+        success: RxDocument<RxDocumentType, OrmMethods, Reactivity>[];
         error: RxStorageWriteError<RxDocumentType>[];
     }> {
-        ensureRxCollectionIsNotClosed(this);
+        isWriteAllowed(this);
         const insertData: RxDocumentType[] = [];
         const useJsonByDocId: Map<string, RxDocumentType> = new Map();
+        const primaryPath = this.schema.primaryPath;
+        const deleteExisting = options?.deleteExistingAttachments === true;
+        let attachmentsNormalized: Promise<any> | undefined;
+
+        const success: RxDocument<RxDocumentType, OrmMethods, Reactivity>[] = [];
+        const error: RxStorageWriteError<RxDocumentType>[] = [];
+
+        /**
+         * Updates a document that exists already.
+         * This uses the incremental write queue so that the update
+         * runs in call order with the other incremental writes of that document.
+         */
+        const updates: Promise<any>[] = [];
+        const updateExisting = (docData: RxDocumentData<RxDocumentType>) => {
+            const update = this.incrementalWriteQueue.addWrite(
+                docData,
+                (docWriteData: any): any => {
+                    const getWriteData = () => {
+                        const writeData: any = getFromMapOrThrow(useJsonByDocId, docData[primaryPath] as any);
+                        return _upsertWriteData(writeData, docWriteData, writeData._attachments, deleteExisting);
+                    };
+                    return attachmentsNormalized ? attachmentsNormalized.then(getWriteData) : getWriteData();
+                }
+            ).then(
+                writeResult => success.push(this._docCache.getCachedRxDocument(writeResult) as any),
+                err => {
+                    // a write error of the storage is returned like the write errors of the insert
+                    if (!err.parameters || !err.parameters.writeError) {
+                        throw err;
+                    }
+                    error.push(err.parameters.writeError);
+                }
+            );
+            // the rejection is handled when all updates are awaited
+            update.catch(() => { });
+            updates.push(update);
+        };
 
         // First pass: synchronous work — schema filling and primary key validation
         const preparedDocs: RxDocumentType[] = [];
+        const ids = new Set<string>();
         for (const docData of docsData) {
             const useJson = fillObjectDataBeforeInsert(this.schema, docData);
             const primary: string = useJson[this.schema.primaryPath] as any;
@@ -663,6 +754,7 @@ export class RxCollectionBase<
                     schema: this.schema.jsonSchema
                 });
             }
+            ids.add(primary);
             preparedDocs.push(useJson);
         }
 
@@ -685,59 +777,50 @@ export class RxCollectionBase<
                 }
             }
             if (normalizePromises.length > 0) {
-                await Promise.all(normalizePromises);
+                attachmentsNormalized = Promise.all(normalizePromises);
             }
         }
+
+        /**
+         * A document that is known to exist is updated directly, without trying to insert it first.
+         * Not possible when the insert must run to call the preInsert hooks
+         * or to throw on duplicate primary keys.
+         */
+        const updateKnown = !this.hasHooks('pre', 'insert') && ids.size === preparedDocs.length;
         for (const useJson of preparedDocs) {
-            const primary: string = (useJson as any)[this.schema.primaryPath];
+            const primary: string = (useJson as any)[primaryPath];
             useJsonByDocId.set(primary, useJson);
-            insertData.push(useJson);
+            const docDataFromCache = updateKnown && this._docCache.getLatestDocumentDataIfExists(primary);
+            if (docDataFromCache && !docDataFromCache._deleted) {
+                updateExisting(docDataFromCache);
+            } else {
+                insertData.push(useJson);
+            }
         }
 
+        if (attachmentsNormalized) {
+            await attachmentsNormalized;
+        }
         const insertResult = await this.bulkInsert(insertData);
-        const success = insertResult.success.slice(0);
-        const error: RxStorageWriteError<RxDocumentType>[] = [];
-
-        // update the ones that existed already
-        await Promise.all(
-            insertResult.error.map(async (err) => {
-                if (err.status !== 409) {
-                    error.push(err);
-                } else {
-                    const id = err.documentId;
-                    const writeData = getFromMapOrThrow(useJsonByDocId, id);
-                    const docDataInDb = ensureNotFalsy(err.documentInDb);
-                    const newAttachments = (writeData as any)._attachments;
-                    const deleteExisting = options?.deleteExistingAttachments === true;
-                    const newDoc = await this.incrementalWriteQueue.addWrite(
-                        docDataInDb,
-                        (docWriteData: any): any => {
-                            return Object.assign({}, writeData, {
-                                _attachments: deleteExisting
-                                    ? newAttachments
-                                    : Object.assign(
-                                        {},
-                                        docWriteData._attachments,
-                                        newAttachments
-                                    )
-                            });
-                        }
-                    ).then(writeResult => this._docCache.getCachedRxDocument(writeResult) as any);
-                    success.push(newDoc as any);
-                }
-            })
-        );
+        insertResult.error.forEach(err => {
+            if (err.status !== 409) {
+                error.push(err);
+            } else {
+                updateExisting(ensureNotFalsy(err.documentInDb));
+            }
+        });
+        await Promise.all(updates);
         return {
             error,
-            success
+            success: insertResult.success.concat(success)
         };
     }
 
     /**
      * same as insert but overwrites existing document with same primary
      */
-    async upsert(json: Partial<RxDocumentType>, options?: UpsertOptions): Promise<RxDocument<RxDocumentType, OrmMethods>> {
-        ensureRxCollectionIsNotClosed(this);
+    async upsert(json: WithInlineAttachments<Partial<RxDocumentType>> | RxDocument<RxDocumentType>, options?: UpsertOptions): Promise<RxDocument<RxDocumentType, OrmMethods, Reactivity>> {
+        isWriteAllowed(this);
         const bulkResult = await this.bulkUpsert([json], options);
         throwIfIsStorageWriteError<RxDocumentType>(
             this.asRxCollection,
@@ -751,8 +834,8 @@ export class RxCollectionBase<
     /**
      * upserts to a RxDocument, uses incrementalModify if document already exists
      */
-    incrementalUpsert(json: Partial<RxDocumentType>, options?: UpsertOptions): Promise<RxDocument<RxDocumentType, OrmMethods>> {
-        ensureRxCollectionIsNotClosed(this);
+    incrementalUpsert(json: WithInlineAttachments<Partial<RxDocumentType>> | RxDocument<RxDocumentType>, options?: UpsertOptions): Promise<RxDocument<RxDocumentType, OrmMethods, Reactivity>> {
+        isWriteAllowed(this);
         const useJson = fillObjectDataBeforeInsert(this.schema, json);
         const primary: string = useJson[this.schema.primaryPath] as any;
         if (!primary) {
@@ -764,57 +847,81 @@ export class RxCollectionBase<
         const hasAttachments = !!this.schema.jsonSchema.attachments;
         const deleteExisting = options?.deleteExistingAttachments === true;
 
-        // ensure that it won't try 2 parallel runs
-        let queue = this._incrementalUpsertQueues.get(primary);
-        if (!queue) {
-            queue = PROMISE_RESOLVE_VOID;
-        }
-        queue = queue
-            // Normalize array-format attachments to map format
-            .then(() => {
-                if (hasAttachments) {
-                    const atts = (useJson as any)._attachments;
-                    if (atts == null || Object.keys(atts).length === 0) {
-                        return {};
-                    } else {
-                        return normalizeInlineAttachments(this.database.hashFunction, atts);
-                    }
+        // Normalize array-format attachments to map format
+        const attachmentsPromise = PROMISE_RESOLVE_VOID.then(() => {
+            if (hasAttachments) {
+                const atts = (useJson as any)._attachments;
+                if (atts == null || Object.keys(atts).length === 0) {
+                    return {};
+                } else {
+                    return normalizeInlineAttachments(this.database.hashFunction, atts);
                 }
-                return (useJson as any)._attachments;
-            })
+            }
+            return (useJson as any)._attachments;
+        });
+        // the rejection is handled by the write that uses the promise, which can be at a later time
+        attachmentsPromise.catch(() => { });
+
+        /**
+         * The write is added to the incremental write queue at call time,
+         * so that it runs in call order with the incremental writes
+         * of the RxDocument, which use the same queue.
+         * When the document is not in the cache, the write waits in the queue until
+         * the document was found or another write to the document provides its state.
+         */
+        const writeQueue = this.incrementalWriteQueue;
+        const modifier = (docWriteData: any): any => attachmentsPromise.then(
+            newAttachments => _upsertWriteData(useJson, docWriteData, newAttachments, deleteExisting)
+        );
+        let write: Promise<RxDocumentData<RxDocumentType>> | undefined;
+        const addWrite = (docData?: RxDocumentData<RxDocumentType>) => {
+            write = writeQueue.addWrite(docData, modifier, true, primary);
+            // the rejection is handled when the calls before this one have settled
+            write.catch(() => { });
+            return write;
+        };
+        // a write that still waits is not needed when this call inserts the document or fails
+        const removeWrite = () => {
+            if (writeQueue.removeWrite(primary, modifier)) {
+                write = undefined;
+            }
+        };
+        addWrite(this._docCache.getLatestDocumentDataIfExists(primary));
+
+        // ensure that it won't try 2 parallel runs
+        const result = (this._incrementalUpsertQueues.get(primary) || PROMISE_RESOLVE_VOID)
+            .then(() => attachmentsPromise)
             .then((normalizedAttachments) => {
                 (useJson as any)._attachments = normalizedAttachments;
-                return _incrementalUpsertEnsureRxDocumentExists(this as any, primary as any, useJson);
+                return _incrementalUpsertEnsureRxDocumentExists(this as any, primary as any, useJson, removeWrite);
             })
             .then((wasInserted) => {
-                if (!wasInserted.inserted) {
-                    const doc = wasInserted.doc;
-                    const newAttachments = (useJson as any)._attachments;
-                    return this.incrementalWriteQueue.addWrite(
-                        doc._data as RxDocumentData<RxDocumentType>,
-                        (docWriteData: any): any => {
-                            return Object.assign({}, useJson, {
-                                _attachments: deleteExisting
-                                    ? newAttachments
-                                    : Object.assign(
-                                        {},
-                                        docWriteData._attachments,
-                                        newAttachments
-                                    )
-                            });
-                        }
-                    ).then(writeResult => this._docCache.getCachedRxDocument(writeResult) as any);
-                } else {
-                    return wasInserted.doc;
-                }
+                const docData: RxDocumentData<RxDocumentType> = wasInserted.doc._data as any;
+                writeQueue.setDocumentState(docData);
+                return wasInserted.inserted ?
+                    wasInserted.doc :
+                    (write || addWrite(docData)).then(writeResult => this._docCache.getCachedRxDocument(writeResult) as any);
             });
+
+        /**
+         * The stored queue never rejects, so that a failed call
+         * does not make the later calls for the same primary fail.
+         * The entry is removed when no newer call has been queued behind it.
+         */
+        const settled = () => {
+            removeWrite();
+            if (this._incrementalUpsertQueues.get(primary) === queue) {
+                this._incrementalUpsertQueues.delete(primary);
+            }
+        };
+        const queue: Promise<void> = result.then(settled, settled);
         this._incrementalUpsertQueues.set(primary, queue);
-        return queue;
+        return result;
     }
 
     find(queryObj?: MangoQuery<RxDocumentType>): RxQuery<
         RxDocumentType,
-        RxDocument<RxDocumentType, OrmMethods>[],
+        RxDocument<RxDocumentType, OrmMethods, Reactivity>[],
         OrmMethods,
         Reactivity
     > {
@@ -838,7 +945,7 @@ export class RxCollectionBase<
         queryObj?: MangoQueryNoLimit<RxDocumentType> | string
     ): RxQuery<
         RxDocumentType,
-        RxDocument<RxDocumentType, OrmMethods> | null,
+        RxDocument<RxDocumentType, OrmMethods, Reactivity> | null,
         OrmMethods,
         Reactivity
     > {
@@ -878,7 +985,7 @@ export class RxCollectionBase<
         return query as any;
     }
 
-    count(queryObj?: MangoQuerySelectorAndIndex<RxDocumentType>): RxQuery<
+    count(queryObj?: MangoQuerySelectorAndIndex<RxDocumentType> & Pick<MangoQuery<RxDocumentType>, 'skip' | 'limit'>): RxQuery<
         RxDocumentType,
         number,
         OrmMethods,
@@ -900,7 +1007,7 @@ export class RxCollectionBase<
         ids: string[]
     ): RxQuery<
         RxDocumentType,
-        Map<string, RxDocument<RxDocumentType, OrmMethods>>,
+        Map<string, RxDocument<RxDocumentType, OrmMethods, Reactivity>>,
         OrmMethods,
         Reactivity
     > {
@@ -919,16 +1026,21 @@ export class RxCollectionBase<
     /**
      * Export collection to a JSON friendly format.
      */
-    exportJSON(): Promise<RxDumpCollection<RxDocumentType>>;
-    exportJSON(): Promise<RxDumpCollectionAny<RxDocumentType>>;
-    exportJSON(): Promise<any> {
+    exportJSON(_options?: RxDumpOptions): Promise<RxDumpCollection<RxDocumentType>>;
+    exportJSON(_options?: RxDumpOptions): Promise<RxDumpCollectionAny<RxDocumentType>>;
+    exportJSON(_options?: RxDumpOptions): Promise<any> {
         throw pluginMissing('json-dump');
     }
 
     /**
      * Import the parsed JSON export into the collection.
      * @param _exportedJSON The previously exported data from the `<collection>.exportJSON()` method.
+     * @param _conflictMode What to do with documents of the dump that already exist in the collection. [default='skip']
      */
+    importJSON(
+        _exportedJSON: RxDumpCollectionAny<RxDocumentType>,
+        _conflictMode?: RxDumpImportConflictMode
+    ): Promise<void>;
     importJSON(_exportedJSON: RxDumpCollectionAny<RxDocumentType>): Promise<void> {
         throw pluginMissing('json-dump');
     }
@@ -937,7 +1049,7 @@ export class RxCollectionBase<
         throw pluginMissing('webmcp');
     }
 
-    insertCRDT(_updateObj: CRDTEntry<any> | CRDTEntry<any>[]): RxDocument<RxDocumentType, OrmMethods> {
+    insertCRDT(_updateObj: CRDTEntry<any> | CRDTEntry<any>[]): Promise<RxDocument<RxDocumentType, OrmMethods, Reactivity>> {
         throw pluginMissing('crdt');
     }
 
@@ -983,11 +1095,15 @@ export class RxCollectionBase<
 
         const runName = parallel ? 'parallel' : 'series';
 
-        this.hooks[key] = this.hooks[key] || {};
-        this.hooks[key][when] = this.hooks[key][when] || {
-            series: [],
-            parallel: []
-        };
+        if (!this.hooks[key]) {
+            this.hooks[key] = {} as any;
+        }
+        if (!this.hooks[key][when]) {
+            this.hooks[key][when] = {
+                series: [],
+                parallel: []
+            };
+        }
         this.hooks[key][when][runName].push(boundFun);
     }
 
@@ -1068,11 +1184,31 @@ export class RxCollectionBase<
         return ret;
     }
 
-    async close(): Promise<boolean> {
+    /**
+     * Contains the promise of the currently running close() call
+     * so that concurrent calls share one run
+     * instead of closing the collection multiple times.
+     */
+    private closePromise: Promise<boolean> | null = null;
+
+    close(): Promise<boolean> {
         if (this.closed) {
             return PROMISE_RESOLVE_FALSE;
         }
+        if (!this.closePromise) {
+            this.closePromise = this._close().catch(err => {
+                /**
+                 * When closing failed, a later call
+                 * must be able to run the close logic again.
+                 */
+                this.closePromise = null;
+                throw err;
+            });
+        }
+        return this.closePromise;
+    }
 
+    private async _close(): Promise<boolean> {
         OPEN_COLLECTIONS.delete(this);
 
 
@@ -1085,6 +1221,8 @@ export class RxCollectionBase<
          * instead of sending requests to a closed storage.
          */
         this.closed = true;
+        this.closed$.next();
+        this.closed$.complete();
 
 
         Array.from(this.timeouts).forEach(timeout => clearTimeout(timeout));
@@ -1167,13 +1305,33 @@ function _applyHookFunctions(
 }
 
 /**
+ * Returns the data that an upsert writes to a document that exists already.
+ */
+function _upsertWriteData(
+    writeData: any,
+    docWriteData: any,
+    newAttachments: any,
+    deleteExisting: boolean
+) {
+    return Object.assign({}, writeData, {
+        _attachments: deleteExisting || docWriteData._deleted
+            ? newAttachments
+            : {
+                ...docWriteData._attachments,
+                ...newAttachments
+            }
+    });
+}
+
+/**
  * ensures that the given document exists
  * @return promise that resolves with new doc and flag if inserted
  */
 function _incrementalUpsertEnsureRxDocumentExists<RxDocType>(
     rxCollection: RxCollection<RxDocType>,
     primary: string,
-    json: any
+    json: any,
+    beforeInsert: () => void
 ): Promise<
     {
         doc: RxDocument<RxDocType>;
@@ -1194,10 +1352,22 @@ function _incrementalUpsertEnsureRxDocumentExists<RxDocType>(
     return rxCollection.findOne(primary).exec()
         .then(doc => {
             if (!doc) {
-                return rxCollection.insert(json).then(newDoc => ({
-                    doc: newDoc,
-                    inserted: true
-                }));
+                beforeInsert();
+                return rxCollection.insert(json)
+                    .then(newDoc => ({
+                        doc: newDoc,
+                        inserted: true
+                    }))
+                    .catch((err) => {
+                        if ((err as any).code === 'CONFLICT') {
+                            const writeError: RxStorageWriteErrorConflict<RxDocType> = err.parameters.writeError;
+                            return {
+                                doc: rxCollection._docCache.getCachedRxDocument(writeError.documentInDb),
+                                inserted: false
+                            };
+                        }
+                        throw err;
+                    });
             } else {
                 return {
                     doc,
@@ -1225,7 +1395,8 @@ export async function createRxCollection(
         localDocuments = false,
         cacheReplacementPolicy = defaultCacheReplacementPolicy,
         conflictHandler = defaultConflictHandler,
-        storageInstance
+        storageInstance,
+        liveQueryUpdateThrottleTime = undefined
     }: any
 ): Promise<RxCollection> {
     if (!storageInstance) {
@@ -1263,7 +1434,8 @@ export async function createRxCollection(
         options,
         cacheReplacementPolicy,
         statics,
-        conflictHandler
+        conflictHandler,
+        liveQueryUpdateThrottleTime
     );
 
     try {
@@ -1302,15 +1474,32 @@ export async function createRxCollection(
          */
         if (autoMigrate && collection.schema.version !== 0) {
             await collection.migratePromise();
+        } else if (
+            collection.migrationInProgress &&
+            !(await collection.migrationNeeded())
+        ) {
+            /**
+             * Without autoMigrate, writes must only be blocked
+             * when there is something to migrate.
+             */
+            collection.migrationInProgress = false;
         }
 
     } catch (err) {
         /**
          * If the collection creation fails,
-         * we yet have to close the storage instances.
+         * the collection must be closed so that its storage instance,
+         * its timeouts and everything that was started by the plugin hooks is stopped.
+         * A closed collection also does not call close() again when its meta document
+         * gets deleted, which would remove a later collection with the same name
+         * from database.collections.
+         * When close() fails because prepare() has failed before the storage instance
+         * was wrapped, the given storage instance is closed directly.
          */
-        OPEN_COLLECTIONS.delete(collection);
-        await storageInstance.close();
+        await collection.close().catch(() => {
+            collection.closed = true;
+            return storageInstance.close();
+        });
         throw err;
     }
 

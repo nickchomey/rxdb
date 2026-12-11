@@ -5,7 +5,9 @@ description: Set up GraphQL-based replication with RxDB including pull, push, an
 image: /headers/replication-graphql.jpg
 ---
 
-# Replication with GraphQL
+import {HeadlineWithIcon} from '@site/src/components/headline-with-icon';
+
+# <HeadlineWithIcon h1 icon={<img src="/files/icons/graphql.svg" alt="GraphQL" />}>Replication with GraphQL</HeadlineWithIcon>
 
 The GraphQL replication provides handlers for GraphQL to run [replication](./replication.md) with GraphQL as the transport layer.
 
@@ -177,14 +179,21 @@ import { replicateGraphQL } from 'rxdb/plugins/replication-graphql';
 const replicationState = replicateGraphQL(
     {
         collection: myRxCollection,
+        replicationIdentifier: 'my-graphql-replication',
         // urls to the GraphQL endpoints
         url: {
             http: 'http://example.com/graphql'
         },
         pull: {
             queryBuilder: pullQueryBuilder, // the queryBuilder from above
-            modifier: doc => doc, // (optional) modifies all pulled documents before they are handled by RxDB
-            dataPath: undefined, // (optional) specifies the object path to access the document(s). Otherwise, the first result of the response data is used.
+            // (optional) modifies all pulled documents
+            // before they are handled by RxDB
+            modifier: doc => doc,
+            // (optional) specifies the object path to
+            // access the document(s). Otherwise, the
+            // first result of the response data
+            // is used.
+            dataPath: undefined,
             /**
              * Amount of documents that the remote will send in one request.
              * If the response contains less than [batchSize] documents,
@@ -246,6 +255,7 @@ With the queryBuilder, you can then setup the push-replication.
 const replicationState = replicateGraphQL(
     {
         collection: myRxCollection,
+        replicationIdentifier: 'my-graphql-replication',
         // urls to the GraphQL endpoints
         url: {
             http: 'http://example.com/graphql'
@@ -254,12 +264,14 @@ const replicationState = replicateGraphQL(
             queryBuilder: pushQueryBuilder, // the queryBuilder from above
             /**
              * batchSize (optional)
-             * Amount of document that will be pushed to the server in a single request.
+             * Amount of document that will be pushed
+             * to the server in a single request.
              */
             batchSize: 5,
             /**
              * modifier (optional)
-             * Modifies all pushed documents before they are sent to the GraphQL endpoint.
+             * Modifies all pushed documents before
+             * they are sent to the GraphQL endpoint.
              * Returning null will skip the document.
              */
             modifier: doc => doc
@@ -307,16 +319,18 @@ const pullStreamQueryBuilder = (headers) => {
 };
 ```
 
-With the `pullStreamQueryBuilder` you can then start a realtime replication.
+With the `pullStreamQueryBuilder` you can then start a realtime replication. The websocket subscription of the pull stream is closed when you call [`pause()`](./rx-replication-state.md#pause) or `cancel()`, and `start()` after a pause opens a new one.
 
 ```js
 const replicationState = replicateGraphQL(
     {
         collection: myRxCollection,
+        replicationIdentifier: 'my-graphql-replication',
         // urls to the GraphQL endpoints
         url: {
             http: 'http://example.com/graphql',
-            ws: 'ws://example.com/subscriptions' // <- The websocket has to use a different url.
+            // The websocket has to use a different url.
+            ws: 'ws://example.com/subscriptions'
         },
         push: {
             batchSize: 100,
@@ -329,13 +343,25 @@ const replicationState = replicateGraphQL(
             batchSize: 100,
             queryBuilder: pullQueryBuilder,
             streamQueryBuilder: pullStreamQueryBuilder,
-            includeWsHeaders: false, // Includes headers as connection parameter to Websocket.
+            // Includes headers as connection
+            // parameter to Websocket.
+            includeWsHeaders: false,
 
-            // Websocket options that can be passed as a parameter to initialize the subscription
-            // Can be applied anything from the graphql-ws ClientOptions - https://the-guild.dev/graphql/ws/docs/interfaces/client.ClientOptions
-            // Except these parameters: 'url', 'shouldRetry', 'webSocketImpl' - locked for internal usage
-            // Note: if you provide connectionParams as a wsOption, make sure it returns any necessary headers (e.g. authorization)
-            // because providing your own connectionParams prevents headers from being included automatically
+            // Websocket options that can be passed
+            // as a parameter to initialize the
+            // subscription
+            // Can be applied anything from the
+            // graphql-ws ClientOptions:
+            // https://the-guild.dev/graphql/ws/docs/client/interfaces/ClientOptions
+            // Except these parameters: 'url',
+            // 'shouldRetry', 'webSocketImpl' -
+            // locked for internal usage
+            // Note: if you provide connectionParams
+            // as a wsOption, make sure it returns any
+            // necessary headers (e.g. authorization)
+            // because providing your own
+            // connectionParams prevents headers from
+            // being included automatically
             wsOptions: { 
                 retryAttempts: 10,
             }
@@ -396,11 +422,20 @@ const replicationState: RxGraphQLReplicationState<RxDocType> = replicateGraphQL(
         pull: {
             responseModifier: async function(
                 plainResponse, // the exact response that was returned from the server
-                origin, // either 'handler' if plainResponse came from the pull.handler, or 'stream' if it came from the pull.stream
-                requestCheckpoint // if origin==='handler', the requestCheckpoint contains the checkpoint that was sent to the backend
+                // either 'handler' if plainResponse
+                // came from the pull.handler,
+                // or 'stream' if it came from
+                // the pull.stream
+                origin,
+                // if origin==='handler', the
+                // requestCheckpoint contains the
+                // checkpoint that was sent to
+                // the backend
+                requestCheckpoint
             ) {
                 /**
-                 * In this example we aggregate the checkpoint from the documents array
+                 * In this example we aggregate the
+                 * checkpoint from the documents array
                  * that was returned from the graphql endpoint.
                  */
                 const docs = plainResponse;
@@ -429,7 +464,8 @@ type PushResponse {
 }
 
 type Mutation {
-    # Returns a PushResponse type that contains the conflicts along with other information
+    # Returns a PushResponse type that contains
+    # the conflicts along with other information
     pushHuman(rows: [HumanInputPushRow!]): PushResponse!
 }
 ```
@@ -444,7 +480,9 @@ const replicationState: RxGraphQLReplicationState<RxDocType> = replicateGraphQL(
         push: {
             responseModifier: async function (plainResponse) {
                 /**
-                 * In this example we aggregate the conflicting documents from a response object
+                 * In this example we aggregate the
+                 * conflicting documents from a
+                 * response object
                  */
                 return plainResponse.conflicts;
             },
@@ -459,10 +497,12 @@ const replicationState: RxGraphQLReplicationState<RxDocType> = replicateGraphQL(
 
 RxDB provides the helper functions `graphQLSchemaFromRxSchema()`, `pullQueryBuilderFromRxSchema()`, `pullStreamBuilderFromRxSchema()` and `pushQueryBuilderFromRxSchema()` that can be used to generate handlers and schemas from the [RxJsonSchema](./rx-schema.md). To learn how to use them, please inspect the [GraphQL Example](https://github.com/pubkey/rxdb/tree/master/examples/graphql).
 
+`graphQLSchemaFromRxSchema()` can only generate GraphQL types for fields with a fully described structure. When a field is an object without `properties` or an array without `items`, the [dev-mode plugin](./dev-mode.md) makes it throw a [`GQL5`](./errors.md#GQL5) error that contains the `collection` and the `field` path. Without dev-mode this check does not run and the error of the `get-graphql-from-jsonschema` dependency is thrown instead. The `GQL5` error is also thrown for a field without `type` (for example a field that only has `enum`), a field with `type: 'null'`, and a `type` list that combines `object` or `array` with another type. To fix this, define the `properties`, `items`, or `type` of that field, or add the top-level field to `ignoreInputKeys` and `ignoreOutputKeys`. A `type` list with `null` like `['string', 'null']` is supported and becomes a nullable GraphQL field, which means the field is not marked as required with `!`.
+
 
 ### RxGraphQLReplicationState
 
-When you call `myCollection.syncGraphQL()` it returns a `RxGraphQLReplicationState` which can be used to subscribe to events, for debugging or other functions. It extends the [RxReplicationState](./replication.md) with some GraphQL specific methods.
+When you call `replicateGraphQL()` it returns a `RxGraphQLReplicationState` which can be used to subscribe to events, for debugging or other functions. It extends the [RxReplicationState](./rx-replication-state.md) with some GraphQL specific methods.
 
 #### .setHeaders()
 

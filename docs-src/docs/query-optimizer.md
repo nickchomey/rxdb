@@ -9,7 +9,7 @@ import {PremiumBlock} from '@site/src/components/premium-block';
 
 # Query Optimizer
 
-The query optimizer can be used to determine which index is the best to use for a given query.
+The query optimizer can be used to determine which index is the best to use for a given query. To see which index a single query uses right now, run it with the Explain button of the [database viewer](./db-viewer.md).
 Because RxDB is used in client side applications, it cannot do any background checks or measurements to optimize the query plan because that would cause significant performance problems.
 
 <PremiumBlock />
@@ -74,5 +74,5 @@ const bestIndexes = await findBestIndex({
 
 - It is very important that you use **production like** `testData`. Finding the best index heavily depends on data distribution and amount of stored/queried documents. For example if you store and query users with an `age` field, it makes no sense to just use a random number for the age because in production the `age` of your users is not equally distributed.
 
-- The higher you set `runs`, the more test cycles will be performed and the more **significant** will be the time measurements which leads to a better index selection.
+- The higher you set `runs` (default: `20`), the more test cycles will be performed and the more **significant** will be the time measurements which leads to a better index selection.
 

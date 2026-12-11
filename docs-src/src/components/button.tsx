@@ -4,6 +4,7 @@ import {
   MouseEventHandler,
   useState,
 } from 'react';
+import { iconAlt } from './icon-alt';
 
 type ButtonProps = {
   children: ReactNode;
@@ -14,6 +15,7 @@ type ButtonProps = {
   className?: string;
   href?: string;
   target?: '_blank';
+  tabIndex?: number;
 };
 
 const styles: Record<string, CSSProperties> = {
@@ -64,14 +66,15 @@ export function Button({
   style,
   className,
   href,
-  target
+  target,
+  tabIndex
 }: ButtonProps) {
   const [hovered, setHovered] = useState(false);
   const [mousePos, setMousePos] = useState<{ x: number; y: number; } | null>(
     null
   );
 
-  const mergedClassName = `padding-button${className ? ` ${className}` : ''}`;
+  const mergedClassName = `padding-button rxui-button${primary ? '' : ' rxui-button-secondary'}${className ? ` ${className}` : ''}`;
 
   const baseStyle = {
     ...styles.base,
@@ -129,7 +132,8 @@ export function Button({
           {typeof icon === 'string' ? (
             <img
               src={icon}
-              alt=""
+              alt={iconAlt(icon)}
+              aria-hidden
               style={{ width: 20, height: 20, display: 'inline-block' }}
               loading="lazy"
             />
@@ -144,7 +148,7 @@ export function Button({
 
   if (href) {
     return (
-      <a href={href} target={target} onClick={onClick} {...commonProps}>
+      <a href={href} target={target} tabIndex={tabIndex} onClick={onClick} {...commonProps}>
         {content}
       </a>
     );
@@ -153,7 +157,7 @@ export function Button({
   return (
     <div
       role="button"
-      tabIndex={0}
+      tabIndex={tabIndex ?? 0}
       onClick={onClick}
       onKeyDown={(e) => {
         if (e.key === 'Enter' || e.key === ' ') {

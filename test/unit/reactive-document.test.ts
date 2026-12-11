@@ -5,7 +5,7 @@
 import assert from 'assert';
 import AsyncTestUtil from 'async-test-util';
 
-import config, { describeParallel } from './config.ts';
+import config from './config.ts';
 import {
     schemaObjects,
     schemas,
@@ -23,11 +23,12 @@ import {
     first,
 } from 'rxjs/operators';
 import type {
-    RxChangeEvent
+    RxChangeEvent,
+    RxCollection
 } from '../../plugins/core/index.mjs';
 import { firstValueFrom } from 'rxjs';
 
-describeParallel('reactive-document.test.js', () => {
+describe('reactive-document.test.js', () => {
     describe('.save()', () => {
         describe('positive', () => {
             it('should fire on save', async () => {
@@ -147,6 +148,53 @@ describeParallel('reactive-document.test.js', () => {
             });
         });
         describe('negative', () => { });
+        it('should not emit when deleted state has not changed', async () => {
+            const c = await humansCollection.create(1);
+            const doc = await c.findOne().exec(true);
+
+            const emittedValues: boolean[] = [];
+            const sub = doc.deleted$.subscribe((val: boolean) => {
+                emittedValues.push(val);
+            });
+
+            // Wait for initial emission
+            await promiseWait(50);
+            assert.strictEqual(emittedValues.length, 1);
+            assert.strictEqual(emittedValues[0], false);
+
+            // Update the document without deleting it
+            await doc.incrementalPatch({ firstName: 'changed1' });
+            await promiseWait(50);
+
+            // deleted$ should not emit again since deleted state is still false
+            assert.strictEqual(
+                emittedValues.length,
+                1,
+                'deleted$ should not emit when deleted state has not changed, but got ' + JSON.stringify(emittedValues)
+            );
+
+            // Update again
+            await doc.incrementalPatch({ firstName: 'changed2' });
+            await promiseWait(50);
+
+            // Still should not have emitted
+            assert.strictEqual(
+                emittedValues.length,
+                1,
+                'deleted$ should still not have emitted after second update, but got ' + JSON.stringify(emittedValues)
+            );
+
+            // Now actually delete the document
+            await doc.getLatest().remove();
+            await promiseWait(50);
+
+            // Now it should have emitted true
+            assert.strictEqual(emittedValues.length, 2);
+            assert.strictEqual(emittedValues[1], true);
+
+            sub.unsubscribe();
+            await c.database.close();
+        });
     });
     describe('.$', () => {
         it('should emit a RxDocument, not only the document data', async () => {
@@ -163,7 +211,309 @@ describeParallel('reactive-document.test.js', () => {
     });
     describe('.get$()', () => {
         describe('positive', () => {
+            it('should emit undefined for a missing free-form key that ends with $ or _', async () => {
+                const db = await createRxDatabase<{ todos: RxCollection<{ id: string; meta: any; }>; }>({
+                    name: randomToken(10),
+                    storage: config.storage.getStorage(),
+                });
+                const cols = await db.addCollections({
+                    todos: {
+                        schema: {
+                            version: 0,
+                            primaryKey: 'id',
+                            type: 'object',
+                            properties: {
+                                id: {
+                                    type: 'string',
+                                    maxLength: 100
+                                },
+                                meta: {
+                                    type: 'object'
+                                }
+                            },
+                            required: ['id', 'meta']
+                        }
+                    }
+                });
+                const doc = await cols.todos.insert({
+                    id: 'todo1',
+                    meta: {}
+                });
+                const emitted: any[] = [];
+                const errors: any[] = [];
+                const sub1 = doc.get$('meta.price$').subscribe((v: any) => emitted.push(v));
+                const sub2 = doc.get$('meta.user_').subscribe({
+                    next: () => { },
+                    error: (err: any) => errors.push(err)
+                });
+                await doc.incrementalPatch({ meta: { price$: 3 } });
+                await doc.incrementalPatch({ meta: {} });
+                await AsyncTestUtil.waitUntil(() => emitted.length === 3);
 
+                assert.deepStrictEqual(emitted, [undefined, 3, undefined]);
+                assert.deepStrictEqual(errors, []);
+
+                sub1.unsubscribe();
+                sub2.unsubscribe();
+                await db.close();
+            });
+            it('should observe a field of an object without defined properties', async () => {
+                const db = await createRxDatabase<{ todos: RxCollection<{ id: string; meta: any; }>; }>({
+                    name: randomToken(10),
+                    storage: config.storage.getStorage(),
+                });
+                const cols = await db.addCollections({
+                    todos: {
+                        schema: {
+                            version: 0,
+                            primaryKey: 'id',
+                            type: 'object',
+                            properties: {
+                                id: {
+                                    type: 'string',
+                                    maxLength: 100
+                                },
+                                meta: {
+                                    type: 'object'
+                                }
+                            },
+                            required: ['id', 'meta']
+                        }
+                    }
+                });
+                const doc = await cols.todos.insert({
+                    id: 'todo1',
+                    meta: {
+                        author: 'alice',
+                        nested: {
+                            count: 1
+                        },
+                        owner: {
+                            name: {
+                                first: 'Alice'
+                            }
+                        }
+                    }
+                });
+
+                assert.strictEqual(await firstValueFrom(doc.get$('meta.author')), 'alice');
+                assert.strictEqual(await firstValueFrom(doc.meta.author$), 'alice');
+                assert.strictEqual(await firstValueFrom(doc.meta.nested.count$), 1);
+                assert.strictEqual(await firstValueFrom(doc.get$('meta.owner.name.first')), 'Alice');
+                assert.strictEqual(await firstValueFrom(doc.meta.owner.name.first$), 'Alice');
+
+                const emitted: number[] = [];
+                const sub = doc.meta.nested.count$.subscribe((v: number) => emitted.push(v));
+                await doc.incrementalPatch({
+                    meta: {
+                        author: 'alice',
+                        nested: {
+                            count: 2
+                        },
+                        owner: {
+                            name: {
+                                first: 'Alice'
+                            }
+                        }
+                    }
+                });
+                await AsyncTestUtil.waitUntil(() => emitted.length === 2);
+                assert.deepStrictEqual(emitted, [1, 2]);
+
+                sub.unsubscribe();
+                await db.close();
+            });
+            it('should observe a field of an object that matches its patternProperties', async () => {
+                const db = await createRxDatabase<{ todos: RxCollection<{ id: string; meta: any; }>; }>({
+                    name: randomToken(10),
+                    storage: config.storage.getStorage(),
+                });
+                const cols = await db.addCollections({
+                    todos: {
+                        schema: {
+                            version: 0,
+                            primaryKey: 'id',
+                            type: 'object',
+                            properties: {
+                                id: {
+                                    type: 'string',
+                                    maxLength: 100
+                                },
+                                meta: {
+                                    type: 'object',
+                                    properties: {
+                                        author: {
+                                            type: 'string'
+                                        }
+                                    },
+                                    patternProperties: {
+                                        '^x[a-z]+$': {
+                                            type: 'object',
+                                            properties: {
+                                                count: {
+                                                    type: 'number'
+                                                }
+                                            }
+                                        }
+                                    },
+                                    additionalProperties: false
+                                }
+                            },
+                            required: ['id', 'meta']
+                        }
+                    }
+                });
+                const doc = await cols.todos.insert({
+                    id: 'todo1',
+                    meta: {
+                        author: 'alice',
+                        xfoo: {
+                            count: 1
+                        }
+                    }
+                });
+
+                assert.strictEqual(await firstValueFrom(doc.get$('meta.author')), 'alice');
+                assert.deepStrictEqual(await firstValueFrom(doc.get$('meta.xfoo')), { count: 1 });
+                assert.strictEqual(await firstValueFrom(doc.get$('meta.xfoo.count')), 1);
+                assert.strictEqual(await firstValueFrom(doc.meta.xfoo.count$), 1);
+
+                await AsyncTestUtil.assertThrows(
+                    () => doc.get$('meta.xfoo.cuont'),
+                    'RxError',
+                    'DOC4'
+                );
+                await AsyncTestUtil.assertThrows(
+                    () => doc.get$('meta.yfoo'),
+                    'RxError',
+                    'DOC4'
+                );
+
+                await db.close();
+            });
+            it('should observe a field of an object that is defined inside of anyOf, oneOf or allOf', async () => {
+                const db = await createRxDatabase<{ todos: RxCollection<{ id: string; assignee: any; reviewer: any; owner: any; }>; }>({
+                    name: randomToken(10),
+                    storage: config.storage.getStorage(),
+                });
+                const personSchema = {
+                    type: 'object',
+                    properties: {
+                        name: {
+                            type: 'string'
+                        }
+                    }
+                } as const;
+                const cols = await db.addCollections({
+                    todos: {
+                        schema: {
+                            version: 0,
+                            primaryKey: 'id',
+                            type: 'object',
+                            properties: {
+                                id: {
+                                    type: 'string',
+                                    maxLength: 100
+                                },
+                                assignee: {
+                                    anyOf: [
+                                        personSchema,
+                                        {
+                                            type: 'string'
+                                        }
+                                    ]
+                                },
+                                reviewer: {
+                                    oneOf: [
+                                        personSchema,
+                                        {
+                                            type: 'string'
+                                        }
+                                    ]
+                                },
+                                owner: {
+                                    allOf: [
+                                        personSchema
+                                    ]
+                                }
+                            },
+                            required: ['id']
+                        }
+                    }
+                });
+                const doc = await cols.todos.insert({
+                    id: 'todo1',
+                    assignee: {
+                        name: 'Alice'
+                    },
+                    reviewer: {
+                        name: 'Bob'
+                    },
+                    owner: {
+                        name: 'Carol'
+                    }
+                });
+
+                assert.strictEqual(await firstValueFrom(doc.get$('assignee.name')), 'Alice');
+                assert.strictEqual(await firstValueFrom(doc.get$('reviewer.name')), 'Bob');
+                assert.strictEqual(await firstValueFrom(doc.get$('owner.name')), 'Carol');
+
+                await AsyncTestUtil.assertThrows(
+                    () => doc.get$('assignee.nmae'),
+                    'RxError',
+                    'DOC4'
+                );
+
+                await db.close();
+            });
+            it('should observe a field inside of a nested object field named item', async () => {
+                const db = await createRxDatabase<{ orders: RxCollection<{ id: string; order: { item: { name: string; }; }; }>; }>({
+                    name: randomToken(10),
+                    storage: config.storage.getStorage(),
+                });
+                const cols = await db.addCollections({
+                    orders: {
+                        schema: {
+                            version: 0,
+                            primaryKey: 'id',
+                            type: 'object',
+                            properties: {
+                                id: {
+                                    type: 'string',
+                                    maxLength: 100
+                                },
+                                order: {
+                                    type: 'object',
+                                    properties: {
+                                        item: {
+                                            type: 'object',
+                                            properties: {
+                                                name: {
+                                                    type: 'string'
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                            required: ['id', 'order']
+                        }
+                    }
+                });
+                const doc = await cols.orders.insert({
+                    id: 'order1',
+                    order: {
+                        item: {
+                            name: 'book'
+                        }
+                    }
+                });
+
+                assert.strictEqual(await firstValueFrom(doc.get$('order.item.name')), 'book');
+                assert.strictEqual(await firstValueFrom((doc.order.item as any).name$), 'book');
+
+                await db.close();
+            });
         });
         describe('negative', () => {
             it('primary cannot be observed', async () => {
@@ -197,6 +547,64 @@ describeParallel('reactive-document.test.js', () => {
                 );
                 await db.close();
             });
+            it('nested fields that are not in the schema cannot be observed', async () => {
+                const c = await humansCollection.createNested(1);
+                const doc = await c.findOne().exec(true);
+                await AsyncTestUtil.assertThrows(
+                    () => doc.get$('mainSkill.nameTypo'),
+                    'RxError',
+                    'DOC4'
+                );
+                await c.database.close();
+            });
+            it('fields inside of array items cannot be observed', async () => {
+                const db = await createRxDatabase<{ todos: RxCollection<{ id: string; subtasks: { name: string; }[]; }>; }>({
+                    name: randomToken(10),
+                    storage: config.storage.getStorage(),
+                });
+                const cols = await db.addCollections({
+                    todos: {
+                        schema: {
+                            version: 0,
+                            primaryKey: 'id',
+                            type: 'object',
+                            properties: {
+                                id: {
+                                    type: 'string',
+                                    maxLength: 100
+                                },
+                                subtasks: {
+                                    type: 'array',
+                                    items: {
+                                        type: 'object',
+                                        properties: {
+                                            name: {
+                                                type: 'string'
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                            required: ['id', 'subtasks']
+                        }
+                    }
+                });
+                const doc = await cols.todos.insert({
+                    id: 'todo1',
+                    subtasks: [{ name: 'a' }]
+                });
+                await AsyncTestUtil.assertThrows(
+                    () => doc.get$('subtasks.item.name'),
+                    'RxError',
+                    'DOC1'
+                );
+                await AsyncTestUtil.assertThrows(
+                    () => doc.get$('subtasks.0.name'),
+                    'RxError',
+                    'DOC1'
+                );
+                await db.close();
+            });
         });
     });
     describe('issues', () => {
@@ -223,6 +631,110 @@ describeParallel('reactive-document.test.js', () => {
             });
 
             await c.database.close();
+        });
+        it('get$() on nested object path should not emit when unrelated field changes', async () => {
+            const c = await humansCollection.createNested();
+            const doc = await c.findOne().exec(true);
+
+            const emitted: any[] = [];
+            const sub = doc.get$('mainSkill').subscribe((val: any) => {
+                emitted.push(val);
+            });
+
+            // Wait for initial emission
+            await AsyncTestUtil.waitUntil(() => emitted.length === 1);
+            assert.strictEqual(emitted.length, 1);
+
+            // Update an unrelated field (firstName), not mainSkill
+            await doc.incrementalPatch({ firstName: randomToken(8) });
+            await promiseWait(100);
+
+            // get$('mainSkill') should NOT have emitted again because mainSkill didn't change
+            assert.strictEqual(
+                emitted.length,
+                1,
+                'get$() on a nested object path should not re-emit when an unrelated field changes. ' +
+                'Got ' + emitted.length + ' emissions but expected 1. ' +
+                'The distinctUntilChanged() uses === which fails for object values across revisions.'
+            );
+
+            sub.unsubscribe();
+            await c.database.close();
+        });
+        it('get$() on a nested object with fields named toString and valueOf should emit the changes', async () => {
+            type DocType = {
+                id: string;
+                firstName: string;
+                nested: {
+                    toString: string;
+                    valueOf: number;
+                };
+            };
+            const db = await createRxDatabase({
+                name: randomToken(10),
+                storage: config.storage.getStorage()
+            });
+            const cols = await db.addCollections<{ docs: RxCollection<DocType>; }>({
+                docs: {
+                    schema: {
+                        version: 0,
+                        primaryKey: 'id',
+                        type: 'object',
+                        properties: {
+                            id: {
+                                type: 'string',
+                                maxLength: 100
+                            },
+                            firstName: {
+                                type: 'string'
+                            },
+                            nested: {
+                                type: 'object',
+                                properties: {
+                                    toString: {
+                                        type: 'string'
+                                    },
+                                    valueOf: {
+                                        type: 'number'
+                                    }
+                                }
+                            }
+                        },
+                        required: ['id', 'firstName', 'nested']
+                    }
+                }
+            });
+            const doc = await cols.docs.insert({
+                id: 'foobar',
+                firstName: 'alice',
+                nested: {
+                    toString: 'a',
+                    valueOf: 1
+                }
+            });
+
+            const emitted: DocType['nested'][] = [];
+            const errors: unknown[] = [];
+            const sub = doc.get$('nested').subscribe({
+                next: (val: DocType['nested']) => emitted.push(val),
+                error: (err: unknown) => errors.push(err)
+            });
+            await AsyncTestUtil.waitUntil(() => emitted.length === 1);
+
+            await doc.incrementalPatch({ nested: { toString: 'b', valueOf: 1 } });
+            await doc.incrementalPatch({ firstName: 'bob' });
+            await doc.incrementalPatch({ nested: { toString: 'b', valueOf: 2 } });
+            await promiseWait(100);
+
+            assert.deepStrictEqual(errors, []);
+            assert.deepStrictEqual(emitted, [
+                { toString: 'a', valueOf: 1 },
+                { toString: 'b', valueOf: 1 },
+                { toString: 'b', valueOf: 2 }
+            ]);
+
+            sub.unsubscribe();
+            await db.close();
         });
     });
 });

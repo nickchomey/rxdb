@@ -7,14 +7,14 @@ image: /headers/nodejs-database.jpg
 
 import { PerformanceChart } from '@site/src/components/performance-chart';
 import { PERFORMANCE_DATA_NODE, PERFORMANCE_METRICS } from '@site/src/components/performance-data';
+import {Faq, FaqItem} from '@site/src/components/faq';
+import {CenteredImage} from '@site/src/components/centered-image';
 
 # Node.js Database
 
-[RxDB](https://rxdb.info) is a fast, reactive realtime NoSQL **database** made for **JavaScript** applications like Websites, [hybrid Apps](./articles/mobile-database.md), [Electron-Apps](./electron-database.md), [Progressive Web Apps](./articles/progressive-web-app-database.md) and **Node.js**. While RxDB was initially created to be used with UI applications, it has been matured and optimized to make it useful for pure server-side use cases. It can be used as embedded, local database inside of the Node.js JavaScript process, or it can be used similar to a database server that Node.js can connect to. The [RxStorage](./rx-storage.md) layer makes it possible to switch out the underlying storage engine which makes RxDB a very flexible database that can be optimized for many scenarios.
+[RxDB](https://rxdb.info) is a fast, reactive realtime NoSQL **database** made for **JavaScript** applications like Websites, [hybrid Apps](./articles/mobile-database.md), [Electron-Apps](./electron-database.md), [Progressive Web Apps](./articles/progressive-web-app-database.md) and **Node.js**. While RxDB was initially created to be used with UI applications, it has been matured and optimized to make it useful for pure server-side use cases. It can be used as embedded, [local database](./articles/local-database.md) inside of the Node.js JavaScript process, or it can be used similar to a database server that Node.js can connect to. The [RxStorage](./rx-storage.md) layer makes it possible to switch out the underlying storage engine which makes RxDB a very flexible database that can be optimized for many scenarios.
 
-<p align="center">
-  <img src="./files/icons/nodejs.svg" alt="Node.js" width="70" />
-</p>
+<CenteredImage src="./files/icons/nodejs.svg" alt="Node.js" width={70} height={77} />
 
 ## Persistent Database
 
@@ -52,7 +52,7 @@ const result = await db.users.find({
 
 ```
 
-Another alternative storage is the [SQLite RxStorage](./rx-storage-sqlite.md) that stores the data inside of a SQLite filebased database. The SQLite storage is faster than FoundationDB and does not require to set up a cluster or anything because SQLite directly stores and reads the data inside of the filesystem. The downside of that is that it only scales vertically.
+Another alternative storage is the [SQLite RxStorage](./rx-storage-sqlite.md) that stores the data inside of a SQLite file-based database. The SQLite storage is faster than FoundationDB and does not require to set up a cluster or anything because SQLite directly stores and reads the data inside of the filesystem. The downside of that is that it only scales vertically.
 
 ```ts
 import { createRxDatabase } from 'rxdb';
@@ -69,17 +69,19 @@ const myRxDatabase = await createRxDatabase({
 });
 ```
 
-Because the SQLite RxStorage is not free and you might not want to set up a FoundationDB cluster, there is also the option to use the [LokiJS RxStorage](./rx-storage-lokijs.md) together with the filesystem adapter. This will store the data as plain json in a file and load everything into memory on startup. This works great for small prototypes but it is not recommended to be used in production.
+Because the SQLite RxStorage is not free and you might not want to set up a FoundationDB cluster, there is also the [SQLite trial storage](./rx-storage-sqlite.md) which ships with RxDB Core. It uses the `node:sqlite` module that is built into Node.js. The trial storage is limited to 500 documents and does not use indexes, so it works for prototypes but is not made for production.
 
 ```ts
 import { createRxDatabase } from 'rxdb';
-const LokiFsStructuredAdapter = require('lokijs/src/loki-fs-structured-adapter.js');
-import { getRxStorageLoki } from 'rxdb/plugins/storage-lokijs';
-import sqlite3 from 'sqlite3';
+import {
+    getRxStorageSQLiteTrial,
+    getSQLiteBasicsNodeNative
+} from 'rxdb/plugins/storage-sqlite';
+import { DatabaseSync } from 'node:sqlite';
 const myRxDatabase = await createRxDatabase({
     name: 'path/to/database/file/foobar.db',
-    storage: getRxStorageLoki({
-        adapter: new LokiFsStructuredAdapter()
+    storage: getRxStorageSQLiteTrial({
+        sqliteBasics: getSQLiteBasicsNodeNative(DatabaseSync)
     })
 });
 ```
@@ -142,17 +144,18 @@ Sometimes however you might not want to store the full dataset on each microserv
 
 ## FAQ
 
-<details>
-<summary>What is the best database to use with Node.js?</summary>
+<Faq>
+<FaqItem question="What is the best database to use with Node.js?">
 
 You must choose a database based on your project requirements. For simple server-side document storage you use MongoDB or CouchDB. For relational data you use PostgreSQL or MySQL. If you need realtime synchronization between your Node.js backend and client applications you use RxDB. RxDB provides local-first offline support and seamless data replication. You can combine RxDB with storage plugins like SQLite or FoundationDB to achieve high performance.
-</details>
 
-<details>
-<summary>Is LocalStorage available as an API in Node.js server environments?</summary>
+</FaqItem>
+<FaqItem question="Is LocalStorage available as an API in Node.js server environments?">
 
 No, the `LocalStorage` API is strictly a browser-exclusive `window` object feature and does *not* exist in native Node.js V8 execution environments. Attempting to mount the `getRxStorageLocalstorage` plugin inside a pure Node server will immediately trigger `ReferenceError: localStorage is not defined`. To achieve persistent local storage within Node.js architecture blocks, you must implement explicitly file-driven adapters like the **[Filesystem Node Storage](./rx-storage-filesystem-node.md)** or the **[SQLite Storage](./rx-storage-sqlite.md)**.
-</details>
+
+</FaqItem>
+</Faq>
 
 ## Follow up on RxDB+Node.js
 

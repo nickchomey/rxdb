@@ -1,12 +1,17 @@
 import { newRxError, newRxFetchError } from '../../rx-error.ts';
 import { ById } from '../../types/util';
 import { ensureNotFalsy } from '../utils/index.ts';
-import { insertMultipartFile } from './google-drive-helper.ts';
+import { applyDriveSpace, escapeDriveQueryValue, insertMultipartFile } from './google-drive-helper.ts';
 import type {
     DriveFileListResponse,
     GoogleDriveOptionsWithDefaults
 } from './google-drive-types.ts';
 import { DriveStructure } from './init.ts';
+
+export {
+    serializeDocAttachments,
+    deserializeDocAttachments
+} from '../../replication-protocol/helper.ts';
 
 const MAX_DRIVE_PAGE_SIZE = 1000;
 
@@ -19,7 +24,7 @@ export async function getDocumentFiles(
 ): Promise<DriveFileListResponse> {
     const fileNames = docIds.map(id => id + '.json');
     let q = fileNames
-        .map(name => `name = '${name.replace("'", "\\'")}'`)
+        .map(name => `name = '${escapeDriveQueryValue(name)}'`)
         .join(' or ');
     q = '(' + q + ') and trashed = false';
     q += ' and \'' + init.docsFolderId + '\' in parents';
@@ -29,11 +34,12 @@ export async function getDocumentFiles(
     const params = new URLSearchParams({
         q,
         pageSize: MAX_DRIVE_PAGE_SIZE + '',
-        fields: "nextPageToken, files(id,name,mimeType,parents,modifiedTime,size,etag)",
+        fields: "nextPageToken, files(id,name,mimeType,parents,modifiedTime,size)",
         // Shared drives support (safe to include always)
         includeItemsFromAllDrives: "true",
         supportsAllDrives: "true",
     });
+    applyDriveSpace(googleDriveOptions, params);
     const url = googleDriveOptions.apiEndpoint + '/drive/v3/files?' + params.toString();
     const res = await fetch(url, {
         method: "GET",
@@ -113,7 +119,7 @@ export async function updateDocumentFiles<DocType>(
     concurrency = 5
 ) {
     const queue = docs.slice(0);
-    const results: Record<string, { id: string }> = {};
+    const results: Record<string, { id: string }> = Object.create(null);
 
     async function worker() {
         while (queue.length) {
@@ -213,3 +219,4 @@ export async function fetchDocumentContents<DocType>(
     await Promise.all(Array.from({ length: concurrency }, () => worker()));
     return { byId, ordered };
 }
+

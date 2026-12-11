@@ -9,19 +9,20 @@ import {Steps} from '@site/src/components/steps';
 import {TriggerEvent} from '@site/src/components/trigger-event';
 import {Tabs} from '@site/src/components/tabs';
 import {NavbarDropdownSyncList} from '@site/src/components/navbar-dropdowns';
+import {DocsAnimation} from '@site/src/components/docs-animation';
+import {ReactiveQuery} from '@site/src/components/animations/reactive-query';
 
-<TriggerEvent type="page_quickstart" value={0.2} maxPerUser={1} primary={false} />
+import { IconQuickstart } from '@site/src/components/icons/quickstart';
+import { HeadlineWithIcon } from '@site/src/components/headline-with-icon';
 
-# RxDB Quickstart
+<TriggerEvent type="page_quickstart" value={0.2} maxPerUser={1} redditEventType="PageVisit" />
+
+# <HeadlineWithIcon h1 icon={<IconQuickstart />}>RxDB Quickstart</HeadlineWithIcon>
 
 Welcome to the RxDB Quickstart. Here we'll learn how to create a simple real-time app with the RxDB database that is able to store and query data persistently in a browser and does realtime updates to the UI on changes.
 
 <br />
-<center>
-    <a href="https://rxdb.info/">
-        <img src="/files/logo/rxdb_javascript_database.svg" alt="JavaScript Embedded Database" width="220" />
-    </a>
-</center>
+<RxdbLogo alt="JavaScript Embedded Database" />
 
 <br />
 
@@ -54,9 +55,9 @@ let storage = getRxStorageLocalstorage();
 ```
 
 
-#### IndexedDB 👑
+#### IndexedDB <PremiumIcon />
 
-The premium [IndexedDB storage](./rx-storage-indexeddb.md) is a high-performance, browser-native storage with a smaller bundle and faster startup compared to Dexie-based IndexedDB. Recommended when you have [👑 premium](/premium/) access and care about performance and bundle size.
+The premium [IndexedDB storage](./rx-storage-indexeddb.md) is a high-performance, browser-native storage with a smaller bundle and faster startup compared to Dexie-based IndexedDB. Recommended when you have [<PremiumIcon /> premium](/premium/) access and care about performance and bundle size.
 
 ```ts
 import {
@@ -82,7 +83,7 @@ let storage = getRxStorageDexie();
 
 #### SQLite
 
-[SQLite](./rx-storage-sqlite.md) is ideal for React Native, Capacitor, Electron, Node.js and other hybrid or native environments. It gives you a fast, durable database on disk. Use the 👑 premium storage for production; a trial version exists for quick experimentation.
+[SQLite](./rx-storage-sqlite.md) is ideal for React Native, Capacitor, Electron, Node.js and other hybrid or native environments. It gives you a fast, durable database on disk. Use the <PremiumIcon /> premium storage for production; a trial version exists for quick experimentation.
 
 **Premium SQLite (Node.js example)**
 
@@ -93,7 +94,8 @@ import {
 } from 'rxdb-premium/plugins/storage-sqlite';
 
 // Provide the sqliteBasics adapter for your runtime, e.g. Node.js, React Native, etc.
-// For example in Node.js you would derive sqliteBasics from a sqlite3-compatible library:
+// For example in Node.js you would derive
+// sqliteBasics from a sqlite3-compatible library:
 import sqlite3 from 'sqlite3';
 
 const storage = getRxStorageSQLite({
@@ -115,7 +117,7 @@ sqliteBasics: getSQLiteBasicsNodeNative(DatabaseSync)
 });
 ```
 
-#### Expo Filesystem 👑
+#### Expo Filesystem <PremiumIcon />
 
 For React Native and Expo applications, the [Expo Filesystem storage](./rx-storage-filesystem-expo.md) offers superior performance compared to SQLite and Async Storage by utilizing OPFS JSI bindings.
 
@@ -129,7 +131,7 @@ let storage = getRxStorageExpoAsync();
 
 #### And more...
 
-There are many more storages such as [MongoDB](./rx-storage-mongodb.md), [DenoKV](./rx-storage-denokv.md), [Filesystem](./rx-storage-filesystem-node.md), [Memory](./rx-storage-memory.md), [Memory-Mapped](./rx-storage-memory-mapped.md), [FoundationDB](./rx-storage-foundationdb.md) and more. [Browse the full list of storages](/rx-storage.html).
+There are many more storages such as [MongoDB](./rx-storage-mongodb.md), [Filesystem](./rx-storage-filesystem-node.md), [Memory](./rx-storage-memory.md), [Memory-Mapped](./rx-storage-memory-mapped.md), [FoundationDB](./rx-storage-foundationdb.md) and more. [Browse the full list of storages](/rx-storage.html).
 
 
 </Tabs>
@@ -139,9 +141,9 @@ There are many more storages such as [MongoDB](./rx-storage-mongodb.md), [DenoKV
     <div>
         RxDB provides a wide range of storages depending on your JavaScript runtime and performance needs.
         <ul>
-    <li>In the Browser: Use the <a href="/rx-storage-localstorage.html">LocalStorage</a> storage for simple setup and small build size. For bigger datasets, use either the <a href="/rx-storage-dexie.html">dexie.js storage</a> (free) or the <a href="/rx-storage-indexeddb.html">IndexedDB RxStorage</a> if you have <a href="/premium/">👑 premium access</a> which is a bit faster and has a smaller build size.</li>
-    <li>In <a href="/electron-database.html">Electron</a> and <a href="/react-native-database.html">React Native</a>: Use the <a href="./rx-storage-sqlite.html">SQLite RxStorage</a> if you have <a href="/premium/">👑 premium access</a> or the <a href="/rx-storage-sqlite.html">SQLite Trial RxStorage</a> for tryouts.</li>
-    <li>In Capacitor: Use the <a href="/rx-storage-sqlite.html">SQLite RxStorage</a> if you have <a href="/premium/">👑 premium access</a>, otherwise use the <a href="/rx-storage-localstorage.html">LocalStorage</a> storage.</li>
+    <li>In the Browser: Use the <a href="/rx-storage-localstorage.html">LocalStorage</a> storage for simple setup and small build size. For bigger datasets, use either the <a href="/rx-storage-dexie.html">dexie.js storage</a> (free) or the <a href="/rx-storage-indexeddb.html">IndexedDB RxStorage</a> if you have <a href="/premium/"><PremiumIcon /> premium access</a> which is a bit faster and has a smaller build size.</li>
+    <li>In <a href="/electron-database.html">Electron</a> and <a href="/react-native-database.html">React Native</a>: Use the <a href="./rx-storage-sqlite.html">SQLite RxStorage</a> if you have <a href="/premium/"><PremiumIcon /> premium access</a> or the <a href="/rx-storage-sqlite.html">SQLite Trial RxStorage</a> for tryouts.</li>
+    <li>In Capacitor: Use the <a href="/rx-storage-sqlite.html">SQLite RxStorage</a> if you have <a href="/premium/"><PremiumIcon /> premium access</a>, otherwise use the <a href="/rx-storage-localstorage.html">LocalStorage</a> storage.</li>
 </ul>
 
     </div>
@@ -205,14 +207,16 @@ await myDatabase.addCollections({
                     type: 'string'
                 },
                 done: {
-                    type: 'boolean'
+                    type: 'boolean',
+                    default: false
                 },
-                timestamp: {
+                dueAt: {
                     type: 'string',
-                    format: 'date-time'
+                    format: 'date-time',
+                    maxLength: 30
                 }
             },
-            required: ['id', 'name', 'done', 'timestamp']
+            required: ['id', 'name', 'done', 'dueAt']
         }
     }
 });
@@ -227,7 +231,7 @@ const myDocument = await myDatabase.todos.insert({
     id: 'todo1',
     name: 'Learn RxDB',
     done: false,
-    timestamp: new Date().toISOString()
+    dueAt: '2026-01-01T10:00:00.000Z'
 });
 ```
 
@@ -248,11 +252,11 @@ const foundDocuments = await myDatabase.todos.find({
 
 ### Update a Document
 
-In the first found document, set `done` to `true`:
+In the first found document, set `done` to `true`. RxDocuments are immutable, so `patch()` returns the new state of the document:
 
 ```ts
 const firstDocument = foundDocuments[0];
-await firstDocument.patch({
+const updatedDocument = await firstDocument.patch({
     done: true
 });
 ```
@@ -262,12 +266,16 @@ await firstDocument.patch({
 Delete the document so that it can no longer be found in queries:
 
 ```ts
-await firstDocument.remove();
+await updatedDocument.remove();
 ```
 
 ### Observe a Query
 
 Subscribe to data changes so that your UI is always up-to-date with the data stored on disk. RxDB allows you to subscribe to data changes even when the change happens in another part of your application, another browser tab, or during database [replication/synchronization](./replication.md):
+
+<DocsAnimation subtitle="A reactive query emits a new result on every change">
+<ReactiveQuery />
+</DocsAnimation>
 
 ```ts
 const observable = myDatabase.todos.find({
@@ -304,13 +312,11 @@ RxDB has multiple [replication plugins](./replication.md) to replicate database 
 #### HTTP
 
 ```ts
-import {
-  replicateHTTP,
-  pullQueryBuilderFromRxSchema,
-} from "rxdb/plugins/replication-http";
+import { replicateRxCollection } from "rxdb/plugins/replication";
 
-replicateHTTP({
-  collection: db.todos,
+replicateRxCollection({
+  collection: myDatabase.todos,
+  replicationIdentifier: "my-http-replication",
   push: {
     handler: async (rows) => {
       return fetch("https://example.com/api/todos/push", {
@@ -337,14 +343,17 @@ replicateHTTP({
 
 #### GraphQL
 
+The `queryBuilder` functions create the GraphQL queries for your endpoint. The [GraphQL replication](./replication-graphql.md) page shows how to write them.
+
 ```ts
 import { replicateGraphQL } from 'rxdb/plugins/replication-graphql';
 
 replicateGraphQL({
-    collection: db.todos,
-    url: 'https://example.com/graphql',
-    push: { batchSize: 50 },
-    pull: { batchSize: 50 }
+    collection: myDatabase.todos,
+    replicationIdentifier: 'my-graphql-replication',
+    url: { http: 'https://example.com/graphql' },
+    push: { queryBuilder: pushQueryBuilder, batchSize: 50 },
+    pull: { queryBuilder: pullQueryBuilder, batchSize: 50 }
 });
 ```
 
@@ -362,7 +371,6 @@ replicateWebRTC({
     collection: myDatabase.todos,
     connectionHandlerCreator: getConnectionHandlerSimplePeer({}),
     topic: '', // <- set any app-specific room id here.
-    secret: 'mysecret',
     pull: {},
     push: {}
 })
@@ -376,7 +384,8 @@ replicateWebRTC({
 import { replicateCouchDB } from 'rxdb/plugins/replication-couchdb';
 
 replicateCouchDB({
-    collection: db.todos,
+    collection: myDatabase.todos,
+    replicationIdentifier: 'my-couchdb-replication',
     url: 'http://example.com/todos/',
     push: {},
     pull: {}
@@ -398,7 +407,8 @@ Explore all [replication plugins](/replication.html), including advanced conflic
 
 You are now ready to dive deeper into RxDB. 
 - Start reading the full documentation [here](./install.md).
+- Build a complete app with its own sync server in the step by step guide [How to Build a Local-First App with Sync](./articles/how-to-build-local-first-app.md).
 - There is a full implementation of the [quickstart guide](https://github.com/pubkey/rxdb-quickstart) so you can clone that repository and play with the code.
 - For frameworks and runtimes like Angular, React Native and others, check out the list of [example implementations](https://github.com/pubkey/rxdb/tree/master/examples).
 - Also please continue reading the documentation, join the community on our [Discord chat](/chat/), and star the [GitHub repo](https://github.com/pubkey/rxdb).
-- If you are using RxDB in a production environment and are able to support its continued development, please take a look at the [👑 Premium package](/premium/) which includes additional plugins and utilities.
+- If you are using RxDB in a production environment and are able to support its continued development, please take a look at the [<PremiumIcon /> Premium package](/premium/) which includes additional plugins and utilities.

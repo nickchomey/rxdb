@@ -1,6 +1,6 @@
-import useDocusaurusContext from '@docusaurus/useDocusaurusContext';
 import Layout from '@theme/Layout';
 import Head from '@docusaurus/Head';
+import useBrokenLinks from '@docusaurus/useBrokenLinks';
 
 import {
   ensureNotFalsy,
@@ -10,6 +10,7 @@ import React, { useEffect, useRef } from 'react';
 import { triggerTrackingEvent } from '../components/trigger-event';
 
 import { ReviewsBlock } from '../components/review-block';
+import { NewsBlock } from '../components/news-block';
 import useIsBrowser from '@docusaurus/useIsBrowser';
 import { VideoSection } from '../components/video-section';
 import { HeroSection_B } from '../components/hero-section/T4_hero_b';
@@ -25,6 +26,7 @@ import { IconQuickstart } from '../components/icons/quickstart';
 import { FeaturesSection } from '../components/features-section';
 import { getTestGroup } from '../components/a-b-tests';
 import { CoreConceptSection } from '../components/core-concept-section';
+import { HOME_TITLE } from '../constants';
 
 
 export const colors = [
@@ -195,10 +197,22 @@ export type ScrollToSection = (section: Section) => void;
 export type SemPage = {
   id: string;
   metaTitle: string;
+  /**
+   * The meta description of the page,
+   * shown in search results below the metaTitle.
+   */
+  metaDescription: string;
   iconUrl?: string;
   title: any;
   text?: any;
   appName?: AppName;
+  /**
+   * Custom bulletpoints shown in the hero sections checklist.
+   * Allows the SEM pages to a/b test different value propositions
+   * like "Build apps that work offline".
+   * When not set, the default bulletpoints are used.
+   */
+  bulletpoints?: React.JSX.Element[];
   /**
    * Additional blocks to be shown
    */
@@ -210,8 +224,6 @@ export default function Home(props: {
 }) {
   // must be directly called here first, before any A/B-Test content is rendered
   getTestGroup(props.sem ? props.sem.id : '');
-
-  const { siteConfig } = useDocusaurusContext();
 
   const isBrowser = useIsBrowser();
   useEffect(() => {
@@ -226,6 +238,7 @@ export default function Home(props: {
 
   // const [starterPackOpen, setStarterPackOpen] = useState(false);
   const reviewsRef = useRef<HTMLDivElement>(null);
+  useBrokenLinks().collectAnchor('reviews');
   const realtimeRef = useRef<HTMLDivElement>(null);
   const replicationRef = useRef<HTMLDivElement>(null);
   const offlineRef = useRef<HTMLDivElement>(null);
@@ -274,10 +287,11 @@ export default function Home(props: {
       <Head>
         <body className="homepage" />
         <link rel="canonical" href="https://rxdb.info/" />
+        {props.sem ? <meta name="robots" content="noindex, follow" /> : null}
       </Head>
       <Layout
-        title={props.sem ? props.sem.metaTitle : siteConfig.title}
-        description="RxDB is a fast, local-first NoSQL-database for JavaScript Applications like Websites, hybrid Apps, Electron-Apps, Progressive Web Apps and Node.js">
+        title={props.sem ? props.sem.metaTitle : HOME_TITLE}
+        description={props.sem ? props.sem.metaDescription : 'RxDB is a fast, local-first NoSQL-database for JavaScript Applications like Websites, hybrid Apps, Electron-Apps, Progressive Web Apps and Node.js'}>
         <main>
 
           <HeroSection_B sem={props.sem} scrollToSection={scrollToSection} />
@@ -349,6 +363,7 @@ export default function Home(props: {
           </div>
 
 
+
           <PartnerTrophy
             href="https://supabase.com/partners/integrations/rxdb"
             title="Supabase"
@@ -357,6 +372,14 @@ export default function Home(props: {
 
 
           <CoreConceptSection dark={true} />
+
+          <PartnerTrophy
+            href="https://tanstack.com/db/latest/docs/collections/rxdb-collection"
+            title="TanStack DB"
+            slug="tanstack"
+            subTitle="Integrates with"
+            imgUrl="/files/icons/tanstack.svg"
+          />
 
           <div className="block last trophy-before">
             <div className="content">
@@ -479,6 +502,17 @@ export default function Home(props: {
                     </Button>
                   </div>
                 </a>
+              </div>
+            </div>
+          </div>
+
+          <div className="block news dark" id="news" >
+            <div className="content centered">
+              <h2>
+                Latest <b>News</b>
+              </h2>
+              <div className="inner">
+                <NewsBlock></NewsBlock>
               </div>
             </div>
           </div>

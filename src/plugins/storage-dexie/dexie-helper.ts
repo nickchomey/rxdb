@@ -5,7 +5,7 @@ import type {
 } from '../../types/index.d.ts';
 import { Dexie } from 'dexie';
 import type { DexieSettings } from '../../types/index.d.ts';
-import { flatClone, getFromMapOrCreate, getProperty, setProperty, toArray, uniqueArray } from '../utils/index.ts';
+import { flatClone, getFromMapOrCreate, getProperty, setOwnProperty, setProperty, toArray, uniqueArray } from '../utils/index.ts';
 import {
     getPrimaryFieldOfPrimaryKey,
     getSchemaByObjectPath
@@ -59,24 +59,56 @@ export function getDexieDbWithTables(
                     booleanIndexes: getBooleanIndexes(schema)
                 };
             })();
-            DEXIE_STATE_DB_BY_NAME.set(dexieDbName, state);
-            REF_COUNT_PER_DEXIE_DB.set(state, 0);
+            /**
+             * This callback runs synchronously inside of the assignment
+             * of state, so the count has to be keyed on value
+             * which is the same promise that getFromMapOrCreate() returns.
+             */
+            REF_COUNT_PER_DEXIE_DB.set(value, 0);
             return value;
         }
     );
+    /**
+     * Count one reference per storage instance.
+     * getDexieDbWithTables() runs once per storage instance
+     * and closeDexieDb() once per storage instance close,
+     * so the counting stays balanced.
+     */
+    REF_COUNT_PER_DEXIE_DB.set(state, (REF_COUNT_PER_DEXIE_DB.get(state) ?? 0) + 1);
     return state;
 }
 
 export async function closeDexieDb(statePromise: DexieStorageInternals) {
     const state = await statePromise;
-    const prevCount = REF_COUNT_PER_DEXIE_DB.get(statePromise);
-    const newCount = (prevCount as any) - 1;
-    if (newCount === 0) {
+    const prevCount = REF_COUNT_PER_DEXIE_DB.get(statePromise) ?? 0;
+    const newCount = prevCount - 1;
+    if (newCount <= 0) {
         state.dexieDb.close();
         REF_COUNT_PER_DEXIE_DB.delete(statePromise);
+        /**
+         * The name cache must be cleaned up together with the connection.
+         * Otherwise the next open of the same name would get
+         * the closed dexie instance and throw a DatabaseClosedError.
+         * @link https://github.com/pubkey/rxdb/issues/8793
+         */
+        removeDexieStateFromCache(statePromise);
     } else {
         REF_COUNT_PER_DEXIE_DB.set(statePromise, newCount);
     }
+}
+
+function removeDexieStateFromCache(statePromise: DexieStorageInternals) {
+    for (const [cachedName, cachedState] of DEXIE_STATE_DB_BY_NAME.entries()) {
+        if (cachedState === statePromise) {
+            DEXIE_STATE_DB_BY_NAME.delete(cachedName);
+        }
+    }
+}
+
+export async function deleteDexieDb(statePromise: DexieStorageInternals) {
+    const state = await statePromise;
+    removeDexieStateFromCache(statePromise);
+    await state.dexieDb.delete();
 }
 
 
@@ -85,6 +117,8 @@ export async function closeDexieDb(statePromise: DexieStorageInternals) {
  * It is not possible to set non-javascript-variable-syntax
  * keys as IndexedDB indexes. So we have to substitute the pipe-char
  * which comes from the key-compression plugin.
+ * A key that itself starts with the substitute is stored with a leading pipe-char,
+ * so that it is not mixed up with a substituted key when the document is read.
  */
 export const DEXIE_PIPE_SUBSTITUTE = '__';
 export function dexieReplaceIfStartsWithPipe(str: string): string {
@@ -96,6 +130,8 @@ export function dexieReplaceIfStartsWithPipe(str: string): string {
     if (str.startsWith('|')) {
         const withoutFirst = str.substring(1);
         return DEXIE_PIPE_SUBSTITUTE + withoutFirst;
+    } else if (str.startsWith(DEXIE_PIPE_SUBSTITUTE)) {
+        return '|' + str;
     } else {
         return str;
     }
@@ -107,7 +143,9 @@ export function dexieReplaceIfStartsWithPipeRevert(str: string): string {
         return split.map(part => dexieReplaceIfStartsWithPipeRevert(part)).join('.');
     }
 
-    if (str.startsWith(DEXIE_PIPE_SUBSTITUTE)) {
+    if (str.startsWith('|' + DEXIE_PIPE_SUBSTITUTE)) {
+        return str.substring(1);
+    } else if (str.startsWith(DEXIE_PIPE_SUBSTITUTE)) {
         const withoutFirst = str.substring(DEXIE_PIPE_SUBSTITUTE.length);
         return '|' + withoutFirst;
     } else {
@@ -179,7 +217,7 @@ export function fromStorageToDexieField(documentData: RxDocumentData<any>): any 
             if (typeof value === 'object') {
                 value = fromStorageToDexieField(value);
             }
-            ret[dexieReplaceIfStartsWithPipe(key)] = value;
+            setOwnProperty(ret, dexieReplaceIfStartsWithPipe(key), value);
         });
         return ret;
     }
@@ -196,7 +234,7 @@ export function fromDexieToStorageField(documentData: any): RxDocumentData<any> 
             if (typeof value === 'object' || Array.isArray(documentData)) {
                 value = fromDexieToStorageField(value);
             }
-            ret[dexieReplaceIfStartsWithPipeRevert(key)] = value;
+            setOwnProperty(ret, dexieReplaceIfStartsWithPipeRevert(key), value);
         });
         return ret;
     }

@@ -10,6 +10,7 @@ import type {
     RxConflictHandlerInput,
     RxDocument,
     RxDocumentData,
+    RxStorageWriteErrorConflict,
     RxJsonSchema,
     RxPlugin,
     WithDeleted
@@ -30,9 +31,22 @@ import {
     overwritable,
     RxCollection,
     RxDocumentWriteData,
-    RxError
+    RxError,
+    fillObjectDataBeforeInsert,
+    normalizeInlineAttachments,
+    throwIfIsStorageWriteError
+} from '../../index.ts';
+import type {
+    RxStorageWriteError,
+    UpsertOptions
 } from '../../index.ts';
 import { mingoUpdater } from '../update/mingo-updater.ts';
+import { RxDBUpdatePlugin } from '../update/index.ts';
+import { addRxPlugin } from '../../plugin.ts';
+import { isRxDocument } from '../../rx-document.ts';
+import { isWriteAllowed } from '../../rx-collection-helper.ts';
+import { modifierFromPublicToInternal } from '../../incremental-write.ts';
+import { fillObjectWithDefaults, fillPrimaryKey } from '../../rx-schema-helper.ts';
 
 
 
@@ -79,6 +93,13 @@ export async function updateCRDT<RxDocType>(
 }
 
 
+/**
+ * Contains the document data objects of insertCRDT() calls.
+ * These already have their CRDT operations,
+ * so bulkInsert() must store them as they are.
+ */
+const INSERT_DATA_WITH_CRDT_OPERATIONS = new WeakSet<object>();
+
 export async function insertCRDT<RxDocType>(
     this: RxCollection<RxDocType>,
     entry: CRDTEntry<RxDocType> | CRDTEntry<RxDocType>[]
@@ -95,7 +116,7 @@ export async function insertCRDT<RxDocType>(
     const crdtOptions = ensureNotFalsy(jsonSchema.crdt);
     const storageToken = await this.database.storageToken;
     const operation: CRDTOperation<RxDocType> = {
-        body: Array.isArray(entry) ? entry : [entry],
+        body: toArray(entry).slice(0),
         creator: storageToken,
         time: now()
     };
@@ -106,6 +127,59 @@ export async function insertCRDT<RxDocType>(
         insertData as any,
         operation
     ) as any;
+
+    /**
+     * The schema default values and the composite primary key
+     * are filled by RxDB and are not part of the given entry.
+     * They are added to the operation as additional parts,
+     * so that rebuildFromCRDT() (conflict resolution) creates the same
+     * document state as the one that is stored.
+     */
+    const filledData: any = fillObjectWithDefaults(this.schema, Object.assign({}, insertData));
+    if (typeof jsonSchema.primaryKey !== 'string') {
+        fillPrimaryKey(
+            this.schema.primaryPath,
+            jsonSchema,
+            filledData
+        );
+    }
+    const filledParts: CRDTEntry<RxDocType>[] = [];
+    Object.entries(filledData).forEach(([key, value]) => {
+        if (
+            typeof value !== 'undefined' &&
+            typeof (insertData as any)[key] === 'undefined'
+        ) {
+            const filledPart = {
+                ifMatch: {
+                    $set: {
+                        [key]: value
+                    }
+                }
+            } as CRDTEntry<RxDocType>;
+            /**
+             * The primary key is the same in all states of a document.
+             * Only a default value needs a condition,
+             * so that it does not overwrite the value of another operation.
+             */
+            if (key !== this.schema.primaryPath) {
+                filledPart.selector = {
+                    [key]: {
+                        $exists: false
+                    }
+                } as any;
+            }
+            filledParts.push(filledPart);
+        }
+    });
+    if (filledParts.length > 0) {
+        insertData = runOperationOnDocument(
+            this.schema.jsonSchema,
+            insertData as any,
+            Object.assign({}, operation, { body: filledParts })
+        ) as any;
+        operation.body = operation.body.concat(filledParts);
+    }
+
     const crdtDocField: CRDTDocumentField<RxDocType> = {
         operations: [],
         hash: ''
@@ -115,11 +189,13 @@ export async function insertCRDT<RxDocType>(
     const lastAr: CRDTOperation<RxDocType>[] = [operation];
     crdtDocField.operations.push(lastAr);
     crdtDocField.hash = await hashCRDTOperations(this.database.hashFunction, crdtDocField);
+    INSERT_DATA_WITH_CRDT_OPERATIONS.add(insertData);
 
     const result = await this.insert(insertData).catch(async (err: RxError) => {
         if (err.code === 'CONFLICT') {
             // was a conflict, update document instead of inserting
-            const doc = await this.findOne(err.parameters.id).exec(true);
+            const writeError = err.parameters.writeError as RxStorageWriteErrorConflict<RxDocType>;
+            const doc = this._docCache.getCachedRxDocument(writeError.documentInDb);
             return doc.updateCRDT(entry);
         } else {
             throw err;
@@ -130,7 +206,31 @@ export async function insertCRDT<RxDocType>(
 
 
 export function sortOperationComparator<RxDocType>(a: CRDTOperation<RxDocType>, b: CRDTOperation<RxDocType>) {
+    if (a.creator === b.creator) {
+        return a.time > b.time ? 1 : -1;
+    }
     return a.creator > b.creator ? 1 : -1;
+}
+
+/**
+ * The same creator can have different operations at the same
+ * operations index when two instances share one storage token.
+ * Therefore an operation is identified by its creator and its time.
+ */
+function getCRDTOperationId(op: CRDTOperation<any>): string {
+    return op.creator + '|' + op.time;
+}
+
+function hasSameCRDTOperations(
+    a: CRDTDocumentField<any>,
+    b: CRDTDocumentField<any>
+): boolean {
+    return a.operations.length === b.operations.length &&
+        a.operations.every((row, index) => {
+            const otherRow = b.operations[index];
+            return row.length === otherRow.length &&
+                row.every((op, opIndex) => getCRDTOperationId(op) === getCRDTOperationId(otherRow[opIndex]));
+        });
 }
 
 
@@ -164,6 +264,34 @@ function runOperationOnDocument<RxDocType>(
         }
     });
     return docData;
+}
+
+/**
+ * Converts the data of a patch into an update operation.
+ * A field with the value undefined is removed via $unset
+ * because an undefined value does not survive the JSON serialization
+ * of the operation, so a replay of the operations
+ * would not remove the field.
+ */
+function patchToCRDTEntry<RxDocType>(patch: Partial<RxDocType>): CRDTEntry<RxDocType> {
+    const setMe: Record<string, any> = {};
+    const unsetMe: Record<string, any> = {};
+    Object.entries(patch).forEach(([key, value]) => {
+        if (typeof value === 'undefined') {
+            unsetMe[key] = '';
+        } else {
+            setMe[key] = value;
+        }
+    });
+    const ifMatch: Record<string, any> = {};
+    const hasUnset = Object.keys(unsetMe).length > 0;
+    if (!hasUnset || Object.keys(setMe).length > 0) {
+        ifMatch.$set = setMe;
+    }
+    if (hasUnset) {
+        ifMatch.$unset = unsetMe;
+    }
+    return { ifMatch };
 }
 
 export async function hashCRDTOperations(
@@ -260,12 +388,12 @@ export async function mergeCRDTFields<RxDocType>(
         const ids = new Set<string>(); // used to deduplicate
 
         row.forEach(op => {
-            ids.add(op.creator);
+            ids.add(getCRDTOperationId(op));
             mergedOps.push(op);
         });
         if (crdtsB.operations[index]) {
             crdtsB.operations[index].forEach(op => {
-                if (!ids.has(op.creator)) {
+                if (!ids.has(getCRDTOperationId(op))) {
                     mergedOps.push(op);
                 }
             });
@@ -287,7 +415,6 @@ export function rebuildFromCRDT<RxDocType>(
     let base: WithDeleted<RxDocType> = {
         _deleted: false
     } as any;
-    setProperty(base, ensureNotFalsy(schema.crdt).field, crdts);
     crdts.operations.forEach(operations => {
         operations.forEach(op => {
             base = runOperationOnDocument(
@@ -297,6 +424,11 @@ export function rebuildFromCRDT<RxDocType>(
             );
         });
     });
+    /**
+     * Set the CRDT field after the operations have run,
+     * so that an operation cannot overwrite it.
+     */
+    setProperty(base, ensureNotFalsy(schema.crdt).field, crdts);
     return base;
 }
 
@@ -311,7 +443,9 @@ export function getCRDTConflictHandler<RxDocType>(
 
     const conflictHandler: RxConflictHandler<RxDocType> = {
         isEqual(a, b, ctx) {
-            return getCRDTValue(a).hash === getCRDTValue(b).hash;
+            const crdtsA = getCRDTValue(a);
+            const crdtsB = getCRDTValue(b);
+            return crdtsA.hash === crdtsB.hash && hasSameCRDTOperations(crdtsA, crdtsB);
         },
         async resolve(i) {
             const newDocCrdt = getCRDTValue(i.newDocumentState);
@@ -331,9 +465,17 @@ export function getCRDTConflictHandler<RxDocType>(
 
 export const RX_CRDT_CONTEXT = 'rx-crdt';
 
+async function removeCRDTDocument(doc: RxDocument): Promise<RxDocument> {
+    const result = await doc.collection.bulkRemove([doc]);
+    return result.success[0];
+}
+
 export const RxDBcrdtPlugin: RxPlugin = {
     name: 'crdt',
     rxdb: true,
+    init() {
+        addRxPlugin(RxDBUpdatePlugin);
+    },
     prototypes: {
         RxDocument: (proto: any) => {
             proto.updateCRDT = updateCRDT;
@@ -343,13 +485,7 @@ export const RxDBcrdtPlugin: RxPlugin = {
                 if (!this.collection.schema.jsonSchema.crdt) {
                     return oldRemove.bind(this)();
                 }
-                return this.updateCRDT({
-                    ifMatch: {
-                        $set: {
-                            _deleted: true
-                        }
-                    }
-                });
+                return removeCRDTDocument(this);
             };
 
             const oldincrementalRemove = proto.incrementalRemove;
@@ -357,13 +493,7 @@ export const RxDBcrdtPlugin: RxPlugin = {
                 if (!this.collection.schema.jsonSchema.crdt) {
                     return oldincrementalRemove.call(this);
                 }
-                return this.updateCRDT({
-                    ifMatch: {
-                        $set: {
-                            _deleted: true
-                        }
-                    }
-                });
+                return removeCRDTDocument(this);
             };
 
             const oldModify = proto.modify;
@@ -371,10 +501,10 @@ export const RxDBcrdtPlugin: RxPlugin = {
                 if (!this.collection.schema.jsonSchema.crdt) {
                     return oldModify.call(this, fn, context);
                 }
-                throw newRxError('CRDT4', {
+                return Promise.reject(newRxError('CRDT4', {
                     id: this.primary,
                     args: { method: 'modify' }
-                });
+                }));
             };
 
             const oldPatch = proto.patch;
@@ -382,11 +512,7 @@ export const RxDBcrdtPlugin: RxPlugin = {
                 if (!this.collection.schema.jsonSchema.crdt) {
                     return oldPatch.call(this, patch);
                 }
-                return this.updateCRDT({
-                    ifMatch: {
-                        $set: patch
-                    }
-                });
+                return this.updateCRDT(patchToCRDTEntry(patch));
             };
 
             const oldincrementalPatch = proto.incrementalPatch;
@@ -394,11 +520,7 @@ export const RxDBcrdtPlugin: RxPlugin = {
                 if (!this.collection.schema.jsonSchema.crdt) {
                     return oldincrementalPatch.bind(this)(patch);
                 }
-                return this.updateCRDT({
-                    ifMatch: {
-                        $set: patch
-                    }
-                });
+                return this.updateCRDT(patchToCRDTEntry(patch));
             };
             const oldincrementalModify = proto.incrementalModify;
             proto.incrementalModify = function (fn: any, context: string) {
@@ -408,10 +530,10 @@ export const RxDBcrdtPlugin: RxPlugin = {
                 if (context === RX_CRDT_CONTEXT) {
                     return oldincrementalModify.bind(this)(fn);
                 } else {
-                    throw newRxError('CRDT2', {
+                    return Promise.reject(newRxError('CRDT2', {
                         id: this.primary,
                         args: { context }
-                    });
+                    }));
                 }
             };
 
@@ -419,6 +541,16 @@ export const RxDBcrdtPlugin: RxPlugin = {
             proto.update = function (this: RxDocument, updateObj: any) {
                 if (!this.collection.schema.jsonSchema.crdt) {
                     return oldUpdate.call(this, updateObj);
+                }
+                return this.updateCRDT({
+                    ifMatch: updateObj
+                });
+            };
+
+            const oldIncrementalUpdate = proto.incrementalUpdate;
+            proto.incrementalUpdate = function (this: RxDocument, updateObj: any) {
+                if (!this.collection.schema.jsonSchema.crdt) {
+                    return oldIncrementalUpdate.call(this, updateObj);
                 }
                 return this.updateCRDT({
                     ifMatch: updateObj
@@ -510,11 +642,78 @@ export const RxDBcrdtPlugin: RxPlugin = {
                 }
 
 
+                /**
+                 * An insert can overwrite a deleted document.
+                 * Its CRDT history is kept and the insert is appended as a new operation
+                 * that first removes all fields of the deleted state,
+                 * so that a merge with another instance replays the insert after the delete.
+                 */
+                const appendToHistoryOfDeletedDocuments = async function (docsData: any[]): Promise<any[]> {
+                    const primaryPath = collection.schema.primaryPath;
+                    const storedDocs = await collection.storageInstance.findDocumentsById(docsData.map(d => d[primaryPath]), true);
+                    const deletedDocsById = new Map(storedDocs.filter(d => d._deleted).map(d => [(d as any)[primaryPath], d]));
+                    if (deletedDocsById.size === 0) {
+                        return docsData;
+                    }
+                    const unsetMe: Record<string, any> = {};
+                    Object.keys(collection.schema.jsonSchema.properties)
+                        .filter(key => !key.startsWith('_') && key !== crdtField && key !== primaryPath)
+                        .forEach(key => unsetMe[key] = '');
+                    const resetPart: CRDTEntry<any> = { ifMatch: { $set: { _deleted: false } as any, $unset: unsetMe } };
+                    return Promise.all(docsData.map(async (docData) => {
+                        const deletedDoc = deletedDocsById.get(docData[primaryPath]);
+                        if (!deletedDoc) {
+                            return docData;
+                        }
+                        const crdtDocField: CRDTDocumentField<any> = clone(getCrdt(deletedDoc));
+                        getCrdt(docData).operations.forEach(row => crdtDocField.operations.push(
+                            row.map(op => Object.assign({}, op, { body: [resetPart].concat(op.body) }))
+                        ));
+                        crdtDocField.hash = await hashCRDTOperations(collection.database.hashFunction, crdtDocField);
+                        const ret = Object.assign({}, docData);
+                        setProperty(ret, crdtField, crdtDocField);
+                        return ret;
+                    }));
+                };
+
                 const bulkInsertBefore = collection.bulkInsert.bind(collection);
                 collection.bulkInsert = async function (docsData: any[]) {
                     const storageToken = await collection.database.storageToken;
                     const useDocsData = await Promise.all(
                         docsData.map(async (docData) => {
+                            if (INSERT_DATA_WITH_CRDT_OPERATIONS.has(docData)) {
+                                return docData;
+                            }
+                            /**
+                             * Work on a copy so that the object of the caller
+                             * stays untouched and frozen objects can be inserted.
+                             */
+                            docData = isRxDocument(docData) ? docData.toMutableJSON() : clone(docData);
+
+                            /**
+                             * Fill schema default values before creating CRDT operations,
+                             * so that default values are captured in the operations and
+                             * will be preserved during rebuildFromCRDT (conflict resolution).
+                             */
+                            fillObjectWithDefaults(collection.schema, docData);
+
+                            /**
+                             * Fill composite primary key before building the CRDT $set body.
+                             * When a schema uses a composite primary key, the value of the
+                             * primary key field is computed from other fields by RxDB and
+                             * is not provided by the user. Without this, the CRDT operation
+                             * would miss the primary key field and rebuildFromCRDT (used
+                             * during conflict resolution) would produce a document without
+                             * the primary key.
+                             */
+                            if (typeof collection.schema.jsonSchema.primaryKey !== 'string') {
+                                fillPrimaryKey(
+                                    collection.schema.primaryPath,
+                                    collection.schema.jsonSchema,
+                                    docData
+                                );
+                            }
+
                             const setMe: Partial<RxDocumentData<any>> = {};
                             Object.entries(docData).forEach(([key, value]) => {
                                 if (
@@ -544,7 +743,195 @@ export const RxDBcrdtPlugin: RxPlugin = {
                             return docData;
                         })
                     );
-                    return bulkInsertBefore(useDocsData);
+                    return bulkInsertBefore(await appendToHistoryOfDeletedDocuments(useDocsData));
+                };
+
+                /**
+                 * An upsert on an existing document must append
+                 * an operation to the CRDT history of that document
+                 * so that the upsert is not lost when the document
+                 * is merged with the state of another instance.
+                 * The operation sets all given fields and unsets all other
+                 * fields of the schema so that it overwrites the document
+                 * the same way on each instance.
+                 */
+                const upsertExistingDocument = async function (
+                    doc: RxDocument<any>,
+                    writeData: any,
+                    options?: UpsertOptions
+                ): Promise<RxDocument<any>> {
+                    const storageToken = await collection.database.storageToken;
+                    const setMe: Record<string, any> = {};
+                    Object.entries(writeData).forEach(([key, value]) => {
+                        if (
+                            !key.startsWith('_') &&
+                            key !== crdtField &&
+                            typeof value !== 'undefined'
+                        ) {
+                            setMe[key] = value;
+                        }
+                    });
+                    const unsetMe: Record<string, any> = {};
+                    Object.keys(collection.schema.jsonSchema.properties).forEach(key => {
+                        if (
+                            !key.startsWith('_') &&
+                            key !== crdtField &&
+                            key !== collection.schema.primaryPath &&
+                            !Object.prototype.hasOwnProperty.call(setMe, key)
+                        ) {
+                            unsetMe[key] = '';
+                        }
+                    });
+                    const ifMatch: Record<string, any> = {
+                        $set: setMe
+                    };
+                    if (Object.keys(unsetMe).length > 0) {
+                        ifMatch.$unset = unsetMe;
+                    }
+                    const modifier = modifierFromPublicToInternal(async (docData: any) => {
+                        const crdtDocField: CRDTDocumentField<any> = clone(getCrdt(docData));
+                        const operation: CRDTOperation<any> = {
+                            body: [{ ifMatch }],
+                            creator: storageToken,
+                            time: now()
+                        };
+                        crdtDocField.operations.push([operation]);
+                        crdtDocField.hash = await hashCRDTOperations(collection.database.hashFunction, crdtDocField);
+                        docData = runOperationOnDocument(
+                            collection.schema.jsonSchema,
+                            docData,
+                            operation
+                        );
+                        setProperty(docData, crdtField, crdtDocField);
+                        return docData;
+                    });
+                    isWriteAllowed(collection);
+                    const result = await collection.incrementalWriteQueue.addWrite(
+                        doc._data,
+                        async (docData: any) => {
+                            const newAttachments = collection.schema.jsonSchema.attachments
+                                ? await normalizeInlineAttachments(collection.database.hashFunction, writeData._attachments)
+                                : writeData._attachments;
+                            const modified = await modifier(docData);
+                            modified._attachments = options?.deleteExistingAttachments === true
+                                ? newAttachments
+                                : Object.assign({}, docData._attachments, newAttachments);
+                            return modified;
+                        }
+                    );
+                    return collection._docCache.getCachedRxDocument(result);
+                };
+
+                collection.bulkUpsert = async function (docsData: any[], options?: UpsertOptions) {
+                    const primaryPath = collection.schema.primaryPath;
+                    const writeDataById = new Map<string, any>();
+                    const preparedDocs = docsData.map(docData => {
+                        const useJson: any = fillObjectDataBeforeInsert(collection.schema, docData);
+                        const primary: string = useJson[primaryPath];
+                        if (!primary) {
+                            throw newRxError('COL3', {
+                                primaryPath: primaryPath as string,
+                                data: useJson,
+                                schema: collection.schema.jsonSchema
+                            });
+                        }
+                        writeDataById.set(primary, useJson);
+                        return useJson;
+                    });
+
+                    const updateKnown = !collection.hasHooks('pre', 'insert') && writeDataById.size === preparedDocs.length;
+                    const updates: Promise<RxDocument<any>>[] = [];
+                    const insertData: any[] = [];
+                    preparedDocs.forEach(useJson => {
+                        const docDataFromCache = updateKnown && collection._docCache.getLatestDocumentDataIfExists(useJson[primaryPath]);
+                        if (docDataFromCache && !docDataFromCache._deleted) {
+                            const update = upsertExistingDocument(
+                                collection._docCache.getCachedRxDocument(docDataFromCache),
+                                useJson,
+                                options
+                            );
+                            update.catch(() => { });
+                            updates.push(update);
+                        } else {
+                            // bulkInsert() mutates its input, so it gets its own copy.
+                            insertData.push(Object.assign({}, useJson));
+                        }
+                    });
+
+                    const insertResult = await collection.bulkInsert(insertData);
+                    const success = insertResult.success.concat(await Promise.all(updates));
+                    const error: RxStorageWriteError<any>[] = [];
+                    await Promise.all(
+                        insertResult.error.map(async (err) => {
+                            if (err.status !== 409) {
+                                error.push(err);
+                                return;
+                            }
+                            const doc = await collection.findOne(err.documentId).exec();
+                            if (!doc) {
+                                error.push(err);
+                                return;
+                            }
+                            const writeData = writeDataById.get(err.documentId);
+                            success.push(await upsertExistingDocument(doc, writeData, options));
+                        })
+                    );
+                    return {
+                        success,
+                        error
+                    };
+                };
+
+                collection.incrementalUpsert = async function (json: any, options?: UpsertOptions) {
+                    const primary = fillObjectDataBeforeInsert(collection.schema, json)[collection.schema.primaryPath];
+                    if (!primary) {
+                        throw newRxError('COL4', {
+                            data: json
+                        });
+                    }
+                    const result = await collection.bulkUpsert([json], options);
+                    throwIfIsStorageWriteError(
+                        collection,
+                        primary as string,
+                        json,
+                        result.error[0]
+                    );
+                    return result.success[0];
+                };
+
+                /**
+                 * A delete must be stored as CRDT operation,
+                 * otherwise it is not contained in the operations
+                 * from which the document state is rebuilt on conflicts.
+                 */
+                collection.bulkRemove = async function (idsOrDocs: string[] | RxDocument[]) {
+                    if (idsOrDocs.length === 0) {
+                        return {
+                            success: [],
+                            error: []
+                        };
+                    }
+                    const docs: RxDocument[] = typeof idsOrDocs[0] === 'string'
+                        ? Array.from((await collection.findByIds(idsOrDocs as string[]).exec()).values())
+                        : idsOrDocs as RxDocument[];
+                    const success = await Promise.all(
+                        docs.map(async (doc) => {
+                            await collection._runHooks('pre', 'remove', doc.toMutableJSON(true), doc);
+                            const deletedDoc = await doc.updateCRDT({
+                                ifMatch: {
+                                    $set: {
+                                        _deleted: true
+                                    }
+                                }
+                            });
+                            await collection._runHooks('post', 'remove', deletedDoc.toMutableJSON(true), deletedDoc);
+                            return deletedDoc;
+                        })
+                    );
+                    return {
+                        success,
+                        error: []
+                    };
                 };
             }
         }

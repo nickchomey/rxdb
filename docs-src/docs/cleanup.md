@@ -5,16 +5,22 @@ description: Optimize storage and speed up queries with RxDB's Cleanup Plugin, a
 image: /headers/cleanup.jpg
 ---
 
-
+import {Faq, FaqItem} from '@site/src/components/faq';
+import {DocsAnimation} from '@site/src/components/docs-animation';
+import {CleanupSweep} from '@site/src/components/animations/cleanup-sweep';
 
 # 🧹 Cleanup
 
 To make the [replication](./replication.md) work, and for other reasons, RxDB has to keep deleted documents in storage so that it can replicate their deletion state.
 This ensures that when a client is [offline](./offline-first.md), the deletion state is still known and can be replicated with the backend when the client goes online again.
 
-Keeping too many deleted documents in the storage, can slow down queries or fill up too much disc space.
-With the cleanup plugin, RxDB will run cleanup cycles that clean up deleted documents when it can be done safely.
+Keeping too many deleted documents in the storage can slow down queries or fill up too much disk space.
+With the cleanup plugin, RxDB will run cleanup cycles that clean up deleted documents when it can be done safely. To check how many deleted documents a cleanup could purge, open the cleanup tool of the [database viewer](./db-viewer.md).
 
+
+<DocsAnimation subtitle="Deleted documents removed by the cleanup">
+<CleanupSweep />
+</DocsAnimation>
 
 ## Installation
 
@@ -23,6 +29,8 @@ import { addRxPlugin } from 'rxdb';
 import { RxDBCleanupPlugin } from 'rxdb/plugins/cleanup';
 addRxPlugin(RxDBCleanupPlugin);
 ```
+
+The cleanup plugin adds the [leader election plugin](./leader-election.md) by itself because with the default `waitForLeadership: true` the cleanup only runs on the leading instance. You do not have to add it on your own.
 
 ## Create a database with cleanup options
 
@@ -119,9 +127,12 @@ await myRxCollection.cleanup(0);
 
 ## FAQ
 
-<details>
-    <summary>When does the cleanup run</summary>
+<Faq>
+<FaqItem question="When does the cleanup run">
+
 <div>
   The cleanup cycles are optimized to run only when the database is idle and it is unlikely that another database interaction performance will be decreased in the meantime. For example, by default, the cleanup does not run in the first 60 seconds of the creation of a collection to ensure the initial page load of your website does not slow down. Also, we use mechanisms like the `requestIdleCallback()` API to improve the correct timing of the cleanup cycle.
 </div>
-</details>
+
+</FaqItem>
+</Faq>

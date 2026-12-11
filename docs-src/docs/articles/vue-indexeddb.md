@@ -5,20 +5,20 @@ description: Learn how RxDB simplifies IndexedDB in Vue, offering reactive queri
 image: /headers/vue-indexeddb.jpg
 ---
 
+import {Faq, FaqItem} from '@site/src/components/faq';
 import { PerformanceChart } from '@site/src/components/performance-chart';
 import { PERFORMANCE_DATA_BROWSER, PERFORMANCE_METRICS } from '@site/src/components/performance-data';
+import {CenteredImage} from '@site/src/components/centered-image';
 
 # IndexedDB Database in Vue Apps - The Power of RxDB
 
-Building robust, [offline-capable](../offline-first.md) Vue applications often involves leveraging browser storage solutions to manage data. IndexedDB is one such powerful tool, but its raw API can be challenging to work with directly. RxDB abstracts away much of IndexedDB's complexity, providing a more developer-friendly experience. In this article, we'll explore what IndexedDB is, why it's beneficial in Vue applications, the challenges of using plain IndexedDB, and how [RxDB](https://rxdb.info/) can simplify your development process while adding advanced features.
+Building robust, [offline-capable](../offline-first.md) Vue applications often involves leveraging [browser storage](./browser-storage.md) solutions to manage data. IndexedDB is one such powerful tool, but its raw API can be challenging to work with directly. RxDB abstracts away much of IndexedDB's complexity, providing a more developer-friendly experience. In this article, we'll explore what IndexedDB is, why it's beneficial in Vue applications, the challenges of using plain IndexedDB, and how [RxDB](https://rxdb.info/) can simplify your development process while adding advanced features.
 
 ## What is IndexedDB?
 
 [IndexedDB](https://developer.mozilla.org/en-US/docs/Web/API/IndexedDB_API) is a low-level API for storing significant amounts of structured data in the browser. It provides a transactional database system that can store key-value pairs, complex objects, and more. This storage engine is asynchronous and supports advanced data types, making it suitable for offline storage and complex web applications.
 
-<center>
-  <img src="/files/icons/vuejs.svg" alt="Vue IndexedDB" width="120" />
-</center>
+<p align="center"><img src="/files/icons/vuejs.svg" alt="Vue IndexedDB" width="120" />&nbsp;&nbsp;&nbsp;<img src="/files/icons/indexeddb.svg" alt="IndexedDB Vue" width="105" /></p>
 
 ## Why Use IndexedDB in Vue
 
@@ -42,11 +42,7 @@ While IndexedDB itself is powerful, its native API comes with several drawbacks 
 - **Missing Advanced Features**: Features like [encryption](../encryption.md) or [compression](../key-compression.md) aren't built into IndexedDB, but they are available via RxDB.
 - **Limited Platform Support**: IndexedDB is browser-only. RxDB offers [swappable storages](../rx-storage.md) so you can reuse the same data layer code in mobile or desktop environments.
 
-<center>
-  <a href="https://rxdb.info/">
-    <img src="../files/logo/rxdb_javascript_database.svg" alt="JavaScript Database" width="220" />
-  </a>
-</center>
+<RxdbLogo alt="JavaScript Database" />
 
 ## Set up RxDB in Vue
 
@@ -76,15 +72,15 @@ import { getRxStorageLocalstorage } from 'rxdb/plugins/storage-localstorage';
 
 export async function initDB() {
   const db = await createRxDatabase({
-    name: 'heroesdb',         // the name of the database
+    name: 'tododb',           // the name of the database
     storage: getRxStorageLocalstorage()
   });
 
   // Define your schema
-  const heroSchema = {
-    title: 'hero schema',
+  const todoSchema = {
+    title: 'todo schema',
     version: 0,
-    description: 'Describes a hero in your app',
+    description: 'Describes a todo in your app',
     primaryKey: 'id',
     type: 'object',
     properties: {
@@ -95,7 +91,7 @@ export async function initDB() {
       name: {
         type: 'string'
       },
-      power: {
+      note: {
         type: 'string'
       }
     },
@@ -104,8 +100,8 @@ export async function initDB() {
 
   // add collections
   await db.addCollections({
-    heroes: {
-      schema: heroSchema
+    todos: {
+      schema: todoSchema
     }
   });
 
@@ -119,32 +115,37 @@ Once your database is initialized, you can perform all CRUD operations:
 
 ```ts
 // insert
-await db.heroes.insert({ id: '1', name: 'Iron Man', power: 'Genius-level intellect' });
+await db.todos.insert({
+    id: 'todo1',
+    name: 'Learn RxDB'
+});
 
 // bulk insert
-await db.heroes.bulkInsert([
-  { id: '2', name: 'Thor', power: 'God of Thunder' },
-  { id: '3', name: 'Hulk', power: 'Superhuman Strength' }
+await db.todos.bulkInsert([
+  { id: 'todo2', name: 'Buy groceries', note: 'Milk, eggs, bread' },
+  { id: 'todo4', name: 'Clean the kitchen' }
 ]);
 
 // find and findOne
-const heroes = await db.heroes.find().exec();
-const ironMan = await db.heroes.findOne({ selector: { name: 'Iron Man' } }).exec();
+const todos = await db.todos.find().exec();
+const todo1 = await db.todos.findOne({ selector: { name: 'Learn RxDB' } }).exec();
 
 // update
-const doc = await db.heroes.findOne({ selector: { name: 'Hulk' } }).exec();
-await doc.update({ $set: { power: 'Unlimited Strength' } });
+const doc = await db.todos.findOne({ selector: { name: 'Buy groceries' } }).exec();
+await doc.patch({ note: 'Milk, eggs, bread, butter' });
 
 // delete
-const thorDoc = await db.heroes.findOne({ selector: { name: 'Thor' } }).exec();
-await thorDoc.remove();
+const kitchenDoc = await db.todos
+  .findOne({ selector: { name: 'Clean the kitchen' } })
+  .exec();
+await kitchenDoc.remove();
 ```
 
 ## Reactive Queries and Live Updates
 
 RxDB excels in providing reactive data capabilities, ideal for [real-time applications](./realtime-database.md). Subscribing to queries automatically updates your Vue components when underlying data changes - even across [browser](./browser-database.md) tabs.
 
-<p align="center"> <img src="../files/animations/realtime.gif" alt="realtime ui updates" width="700" /> </p>
+<CenteredImage src="../files/animations/realtime.gif" alt="realtime ui updates" width={700} height={257} />
 
 ### Using RxJS Observables with Vue 3 Composition API
 
@@ -153,10 +154,10 @@ Here's an example of a Vue component that subscribes to live data updates:
 ```html
 <template>
   <div>
-    <h2>Hero List</h2>
+    <h2>Todo List</h2>
     <ul>
-      <li v-for="hero in heroes" :key="hero.id">
-        <strong>{{ hero.name }}</strong> - {{ hero.power }}
+      <li v-for="todo in todos" :key="todo.id">
+        <strong>{{ todo.name }}</strong> - {{ todo.note }}
       </li>
     </ul>
   </div>
@@ -166,16 +167,16 @@ Here's an example of a Vue component that subscribes to live data updates:
 import { ref, onMounted } from 'vue';
 import { initDB } from '@/db';
 
-const heroes = ref<any[]>([]);
+const todos = ref<any[]>([]);
 
 onMounted(async () => {
   const db = await initDB();
   // create an observable query
-  const query = db.heroes.find();
+  const query = db.todos.find();
 
   // subscribe to the query
-  query.$.subscribe((newHeroes: any[]) => {
-    heroes.value = newHeroes;
+  query.$.subscribe((newTodos: any[]) => {
+    todos.value = newTodos;
   });
 });
 </script>
@@ -185,22 +186,22 @@ This component subscribes to the collection's changes, [updating the UI](./optim
 
 ### Using Vue Signals
 
-If you're exploring Vue's reactivity transforms or signals, RxDB also offers [custom reactivity factories](../reactivity.md) ([premium plugins](/premium/) are required). This allows queries to emit data as signals instead of traditional Observables.
+If you're exploring Vue's reactivity transforms or signals, RxDB also offers [custom reactivity factories](../reactivity.md) ([premium plugins](/premium/) are required). This allows queries to emit data as signals instead of traditional Observables. The [Vue integration guide](../vue.md) shows how to render queries as Vue refs.
 
 ```ts
-const heroesSignal = db.heroes.find().$$; // $$ indicates a reactive result
+const todosSignal = db.todos.find().$$; // $$ indicates a reactive result
 
 ```
-With this, in your Vue template or script, you can directly read from heroesSignal()
+With this, in your Vue template or script, you can directly read from todosSignal()
 
 ```html
 <template>
   <div>
-    <h2>Hero List</h2>
+    <h2>Todo List</h2>
     <ul>
-      <!-- we read heroesSignal.value which is always up to date -->
-      <li v-for="hero in heroesSignal.value" :key="hero.id">
-        <strong>{{ hero.name }}</strong> - {{ hero.power }}
+      <!-- we read todosSignal.value which is always up to date -->
+      <li v-for="todo in todosSignal.value" :key="todo.id">
+        <strong>{{ todo.name }}</strong> - {{ todo.note }}
       </li>
     </ul>
   </div>
@@ -240,6 +241,31 @@ Depending on your application's requirements, there are [alternative storage sol
 Here is a performance overview of the various browser-based storage implementations of RxDB:
 
 <PerformanceChart title="Browser Storages" data={PERFORMANCE_DATA_BROWSER} metrics={PERFORMANCE_METRICS} />
+
+## FAQ
+
+<Faq>
+<FaqItem question="Can I use IndexedDB in a Vue app?">
+
+Yes. IndexedDB is a browser API and works in each Vue app that runs in a browser. Vue does not know when data in IndexedDB changes, so you have to update the reactive state after each write, or use a library that does it.
+
+</FaqItem>
+<FaqItem question="How do I make IndexedDB data reactive in Vue?">
+
+Plain IndexedDB has no change events for queries. RxDB queries are observables. You subscribe to a query and write each result into a `ref`, as shown in the section [Reactive Queries and Live Updates](#reactive-queries-and-live-updates), or you use the [Vue reactivity](../reactivity.md) of RxDB to get refs directly.
+
+</FaqItem>
+<FaqItem question="Should I use localStorage or IndexedDB in Vue?">
+
+localStorage fits small values like a theme setting. It is limited to about 5 MB, stores only strings, and blocks the main thread. IndexedDB stores structured data with indexes and has a much higher limit. For lists of records that are queried, IndexedDB is the right storage.
+
+</FaqItem>
+<FaqItem question="Does IndexedDB work with Nuxt and server-side rendering?">
+
+IndexedDB only exists in the browser. In Nuxt, the database has to be created on the client side, for example inside `onMounted()` or in a client-only plugin.
+
+</FaqItem>
+</Faq>
 
 ## Follow Up
 - Learn how to use RxDB with the [RxDB Quickstart](../quickstart.md) for a guided introduction.

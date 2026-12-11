@@ -5,6 +5,8 @@ description: Secure your React Native app with RxDB encryption. Learn why it mat
 image: /headers/react-native-encryption.jpg
 ---
 
+import {Faq, FaqItem} from '@site/src/components/faq';
+import {Steps} from '@site/src/components/steps';
 
 # React Native Encryption and Encrypted Database/Storage
 
@@ -33,13 +35,11 @@ React Native supports multiple ways to secure local data:
 
 
 
-<center>
-    <a href="https://rxdb.info/">
-        <img src="/files/logo/rxdb_javascript_database.svg" alt="RxDB" width="250" />
-    </a>
-</center>
+<RxdbLogo alt="RxDB" width={250} />
 
 ## Setting Up Encryption in RxDB for React Native
+
+<Steps>
 
 ### 1. Install RxDB and Required Plugins
 
@@ -59,8 +59,14 @@ RxDB offers two [encryption plugins](../encryption.md):
 Below is an example showing how to set up RxDB using the CryptoJS plugin. This example uses the [in-memory storage](../rx-storage-memory.md) for testing purposes. In a real production scenario, you would use a persistent storage adapter, mostly the [SQLite-based storage](../rx-storage-sqlite.md).
 
 ```js
-import { createRxDatabase } from 'rxdb';
-import { wrappedKeyEncryptionCryptoJsStorage } from 'rxdb/plugins/encryption-crypto-js';
+import { createRxDatabase, addRxPlugin } from 'rxdb';
+import {
+    wrappedKeyEncryptionCryptoJsStorage
+} from 'rxdb/plugins/encryption-crypto-js';
+import { RxDBAttachmentsPlugin } from 'rxdb/plugins/attachments';
+
+// putAttachment() needs the attachments plugin
+addRxPlugin(RxDBAttachmentsPlugin);
 
 /*
  * For testing, we use the in-memory storage of RxDB.
@@ -83,9 +89,9 @@ async function initEncryptedDatabase() {
 
     // Define a schema and create a collection
     await db.addCollections({
-        secureData: {
+        todos: {
             schema: {
-                title: 'secure data schema',
+                title: 'todo schema',
                 version: 0,
                 type: 'object',
                 primaryKey: 'id',
@@ -94,14 +100,19 @@ async function initEncryptedDatabase() {
                         type: 'string',
                         maxLength: 100
                     },
-                    normalField: {
+                    name: {
                         type: 'string'
                     },
-                    secretField: {
+                    note: {
                         type: 'string'
                     }
                 },
-                required: ['id', 'normalField', 'secretField']
+                required: ['id', 'name'],
+                // the note field is stored encrypted
+                encrypted: ['note'],
+                attachments: {
+                    encrypted: true
+                }
             }
         }
     });
@@ -120,28 +131,31 @@ Once you've set up the database with encryption, data in fields specified by you
     const db = await initEncryptedDatabase();
 
     // Insert encrypted data
-    const doc = await db.secureData.insert({
-        id: 'mySecretId',
-        normalField: 'foobar',
-        secretField: 'This is top secret data'
+    const doc = await db.todos.insert({
+        id: 'todo2',
+        name: 'Buy groceries',
+        note: 'Milk, eggs, bread'
     });
 
     // Query encrypted data by its primary key or non-encrypted fields
-    const fetchedDoc = await db.secureData.findOne({
+    const fetchedDoc = await db.todos.findOne({
         selector: {
-            normalField: 'foobar'
+            name: 'Buy groceries'
         }
     }).exec(true);
-    console.log(fetchedDoc.secretField); // 'This is top secret data'
+    console.log(fetchedDoc.note);
+    // > 'Milk, eggs, bread'
 
     // Update data
     await fetchedDoc.patch({
-        secretField: 'Updated secret data'
+        note: 'Milk, eggs, bread, butter'
     });
 })();
 ```
 
 **Note**: You can only query directly by non-encrypted fields or primary keys. Encrypted fields cannot be used in queries because they are stored as ciphertext in the database. A common approach is to have a small subset of fields that need to be queried unencrypted while storing any sensitive data in encrypted fields.
+
+</Steps>
 
 ## Best Practices for React Native Encryption
 
@@ -164,13 +178,13 @@ async function getDatabasePassword() {
 ```
 
 - **Encrypt Attachments**:
-If you need to store files (images, text files, etc.), consider encrypting attachments. RxDB supports attachments that can be encrypted automatically, ensuring your files are protected:
+If you need to store files (images, text files, etc.), consider encrypting [attachments](../rx-attachment.md). RxDB supports attachments that can be encrypted automatically, ensuring your files are protected:
 
 ```ts
 import { createBlob } from 'rxdb';
-const doc = await db.secureData.findOne({
+const doc = await db.todos.findOne({
     selector: {
-        normalField: 'foobar'
+        name: 'Buy groceries'
     }
 }).exec(true);
 const attachment = await doc.putAttachment({
@@ -191,6 +205,31 @@ const attachment = await doc.putAttachment({
   - If you're synchronizing data to a server, ensure the data is also encrypted in transit. RxDB's [replication plugins](../replication.md) can work with secure endpoints to keep data consistent.
 
 - **SSL Pinning**: Consider SSL Pinning if you want to prevent man-in-the-middle attacks. SSL Pinning ensures the device trusts only the pinned certificate, preventing attackers from swapping out valid certificates with their own.
+
+## FAQ
+
+<Faq>
+<FaqItem question="What is react-native-encrypted-storage?">
+
+`react-native-encrypted-storage` is a key-value library that stores strings in the Keychain on iOS and in EncryptedSharedPreferences on Android. It fits small secrets like tokens. It has no queries and no sync.
+
+</FaqItem>
+<FaqItem question="What is the difference between an encrypted key-value storage and an encrypted database?">
+
+An encrypted key-value storage reads and writes one value per key. An encrypted database stores many documents, queries them through indexes, and encrypts chosen fields. A common setup uses both: the database password is stored in the Keychain or Keystore, and the data is stored in the encrypted database.
+
+</FaqItem>
+<FaqItem question="Where should I store the encryption password in React Native?">
+
+In the secure storage of the operating system, which is the Keychain on iOS and the Keystore on Android. Libraries like `react-native-keychain` or `expo-secure-store` give access to it. Do not put the password into the source code or into AsyncStorage. The [best practices](#best-practices-for-react-native-encryption) section shows an example.
+
+</FaqItem>
+<FaqItem question="Is AsyncStorage encrypted?">
+
+No. AsyncStorage stores its data unencrypted. The article about [React Native storage](./react-native-storage.md) compares it with the secure storage options.
+
+</FaqItem>
+</Faq>
 
 ## Follow Up
 

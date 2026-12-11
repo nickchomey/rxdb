@@ -74,8 +74,11 @@ const regexQuery = {
 const enumQuery = {
     selector: {
         /**
-         * Here lets assume our status field has the enum type ['idle', 'in-progress', 'done']
-         * so our restrictive operator can exclude all documents with 'done' as status.
+         * Here lets assume our status field has
+         * the enum type
+         * ['idle', 'in-progress', 'done']
+         * so our restrictive operator can exclude
+         * all documents with 'done' as status.
          */
         status: {
             $in: [
@@ -87,6 +90,8 @@ const enumQuery = {
     }
 }
 ```
+
+For `$in` queries on an indexed field, the RxDB query planner limits the scanned index space to the range between the smallest and the largest of the given values. Adding a restrictive operator next to an `$in` is only useful when you know a tighter bound than the min/max of the values.
 
 ## Set a specific index
 
@@ -126,8 +131,11 @@ const query = myCollection
       /**
        * Because the developer knows that 50% of the documents are 'male',
        * but only 20% are below age 18,
-       * it makes sense to enforce using the ['gender', 'age'] index to improve performance.
-       * This could not be known by the query planer which might have chosen ['age', 'gender'] instead.
+       * it makes sense to enforce using the
+       * ['gender', 'age'] index to improve
+       * performance. This could not be known
+       * by the query planer which might have
+       * chosen ['age', 'gender'] instead.
        */
       index: ['gender', 'age']
     });
@@ -144,16 +152,16 @@ For example when you use RxDB at [Node.js](./nodejs-database.md) for a webserver
 
 ```ts
 // wrong ❌
-app.get('/list', (req, res) => {
+app.get('/list', async (req, res) => {
     const result = await myCollection.find({/* ... */}).exec();
     res.send(JSON.stringify(result));
 });
 
 // right ✔️
 const query = myCollection.find({/* ... */});
-query.subscribe(); // <- make it hot
+query.$.subscribe(); // <- make it hot
 
-app.get('/list', (req, res) => {
+app.get('/list', async (req, res) => {
     const result = await query.exec();
     res.send(JSON.stringify(result));
 });

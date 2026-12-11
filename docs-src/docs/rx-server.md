@@ -5,9 +5,18 @@ description: Launch a secure, high-performance server on top of your RxDB databa
 image: /headers/rx-server.jpg
 ---
 
-# RxDB Server
+import {HeadlineWithIcon} from '@site/src/components/headline-with-icon';
+import {Faq, FaqItem} from '@site/src/components/faq';
+import {DocsAnimation} from '@site/src/components/docs-animation';
+import {RxServerRack} from '@site/src/components/animations/rx-server-rack';
+
+# <HeadlineWithIcon h1 icon={<img src="/files/icons/server.svg" alt="Server" />}>RxDB Server</HeadlineWithIcon>
 
 The RxDB Server Plugin makes it possible to spawn a server on top of a RxDB database that offers multiple types of endpoints for various usages. It can spawn basic CRUD REST endpoints or even realtime replication endpoints that can be used by the client devices to replicate data. The RxServer plugin is designed to be used in Node.js but you can also use it in Deno, Bun or the [Electron](./electron-database.md) "main" process. You can use it either as a **standalone server** or add it on top of an **existing http server** (like express) in nodejs.
+
+<DocsAnimation subtitle="Clients replicating and querying through RxServer endpoints">
+<RxServerRack />
+</DocsAnimation>
 
 ## Starting a RxServer
 
@@ -26,7 +35,7 @@ import { createRxServer } from 'rxdb-server/plugins/server';
 import { RxServerAdapterExpress } from 'rxdb-server/plugins/adapter-express';
 
 const myServer = await createRxServer({
-    database: myRxDatabase,
+    database: myDatabase,
     adapter: RxServerAdapterExpress,
     port: 443
 });
@@ -39,14 +48,14 @@ await myServer.start();
 
 ### Using RxServer with Fastify
 
-There is also a [RxDB Premium 👑](/premium/) adapter to use the RxServer with [Fastify](https://fastify.dev/) instead of express. Fastify has shown to have better performance and in general is more modern.
+There is also a [RxDB Premium <PremiumIcon />](/premium/) adapter to use the RxServer with [Fastify](https://fastify.dev/) instead of express. Fastify has shown to have better performance and in general is more modern.
 
 ```ts
 import { createRxServer } from 'rxdb-server/plugins/server';
 import { RxServerAdapterFastify } from 'rxdb-premium/plugins/server-adapter-fastify';
 
 const myServer = await createRxServer({
-    database: myRxDatabase,
+    database: myDatabase,
     adapter: RxServerAdapterFastify,
     port: 443
 });
@@ -55,14 +64,14 @@ await myServer.start();
 
 ### Using RxServer with Koa
 
-There is also a [RxDB Premium 👑](/premium/) adapter to use the RxServer with [Koa](https://koajs.com/) instead of express. Koa has shown to have better performance compared to express.
+There is also a [RxDB Premium <PremiumIcon />](/premium/) adapter to use the RxServer with [Koa](https://koajs.com/) instead of express. Koa has shown to have better performance compared to express.
 
 ```ts
 import { createRxServer } from 'rxdb-server/plugins/server';
 import { RxServerAdapterKoa } from 'rxdb-premium/plugins/server-adapter-koa';
 
 const myServer = await createRxServer({
-    database: myRxDatabase,
+    database: myDatabase,
     adapter: RxServerAdapterKoa,
     port: 443
 });
@@ -83,7 +92,7 @@ The endpoint urls is a combination of the given `name` and schema `version` of t
 ```ts
 const myEndpoint = server.addReplicationEndpoint({
     name: 'my-endpoint',
-    collection: myServerCollection
+    collection: myDatabase.todos
 });
 
 console.log(myEndpoint.urlPath) // > 'my-endpoint/0'
@@ -101,7 +110,7 @@ The endpoint is added to the server with the `addReplicationEndpoint()` method. 
 // > server.ts
 const endpoint = server.addReplicationEndpoint({
     name: 'my-endpoint',
-    collection: myServerCollection
+    collection: myDatabase.todos
 });
 ```
 
@@ -109,7 +118,7 @@ Then you can start the [Server Replication](./replication-server.md) on the clie
 ```ts
 // > client.ts
 const replicationState = await replicateServer({
-    collection: usersCollection,
+    collection: myDatabase.todos,
     replicationIdentifier: 'my-server-replication',
     url: 'http://localhost:80/my-endpoint/0',
     push: {},
@@ -127,7 +136,7 @@ Creating a REST endpoint on a RxServer:
 ```ts
 const endpoint = await server.addRestEndpoint({
     name: 'my-endpoint',
-    collection: myServerCollection
+    collection: myDatabase.todos
 });
 ```
 
@@ -149,8 +158,19 @@ There is also the `client-rest` plugin that provides type-save interactions with
 ```ts
 // using the client (optional)
 import { createRestClient } from 'rxdb-server/plugins/client-rest';
-const client = createRestClient('http://localhost:80/' + endpoint.urlPath, {/* headers */});
+const client = createRestClient(
+    'http://localhost:80/' + endpoint.urlPath,
+    {/* headers */}
+);
 const response = await client.query({ selector: {} });
+```
+
+With `patch()` you send only the fields that change. All other fields of the stored document keep their value:
+
+```ts
+await client.patch([
+    { id: 'todo1', done: true }
+]);
 ```
 
 The REST endpoint exposes the following paths:
@@ -159,6 +179,7 @@ The REST endpoint exposes the following paths:
 - **query/observe [GET]**: Observe a query's results via [Server Send Events](https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events/Using_server-sent_events).
 - **get [POST]**: Fetch multiple documents by their primary key.
 - **set [POST]**: Write multiple documents at once.
+- **patch [POST]**: Update multiple documents with the given fields, or insert them when they do not exist.
 - **delete [POST]**: Delete multiple documents by their primary key.
 
 
@@ -168,14 +189,15 @@ When creating a server or adding endpoints, you can specify a [CORS](https://dev
 Endpoint cors always overwrite server cors. The default is the wildcard `*` which allows all requests.
 
 ```ts
-const myServer = await startRxServer({
-    database: myRxDatabase,
-    cors: 'http://example.com'
+const myServer = await createRxServer({
+    database: myDatabase,
+    adapter: RxServerAdapterExpress,
+    cors: 'http://example.com',
     port: 443
 });
 const endpoint = await server.addReplicationEndpoint({
     name: 'my-endpoint',
-    collection: myServerCollection,
+    collection: myDatabase.todos,
     cors: 'http://example.com'
 });
 ```
@@ -187,9 +209,11 @@ To authenticate users and to make user-specific data available on server request
 
 An auth handler gets the given headers object as input and returns the auth data in the format `{ data: {}, validUntil: 1706579817126}`.
 The `data` field can contain any data that can be used afterwards in the queryModifier and changeValidator.
-The `validUntil` field contains the unix timestamp in milliseconds at which the authentication is no longer valid and the client will get disconnected.
+The `validUntil` field contains the unix timestamp in milliseconds at which the authentication is no longer valid.
 
-For example your authHandler could get the `Authorization` header and parse the [JSON web token](https://jwt.io/) to identify the user and store the user id in the `data` field for later use.
+The `authHandler` runs on every request and, on open streams like the replication `/pullStream` and the REST `/query/observe`, again before each event is sent. When the returned `validUntil` has passed, or when the `authHandler` throws, the request is not allowed: it is answered with `401 Unauthorized`, and an open stream is closed so that the client reconnects and gets the `401`.
+
+For example your authHandler could get the `Authorization` header and parse the [JSON web token](https://jwt.io/) to identify the user and store the user id in the `data` field for later use. Notice that the `exp` claim of a JSON web token is in seconds, so set `validUntil: payload.exp * 1000`.
 
 ## Query modifier
 
@@ -197,17 +221,17 @@ The query modifier is a JavaScript function that is used to restrict which docum
 It gets the auth data and the actual NoSQL query as input parameter and returns a modified NoSQL query that is then used internally by the server.
 You can pass a different query modifier to each endpoint so that you can have different endpoints for different use cases on the same server.
 
-For example you could use a query modifier that get the `userId` from the auth data and then restricts the query to only return documents that have the same `userId` set.
+For example you could use a query modifier that gets the email of the user from the auth data and then restricts the query to only return todos where `assignee.email` has the same value.
 
 ```ts
 function myQueryModifier(authData, query) {
-    query.selector.userId = { $eq: authData.data.userid };
+    query.selector['assignee.email'] = { $eq: authData.data.email };
     return query;
 }
 
 const endpoint = await server.addReplicationEndpoint({
     name: 'my-endpoint',
-    collection: myServerCollection,
+    collection: myDatabase.todos,
     queryModifier: myQueryModifier
 });
 ```
@@ -224,21 +248,21 @@ The change validator is a JavaScript function that is used to restrict which doc
 For example you could restrict clients to only change specific document fields or to not do any document writes at all.
 It can also be used to validate change document data before storing it at the server.
 
-In this example we restrict clients from doing inserts and only allow updates. For that we check if the change contains an `assumedMasterState` property and return false to block the write.
+In this example we restrict clients from doing inserts and only allow updates. An insert has no `assumedMasterState` property, so we return `false` to block the write when it is missing.
 
 ```ts
 
 function myChangeValidator(authData, change) {
     if(change.assumedMasterState) {
-        return false;
-    } else {
         return true;
+    } else {
+        return false;
     }
 }
 
 const endpoint = await server.addReplicationEndpoint({
     name: 'my-endpoint',
-    collection: myServerCollection,
+    collection: myDatabase.todos,
     changeValidator: myChangeValidator
 });
 ```
@@ -261,13 +285,14 @@ To set indexes without `_deleted`, you can use the `internalIndexes` field of th
             "type": "string",
             "maxLength": 100
         },
-        "name": {
+        "dueAt": {
             "type": "string",
-            "maxLength": 100
+            "format": "date-time",
+            "maxLength": 30
         }
     },
     "internalIndexes": [
-        ["name", "id"]
+        ["dueAt", "id"]
     ]
 }
 ```
@@ -280,14 +305,15 @@ Indexes come with a performance burden. You should only use the indexes you need
 ## Server-only fields
 
 All endpoints can be created with the `serverOnlyFields` set which defines some fields to only exist on the server, not on the clients. Clients will not see that fields and cannot do writes where one of the `serverOnlyFields` is set.
+Clients also cannot filter or sort by a server-only field in the queries of the [REST endpoint](#rest-endpoint). Such a query is answered with `400 Bad Request`. The [queryModifier](#query-modifier) of the endpoint can still use the server-only fields.
 Notice that when you use `serverOnlyFields` you likely need to have a different schema on the server than the schema that is used on the clients.
 
 ```ts
 const endpoint = await server.addReplicationEndpoint({
     name: 'my-endpoint',
-    collection: col,
-    // here the field 'my-secretss' is defined to be server-only
-    serverOnlyFields: ['my-secrets']
+    collection: myDatabase.todos,
+    // here the field 'note' is defined to be server-only
+    serverOnlyFields: ['note']
 });
 ```
 
@@ -297,16 +323,21 @@ For performance reasons, only top-level fields can be used as `serverOnlyFields`
 
 ## Readonly fields
 
-When you have fields that should only be modified by the server, but not by the client, you can ensure that by comparing the fields value in the [changeValidator](#change-validator).
+When you have fields that should only be modified by the server, but not by the client, you can ensure that by comparing the field's value in the [changeValidator](#change-validator). In this example only the server can change the `priority` of a todo.
 
 ```ts
 
 const myChangeValidator = function(authData, change){
-    if(change.newDocumentState.myReadonlyField !== change.assumedMasterState.myReadonlyField){
-        throw new Error('myReadonlyField is readonly');
+    if(!change.assumedMasterState) {
+        // inserts have no assumedMasterState
+        return true;
     }
+    return change.newDocumentState.priority ===
+        change.assumedMasterState.priority;
 }
 ```
+
+The `changeValidator` has to return `true` to allow the write and `false` to block it. A write that is blocked is answered with `403 Forbidden`.
 
 ## $regex queries not allowed
 
@@ -315,12 +346,13 @@ const myChangeValidator = function(authData, change){
 
 ## Conflict handling
 
-To [detect and handle conflicts](./replication.md#conflict-handling), the conflict handler from the endpoints RxCollection is used.
+To [detect and handle conflicts](./transactions-conflicts-revisions.md#replication-conflicts), the conflict handler from the endpoints RxCollection is used.
 
 ## FAQ
 
-<details>
-    <summary>Why are the server plugins in a different github repo and npm package?</summary>
+<Faq>
+<FaqItem question="Why are the server plugins in a different github repo and npm package?">
+
     <div>
     The RxServer and its other plugins are in a different github repository because:
     <ul>
@@ -332,12 +364,14 @@ To [detect and handle conflicts](./replication.md#conflict-handling), the confli
         </li>
     </ul>
     </div>
-</details>
 
-<details>
-    <summary>Why can't endpoints be added dynamically?</summary>
+</FaqItem>
+<FaqItem question="Why can't endpoints be added dynamically?">
+
     <div>
     After `RxServer.start()` is called, you can no longer add endpoints. This is because many of the supported
     server libraries do <a href="https://github.com/fastify/fastify/issues/1771">not allow dynamic routing</a> for performance and security reasons. 
     </div>
-</details>
+
+</FaqItem>
+</Faq>

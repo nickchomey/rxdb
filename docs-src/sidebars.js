@@ -70,6 +70,16 @@ const sidebars = {
           type: 'doc',
           id: 'rx-query',
           label: 'RxQuery'
+        },
+        {
+          type: 'doc',
+          id: 'rx-query-examples',
+          label: 'Query Examples'
+        },
+        {
+          type: 'doc',
+          id: 'query-builder',
+          label: 'Query Builder'
         }
       ]
     },
@@ -203,7 +213,7 @@ const sidebars = {
         {
           type: 'doc',
           id: 'rx-storage-shared-worker',
-          label: 'SharedWorker RxStorage',
+          label: 'SharedWorker',
           customProps: {
             iconAfter: 'premium'
           }
@@ -211,7 +221,7 @@ const sidebars = {
         {
           type: 'doc',
           id: 'rx-storage-memory-mapped',
-          label: 'Memory Mapped RxStorage',
+          label: 'Memory Mapped',
           customProps: {
             iconAfter: 'premium'
           }
@@ -253,6 +263,16 @@ const sidebars = {
           customProps: {
             icon: 'gear'
           }
+        },
+        {
+          type: 'doc',
+          id: 'replicate-rx-collection',
+          label: 'replicateRxCollection()'
+        },
+        {
+          type: 'doc',
+          id: 'rx-replication-state',
+          label: 'RxReplicationState'
         },
         {
           type: 'doc',
@@ -358,6 +378,11 @@ const sidebars = {
         },
         {
           type: 'doc',
+          id: 'event-reduce',
+          label: 'EventReduce'
+        },
+        {
+          type: 'doc',
           id: 'plugins',
           label: 'Creating Plugins'
         },
@@ -429,6 +454,12 @@ const sidebars = {
 
         {
           type: 'doc',
+          id: 'json-import-export',
+          label: 'JSON Import/Export'
+        },
+
+        {
+          type: 'doc',
           id: 'backup',
           label: 'Backup'
         },
@@ -476,6 +507,11 @@ const sidebars = {
         },
         {
           type: 'doc',
+          id: 'articles/embeddinggemma-2-vector-search',
+          label: 'EmbeddingGemma 2'
+        },
+        {
+          type: 'doc',
           id: 'query-optimizer',
           label: 'Query Optimizer',
           customProps: {
@@ -486,6 +522,11 @@ const sidebars = {
           type: 'doc',
           id: 'webmcp',
           label: 'WebMCP'
+        },
+        {
+          type: 'doc',
+          id: 'db-viewer',
+          label: 'Database Viewer'
         },
         {
           type: 'doc',
@@ -504,12 +545,24 @@ const sidebars = {
           label: 'React'
         },
         {
-          type: 'link',
-          label: 'TanStack DB',
-          href: 'https://tanstack.com/db/latest/docs/collections/rxdb-collection',
-          customProps: {
-            target: '_blank'
-          }
+          type: 'doc',
+          id: 'angular',
+          label: 'Angular'
+        },
+        {
+          type: 'doc',
+          id: 'vue',
+          label: 'Vue'
+        },
+        {
+          type: 'doc',
+          id: 'svelte',
+          label: 'Svelte'
+        },
+        {
+          type: 'ref',
+          id: 'articles/tanstack-db/rxdb-collection-for-tanstack-db',
+          label: 'TanStack DB'
         }
       ]
     },
@@ -547,7 +600,7 @@ const sidebars = {
         {
           type: 'doc',
           id: 'releases/17.0.0',
-          label: '17.0.0'
+          label: '🆕 17.0.0'
         },
         {
           type: 'doc',
@@ -600,13 +653,50 @@ const sidebars = {
       type: 'category',
       label: 'Articles',
       items: [
+        {
+          type: 'category',
+          label: 'Case Studies',
+          items: [
+            'articles/case-studies/venice-ai'
+          ],
+        },
+        {
+          type: 'category',
+          label: 'TanStack DB',
+          items: [
+            'articles/tanstack-db/rxdb-collection-for-tanstack-db',
+            'articles/tanstack-db/what-is-tanstack-db',
+            'articles/tanstack-db/persist-tanstack-db-indexeddb',
+            'articles/tanstack-db/tanstack-db-sqlite',
+            'articles/tanstack-db/tanstack-db-pglite',
+            'articles/tanstack-db/tanstack-db-offline-first',
+            'articles/tanstack-db/sync-tanstack-db',
+            'articles/tanstack-db/tanstack-db-graphql',
+            'articles/tanstack-db/tanstack-db-supabase-offline',
+            'articles/tanstack-db/tanstack-db-couchdb-sync',
+            'articles/tanstack-db/tanstack-db-p2p-webrtc',
+            'articles/tanstack-db/tanstack-db-conflict-resolution',
+            'articles/tanstack-db/tanstack-db-multi-tab',
+            'articles/tanstack-db/tanstack-db-encryption',
+            'articles/tanstack-db/tanstack-db-react-native',
+            'articles/tanstack-db/tanstack-db-electron',
+            'articles/tanstack-db/tanstack-db-capacitor',
+            'articles/tanstack-db/tanstack-db-pwa',
+            'articles/tanstack-db/tanstack-query-offline-persistence-upgrade'
+          ],
+        },
         'articles/browser-database',
+        'articles/rxdb-vs-sqlite-wasm-vs-pglite',
         'articles/local-first-future',
+        'articles/how-to-build-local-first-app',
+        'articles/offline-first-react-native-app',
+        'articles/react-native-storage',
         'why-nosql',
         'downsides-of-offline-first',
         'nodejs-database',
         'offline-first',
         'react-native-database',
+        'articles/expo-database',
         'articles/angular-database',
         'articles/browser-storage',
         'articles/data-base',
@@ -628,6 +718,7 @@ const sidebars = {
         'capacitor-database',
         'alternatives',
         'electron-database',
+        'tauri-database',
         'articles/optimistic-ui',
         'articles/local-database',
         'articles/react-native-encryption',
@@ -637,11 +728,23 @@ const sidebars = {
         'articles/firestore-alternative',
         'articles/firebase-realtime-database-alternative',
         'articles/offline-database',
+        'articles/ddil-database',
         'articles/zero-latency-local-first',
         'articles/indexeddb-max-storage-limit',
         'articles/json-based-database',
         'articles/reactjs-storage',
-        'articles/indexeddb-alternative'
+        'articles/indexeddb-alternative',
+        'articles/indexeddb/indexeddb-tutorial',
+        'articles/indexeddb/best-indexeddb-wrapper',
+        'articles/indexeddb/indexeddb-sync',
+        'articles/indexeddb/indexeddb-typescript',
+        'articles/indexeddb/indexeddb-encryption',
+        'articles/indexeddb/indexeddb-relationships',
+        'articles/indexeddb/indexeddb-query',
+        'articles/generic-prompts',
+        'articles/electron-sqlite',
+        'articles/sqlite-sync',
+        'articles/realm-to-rxdb-migration'
       ],
     },
     'contribute',

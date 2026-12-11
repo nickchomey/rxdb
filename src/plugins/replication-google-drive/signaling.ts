@@ -23,6 +23,7 @@ import {
     GoogleDriveOptionsWithDefaults
 } from './google-drive-types.ts';
 import {
+    applyDriveSpace,
     deleteFile,
     insertMultipartFile,
     readJsonFileContent
@@ -167,11 +168,17 @@ export class SignalingState {
     }
 
     async _processNewMessages() {
+        if (this.closed) {
+            return;
+        }
         const messages = await readMessages(
             this.googleDriveOptions,
             this.init,
             this.processedMessageIds
         );
+        if (this.closed) {
+            return;
+        }
         if (messages.length > 0) {
             this._resync$.next();
         }
@@ -193,7 +200,7 @@ export class SignalingState {
                         config: this.signalingOptions.config
                     })
                     peer.on("signal", async (signalData: any) => {
-                        await this.sendMessage(signalData);
+                        await this.sendMessage(Object.assign({ to: senderId }, signalData));
                     });
                     peer.on('connect', () => {
                         this._resync$.next();
@@ -231,7 +238,10 @@ export class SignalingState {
                 }
             );
 
-            if (!message.data.i) {
+            if (
+                !message.data.i &&
+                (!message.data.to || message.data.to === this.sessionId)
+            ) {
                 peerInstance.signal(message.data);
             }
         });
@@ -241,7 +251,7 @@ export class SignalingState {
         this.closed = true;
         if (typeof window !== 'undefined') {
             window.removeEventListener('online', this.resetReaderFn);
-            window.removeEventListener('visibilitychange', this.resetReaderFn);
+            document.removeEventListener('visibilitychange', this.resetReaderFn);
         }
         Array.from(this.peerBySenderId.values()).forEach(peer => peer.destroy())
         this._resync$.complete();
@@ -277,6 +287,7 @@ export async function readMessages(
      */
     params.set('orderBy', 'createdTime desc');
     params.set('pageSize', '1000');
+    applyDriveSpace(googleDriveOptions, params);
 
     const listUrl =
         googleDriveOptions.apiEndpoint +
@@ -333,8 +344,13 @@ export async function readMessages(
 
 
 
+/**
+ * File names have the format [sessionId]_[now()]_[messageId].json
+ * where now() can contain a decimal point, so only the
+ * .json ending is stripped before the name is split.
+ */
 function messageIdByFilename(name: string): string {
-    const fileName = name.split('.')[0];
+    const fileName = name.endsWith('.json') ? name.slice(0, -5) : name;
     const messageId = ensureNotFalsy(lastOfArray(fileName.split('_')));
     return messageId;
 }
@@ -368,6 +384,7 @@ export async function cleanupOldSignalingMessages(
     params.set('fields', fields);
     params.set('orderBy', 'createdTime asc');
     params.set('pageSize', '1000');
+    applyDriveSpace(googleDriveOptions, params);
 
     const url =
         googleDriveOptions.apiEndpoint +

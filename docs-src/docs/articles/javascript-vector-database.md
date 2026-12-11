@@ -5,16 +5,18 @@ description: Create a blazing-fast vector database in JavaScript. Leverage RxDB 
 image: /headers/javascript-vector-database.jpg
 ---
 
+import {Faq, FaqItem} from '@site/src/components/faq';
+import {DocsAnimation} from '@site/src/components/docs-animation';
+import {VectorDatabase} from '@site/src/components/animations/vector-database';
+
 
 # Local Vector Database with RxDB and transformers.js in JavaScript
 
-The [local-first](../offline-first.md) revolution is here, changing the way we build apps! Imagine a world where your app's data lives right on the user's device, always available, even when there's no internet. That's the magic of local-first apps. Not only do they bring faster performance and limitless scalability, but they also empower users to work offline without missing a beat. And leading the charge in this space are local database solutions, like [RxDB](https://rxdb.info/).
+The [local-first](../offline-first.md) revolution is here, changing the way we build apps! Imagine a world where your app's data lives right on the user's device, always available, even when there's no internet. That's the magic of local-first apps. Not only do they bring faster performance and limitless scalability, but they also empower users to work offline without missing a beat. And leading the charge in this space are [local database](./local-database.md) solutions, like [RxDB](https://rxdb.info/).
 
-<center>
-    <a href="https://rxdb.info/">
-        <img src="../files/logo/rxdb_javascript_database.svg" alt="JavaScript Database" width="220" />
-    </a>
-</center>
+<DocsAnimation subtitle="Similarity search by cosine distance between vectors">
+<VectorDatabase />
+</DocsAnimation>
 
 But here's where things get even more exciting: when building [local-first](./local-first-future.md) apps, traditional databases often fall short. They're great at searching for exact matches, like `numbers` or `strings`, but what if you want to search by **meaning**, like sifting through emails to find a specific topic? Sure, you could use **RegExp**, but to truly unlock the power of semantic search and similarity-based queries, you need something more cutting-edge. Something that really understands the content of the data.
 
@@ -95,8 +97,10 @@ Vector embeddings from different machine learning models or versions are not com
 To store the embeddings, first we have to create our [RxDB Database](../rx-database.md) with the [localstorage storage](../rx-storage-localstorage.md) that stores data in the browsers [localstorage](./localstorage.md). For more advanced projects, you can use any other [RxStorage](../rx-storage.md).
 
 ```ts
-import { createRxDatabase } from 'rxdb';
+import { createRxDatabase, addRxPlugin } from 'rxdb';
 import { getRxStorageLocalstorage } from 'rxdb/plugins/storage-localstorage';
+import { RxDBPipelinePlugin } from 'rxdb/plugins/pipeline';
+addRxPlugin(RxDBPipelinePlugin);
 
 const db = await createRxDatabase({
     name: 'mydatabase',
@@ -158,7 +162,7 @@ await db.addCollections({
             embedding: {
                 type: 'array',
                 items: {
-                    type: 'string'
+                    type: 'number'
                 }
             }
         },
@@ -180,7 +184,7 @@ const pipeline = await itemsCollection.addPipeline({
     batchSize: 10,
     handler: async (docs) => {
         await Promise.all(docs.map(async(doc) => {
-            const embedding = await getVectorFromText(doc.text);
+            const embedding = await getEmbeddingFromText(doc.text);
             await vectorCollection.upsert({
                 id: doc.primary,
                 embedding
@@ -246,9 +250,9 @@ const pipeline = await itemsCollection.addPipeline({
     batchSize: navigator.hardwareConcurrency, // one per CPU core
     handler: async (docs) => {
         await Promise.all(docs.map(async (doc, i) => {
-            const embedding = await getVectorFromTextWithWorker(doc.body);
+            const embedding = await getVectorFromTextWithWorker(doc.text);
             /* ... */
-        });
+        }));
     }
 });
 ```
@@ -269,22 +273,26 @@ console.log(distance); // 25.20443
 
 With this we can sort multiple embeddings by how good they match our search query vector.
 
+When you only need to sort or compare distances, use `euclideanDistanceSquared()` instead. It returns the squared distance and skips the `Math.sqrt()` call. Because the square root does not change the order of non-negative numbers, the sorted result is the same. Keep `euclideanDistance()` when the real distance value matters, for example when you store it as an index value and query a range around it.
+
 ## Searching the Vector database with a full table scan
 
 To find out if our embeddings have been stored correctly and that our vector comparison works as should, let's run a basic query to ensure everything functions as expected. In this query, we aim to find documents similar to a given user input text. The process involves calculating the embedding from the input text, fetching all documents, calculating the distance between their embeddings and the query embedding, and then sorting them based on their similarity.
 
 ```ts
-import { euclideanDistance } from 'rxdb/plugins/vector';
+import { euclideanDistanceSquared } from 'rxdb/plugins/vector';
 import { sortByObjectNumberProperty } from 'rxdb/plugins/core';
 
 const userInput = 'new york people';
 const queryVector = await getEmbeddingFromText(userInput);
 const candidates = await vectorCollection.find().exec();
-const withDistance = candidates.map(doc => ({ 
+const withDistance = candidates.map(doc => ({
     doc,
-    distance: euclideanDistance(queryVector, doc.embedding)
+    distance: euclideanDistanceSquared(queryVector, doc.embedding)
 }));
-const queryResult = withDistance.sort(sortByObjectNumberProperty('distance')).reverse();
+const queryResult = withDistance
+    .sort(sortByObjectNumberProperty('distance'))
+    .reverse();
 console.dir(queryResult);
 ```
 
@@ -376,12 +384,23 @@ To populate these index fields, we modify the [RxPipeline](../rx-pipeline.md) ha
 ```ts
 import { euclideanDistance } from 'rxdb/plugins/vector';
 const sampleVectors: number[][] = [/* the index vectors */];
+
+// fixed-length strings keep the index values sortable
+function indexNrToString(nr: number): string {
+    return nr.toFixed(8).padStart(10, '0');
+}
+
 const pipeline = await itemsCollection.addPipeline({
+    // a new identifier, so that all documents are processed again
+    identifier: 'my-embeddings-pipeline-indexed',
+    destination: vectorCollection,
+    batchSize: 10,
     handler: async (docs) => {
         await Promise.all(docs.map(async(doc) => {
-            const embedding = await getEmbedding(doc.text);
-            const docData = { id: doc.primary, embedding };
-            // calculate the distance to all samples and store them in the index fields
+            const embedding = await getEmbeddingFromText(doc.text);
+            const docData: any = { id: doc.primary, embedding };
+            // calculate distance to all samples
+            // and store them in the index fields
             new Array(5).fill(0).map((_, idx) => {
                 const indexValue = euclideanDistance(sampleVectors[idx], embedding);
                 docData['idx' + idx] = indexNrToString(indexValue);
@@ -404,9 +423,12 @@ There are multiple ways to leverage indexes for faster queries. Here are two eff
 async function vectorSearchIndexSimilarity(searchEmbedding: number[]) {
     const docsPerIndexSide = 100;
     const candidates = new Set<RxDocument>();
+    let docReads = 0;
     await Promise.all(
         new Array(5).fill(0).map(async (_, i) => {
-            const distanceToIndex = euclideanDistance(sampleVectors[i], searchEmbedding);
+            const distanceToIndex = euclideanDistance(
+                sampleVectors[i], searchEmbedding
+            );
             const [docsBefore, docsAfter] = await Promise.all([
                 vectorCollection.find({
                     selector: {
@@ -429,6 +451,7 @@ async function vectorSearchIndexSimilarity(searchEmbedding: number[]) {
             ]);
             docsBefore.map(d => candidates.add(d));
             docsAfter.map(d => candidates.add(d));
+            docReads = docReads + docsBefore.length + docsAfter.length;
         })
     );
     const docsWithDistance = Array.from(candidates).map(doc => {
@@ -438,7 +461,9 @@ async function vectorSearchIndexSimilarity(searchEmbedding: number[]) {
             doc
         };
     });
-    const sorted = docsWithDistance.sort(sortByObjectNumberProperty('distance')).reverse();
+    const sorted = docsWithDistance
+        .sort(sortByObjectNumberProperty('distance'))
+        .reverse();
     return {
         result: sorted.slice(0, 10),
         docReads
@@ -456,7 +481,9 @@ async function vectorSearchIndexRange(searchEmbedding: number[]) {
     let docReads = 0;
     await Promise.all(
         new Array(5).fill(0).map(async (_, i) => {
-            const distanceToIndex = euclideanDistance(sampleVectors[i], searchEmbedding);
+            const distanceToIndex = euclideanDistance(
+                sampleVectors[i], searchEmbedding
+            );
             const range = distanceToIndex * indexDistance;
             const docs = await vectorCollection.find({
                 selector: {
@@ -479,7 +506,9 @@ async function vectorSearchIndexRange(searchEmbedding: number[]) {
             doc
         };
     });
-    const sorted = docsWithDistance.sort(sortByObjectNumberProperty('distance')).reverse();
+    const sorted = docsWithDistance
+        .sort(sortByObjectNumberProperty('distance'))
+        .reverse();
     return {
         result: sorted.slice(0, 10),
         docReads
@@ -531,14 +560,14 @@ From these benchmarks, it's evident that models with larger vector outputs **tak
 
 There are multiple other techniques to improve the performance of your local vector database:
 
-- **Shorten embeddings**: The storing and retrieval of embeddings can be improved by "shortening" the embedding. To do that, you just strip away numbers from your vector. For example `[0.56, 0.12, -0.34, 0.78, -0.90]` becomes `[0.56, 0.12]`. That's it, you now have a smaller embedding that is faster to read out of the storage and calculating distances is faster because it has to process less numbers. The downside is that you loose precision in your search results. Sometimes shortening the embeddings makes more sense as a pre-query step where you first compare the shortened vectors and later fetch the "real" vectors for the 10 most matching documents to improve their sort order.
+- **Shorten embeddings**: The storing and retrieval of embeddings can be improved by "shortening" the embedding. To do that, you just strip away numbers from your vector. For example `[0.56, 0.12, -0.34, 0.78, -0.90]` becomes `[0.56, 0.12]`. That's it, you now have a smaller embedding that is faster to read out of the storage and calculating distances is faster because it has to process less numbers. The downside is that you lose precision in your search results. Models trained with Matryoshka representation learning, like [EmbeddingGemma 2](./embeddinggemma-2-vector-search.md), are built for this and lose little quality when shortened. Sometimes shortening the embeddings makes more sense as a pre-query step where you first compare the shortened vectors and later fetch the "real" vectors for the 10 most matching documents to improve their sort order.
 
 - **Optimize the variables in our Setup**: In this examples we picked our variables in a non-optimal way. You can get huge performance improvements by setting different values:
     - We picked 5 indexes for the embeddings. Using less indexes improves your query performance with the cost of less good results.
     - For queries that search by fetching a specific embedding distance we used the `indexDistance` value of `0.003`. Using a lower value means we read less document from the storage. This is faster but reduces the precision of the results which means we will get a less optimal result compared to a full table scan.
     - For queries that search by fetching a given amount of documents per index side, we set the value `docsPerIndexSide` to `100`. Increasing this value means you fetch more data from the storage but also get a better precision in the search results. Decreasing it can improve query performance with worse precision.
 
-- **Use faster models**: There are many ways to improve performance of machine learning models. If your embedding calculation is too slow, try other models. **Smaller** mostly means **faster**. The model `Xenova/all-MiniLM-L6-v2` which is used in this tutorial is about [1 year old](https://huggingface.co/Xenova/all-MiniLM-L6-v2/tree/main). There exist better, more modern models to use. Huggingface makes these convenient to use. You only have to switch out the model name with any other model from [that site](https://huggingface.co/models?pipeline_tag=feature-extraction&library=transformers.js).
+- **Use faster models**: There are many ways to improve performance of machine learning models. If your embedding calculation is too slow, try other models. **Smaller** mostly means **faster**. The model `Xenova/all-MiniLM-L6-v2` which is used in this tutorial is about [1 year old](https://huggingface.co/Xenova/all-MiniLM-L6-v2/tree/main). There exist better, more modern models to use, for example [EmbeddingGemma 2 with Matryoshka embeddings](./embeddinggemma-2-vector-search.md) which can be truncated to 256 dimensions. Huggingface makes these convenient to use. You only have to switch out the model name with any other model from [that site](https://huggingface.co/models?pipeline_tag=feature-extraction&library=transformers.js).
 
 - **Narrow down the search space**: By utilizing other "normal" filter operators to your query, you can narrow down the search space and optimize performance. For example in an email search you could additionally use a operator that limits the results to all emails that are not older than one year.
 
@@ -546,11 +575,7 @@ There are multiple other techniques to improve the performance of your local vec
 
 - **Different RxDB Plugins**: RxDB has different storages and plugins that can improve the performance like the [IndexedDB RxStorage](../rx-storage-indexeddb.md), the [OPFS RxStorage](../rx-storage-opfs.md), the [sharding](../rx-storage-sharding.md) plugin and the [Worker](../rx-storage-worker.md) and [SharedWorker](../rx-storage-shared-worker.md) storages.
 
-<center>
-    <a href="https://rxdb.info/">
-        <img src="../files/logo/rxdb_javascript_database.svg" alt="JavaScript Database" width="220" />
-    </a>
-</center>
+<RxdbLogo alt="JavaScript Database" />
 
 
 ## Migrating Data on Model/Index Changes
@@ -573,14 +598,21 @@ const schemaV1 = {
 In the migration handler we recreate the new embeddings and index values.
 
 ```ts
-await myDatabase.addCollections({
-  vectors: {
+import { addRxPlugin } from 'rxdb';
+import { RxDBMigrationSchemaPlugin } from 'rxdb/plugins/migration-schema';
+addRxPlugin(RxDBMigrationSchemaPlugin);
+
+await db.addCollections({
+  vector: {
     schema: schemaV1,
     migrationStrategies: {
-      1: function(docData){
-        const embedding = await getEmbedding(docData.body);
+      1: async function(docData){
+        const item = await db.items.findOne(docData.id).exec(true);
+        const embedding = await getEmbeddingFromText(item.text);
+        docData.embedding = embedding;
         new Array(5).fill(0).map((_, idx) => {
-            docData['idx' + idx] = euclideanDistance(mySampleVectors[idx], embedding);
+            const indexValue = euclideanDistance(sampleVectors[idx], embedding);
+            docData['idx' + idx] = indexNrToString(indexValue);
         });
         return docData;
       },
@@ -593,9 +625,34 @@ await myDatabase.addCollections({
 
 For now our vector database works and we are good to go. However there are some things to consider for the future:
 
-- **WebGPU** is [not fully supported](https://caniuse.com/webgpu) yet. When this changes, creating embeddings in the browser have the potential to become faster. You can check if your current chrome supports WebGPU by opening `chrome://gpu/`. Notice that WebGPU has been reported to sometimes be [even slower](https://github.com/xenova/transformers.js/issues/894#issuecomment-2323897485) compared to WASM but likely it will be faster in the long term.
+- **WebGPU** is [not fully supported](https://caniuse.com/webgpu) yet. When this changes, creating embeddings in the browser have the potential to become faster. You can check if your current chrome supports WebGPU by opening `chrome://gpu/`. Notice that WebGPU has been reported to sometimes be [even slower](https://github.com/huggingface/transformers.js/issues/894) compared to WASM but likely it will be faster in the long term.
 - **Cross-Modal AI Models**: While progress is being made, AI models that can understand and integrate multiple modalities are still in development. For example you could query for an **image** together with a **text** prompt to get a more detailed output.
 - **Multi-Step queries**: In this article we only talked about having a single query as input and an ordered list of outputs. But there is big potential in chaining models or queries together where you take the results of one query and input them into a different model with different embeddings or outputs.
+
+## FAQ
+
+<Faq>
+<FaqItem question="Is there a vector database that runs without a server?">
+
+Yes. A vector database can run inside the application when the embeddings are stored in a local database and compared in JavaScript. This article stores the embeddings in RxDB and builds the index with normal database indexes, so no server and no native extension is needed.
+
+</FaqItem>
+<FaqItem question="Can vector search work offline?">
+
+Yes, when the embedding model and the vectors are both on the device. With transformers.js the model is downloaded once and then cached by the browser. After that, creating embeddings and searching them work without a network connection.
+
+</FaqItem>
+<FaqItem question="How do I run a vector database locally for tests and CI?">
+
+Use a database that runs in the test process. RxDB with the [memory storage](../rx-storage-memory.md) starts without a container or a service, and the test creates a fresh database on each run. The embedding model can run in Node.js with transformers.js as well.
+
+</FaqItem>
+<FaqItem question="How many vectors can a local vector database handle?">
+
+The [benchmarks](#performance-benchmarks) in this article were measured on a dataset of about 10,000 embeddings. With an index, a query only reads a part of the vectors instead of all of them. For millions of vectors, a server-side vector database is the better fit.
+
+</FaqItem>
+</Faq>
 
 ## Follow Up
 - Shared/Like my [announcement tweet](https://x.com/rxdbjs/status/1833429569434427494)

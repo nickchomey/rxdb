@@ -22,6 +22,7 @@ declare type MQueryOptions = {
     limit?: number;
     skip?: number;
     sort?: any;
+    index?: string | string[];
 };
 
 export class NoSqlQueryBuilderClass<DocType> {
@@ -49,7 +50,7 @@ export class NoSqlQueryBuilderClass<DocType> {
             if (mangoQuery.selector) {
                 queryBuilder.find(mangoQuery.selector);
             }
-            if (mangoQuery.limit) {
+            if (typeof mangoQuery.limit === 'number') {
                 queryBuilder.limit(mangoQuery.limit);
             }
             if (mangoQuery.skip) {
@@ -58,13 +59,16 @@ export class NoSqlQueryBuilderClass<DocType> {
             if (mangoQuery.sort) {
                 mangoQuery.sort.forEach(s => queryBuilder.sort(s));
             }
+            if (mangoQuery.index) {
+                this.options.index = mangoQuery.index;
+            }
         }
     }
 
     /**
      * Specifies a `path` for use with chaining.
      */
-    where(_path: string, _val?: MangoQuerySelector<DocType>): NoSqlQueryBuilder<DocType> {
+    where(_path: string | MangoQuerySelector<DocType>, _val?: MangoQuerySelector<DocType>): NoSqlQueryBuilder<DocType> {
         if (!arguments.length) return this as any;
         const type = typeof arguments[0];
         if ('string' === type) {
@@ -92,7 +96,10 @@ export class NoSqlQueryBuilderClass<DocType> {
     equals(val: any): NoSqlQueryBuilder<DocType> {
         this._ensurePath('equals');
         const path = this._path;
-        (this._conditions as any)[path] = val;
+        const conds = isOperatorObject((this._conditions as any)[path]) ?
+            (this._conditions as any)[path] :
+            ((this._conditions as any)[path] = {});
+        conds.$eq = val;
         return this as any;
     }
 
@@ -103,7 +110,10 @@ export class NoSqlQueryBuilderClass<DocType> {
     eq(val: any): NoSqlQueryBuilder<DocType> {
         this._ensurePath('eq');
         const path = this._path;
-        (this._conditions as any)[path] = val;
+        const conds = isOperatorObject((this._conditions as any)[path]) ?
+            (this._conditions as any)[path] :
+            ((this._conditions as any)[path] = {});
+        conds.$eq = val;
         return this as any;
     }
 
@@ -146,28 +156,30 @@ export class NoSqlQueryBuilderClass<DocType> {
 
     /**
      * Specifies a `$mod` condition
+     * ####Example
+     *     query.where('age').mod([2, 0])
+     *     query.where('age').mod(2, 0)
+     *     query.mod('age', 2, 0)
+     *     query.mod('age', [2, 0])
      */
-    mod(_path: string, _val: number): NoSqlQueryBuilder<DocType> {
+    mod(val: [number, number]): NoSqlQueryBuilder<DocType>;
+    mod(divisor: number, remainder: number): NoSqlQueryBuilder<DocType>;
+    mod(path: string, val: [number, number]): NoSqlQueryBuilder<DocType>;
+    mod(path: string, divisor: number, remainder: number): NoSqlQueryBuilder<DocType>;
+    mod(...args: any[]): NoSqlQueryBuilder<DocType> {
         let val;
         let path;
 
-        if (1 === arguments.length) {
-            this._ensurePath('mod');
-            val = arguments[0];
-            path = this._path;
-        } else if (2 === arguments.length && !Array.isArray(arguments[1])) {
-            this._ensurePath('mod');
-            val = (arguments as any).slice();
-            path = this._path;
-        } else if (3 === arguments.length) {
-            val = (arguments as any).slice(1);
-            path = arguments[0];
+        if (typeof args[0] === 'string') {
+            path = args[0];
+            val = Array.isArray(args[1]) ? args[1] : [args[1], args[2]];
         } else {
-            val = arguments[1];
-            path = arguments[0];
+            this._ensurePath('mod');
+            path = this._path;
+            val = Array.isArray(args[0]) ? args[0] : [args[0], args[1]];
         }
 
-        const conds = (this._conditions as any)[path] || ((this._conditions as any)[path] = {});
+        const conds = getOperatorConditions(this._conditions, path);
         conds.$mod = val;
         return this as any;
     }
@@ -180,7 +192,9 @@ export class NoSqlQueryBuilderClass<DocType> {
      *     Thing.where('name').exists(true)
      *     Thing.find().exists('name')
      */
-    exists(_path: string, _val: number): NoSqlQueryBuilder<DocType> {
+    exists(_val: boolean): NoSqlQueryBuilder<DocType>;
+    exists(_path: string, _val: number): NoSqlQueryBuilder<DocType>;
+    exists(_pathOrVal: string | boolean, _val?: number): NoSqlQueryBuilder<DocType> {
         let path;
         let val;
         if (0 === arguments.length) {
@@ -201,7 +215,7 @@ export class NoSqlQueryBuilderClass<DocType> {
             val = arguments[1];
         }
 
-        const conds = (this._conditions as any)[path] || ((this._conditions as any)[path] = {});
+        const conds = getOperatorConditions(this._conditions, path);
         conds.$exists = val;
         return this as any;
     }
@@ -220,7 +234,9 @@ export class NoSqlQueryBuilderClass<DocType> {
      *       elem.where('votes').gte(5);
      *     })
      */
-    elemMatch(_path: string, _criteria: any): NoSqlQueryBuilder<DocType> {
+    elemMatch(_criteria: MangoQuerySelector<any> | ((elem: NoSqlQueryBuilder) => void)): NoSqlQueryBuilder<DocType>;
+    elemMatch(_path: string, _criteria: any): NoSqlQueryBuilder<DocType>;
+    elemMatch(_pathOrCriteria: any, _criteria?: any): NoSqlQueryBuilder<DocType> {
         if (null === arguments[0])
             throw newRxTypeError('MQ2');
 
@@ -251,7 +267,7 @@ export class NoSqlQueryBuilderClass<DocType> {
             criteria = criteria._conditions;
         }
 
-        const conds = (this._conditions as any)[path] || ((this._conditions as any)[path] = {});
+        const conds = getOperatorConditions(this._conditions, path);
         conds.$elemMatch = criteria;
         return this as any;
     }
@@ -327,8 +343,9 @@ export class NoSqlQueryBuilderClass<DocType> {
         if (source instanceof NoSqlQueryBuilderClass) {
             // if source has a feature, apply it to ourselves
 
-            if (source._conditions)
-                merge(this._conditions, source._conditions);
+            if (source._conditions) {
+                merge(this._conditions, normalizeShorthandsBeforeMerge(this._conditions, source._conditions));
+            }
 
             if (source._fields) {
                 if (!this._fields) this._fields = {};
@@ -347,7 +364,7 @@ export class NoSqlQueryBuilderClass<DocType> {
         }
 
         // plain object
-        merge(this._conditions, source);
+        merge(this._conditions, normalizeShorthandsBeforeMerge(this._conditions, source));
 
         return this as any;
     }
@@ -358,7 +375,7 @@ export class NoSqlQueryBuilderClass<DocType> {
      *     query.find()
      *     query.find({ name: 'Burning Lights' })
      */
-    find(criteria: any): NoSqlQueryBuilder<DocType> {
+    find(criteria?: any): NoSqlQueryBuilder<DocType> {
         if (canMerge(criteria)) {
             this.merge(criteria);
         }
@@ -387,14 +404,17 @@ export class NoSqlQueryBuilderClass<DocType> {
             selector: this._conditions,
         };
 
-        if (this.options.skip) {
+        if (typeof this.options.skip === 'number') {
             query.skip = this.options.skip;
         }
-        if (this.options.limit) {
+        if (typeof this.options.limit === 'number') {
             query.limit = this.options.limit;
         }
         if (this.options.sort) {
             query.sort = mQuerySortToRxDBSort(this.options.sort);
+        }
+        if (this.options.index) {
+            query.index = this.options.index;
         }
 
         return {
@@ -433,7 +453,6 @@ export interface NoSqlQueryBuilder<DocType = any> extends NoSqlQueryBuilderClass
     ne: ReturnSelfFunction<DocType>;
     in: ReturnSelfFunction<DocType>;
     nin: ReturnSelfFunction<DocType>;
-    all: ReturnSelfFunction<DocType>;
     regex: ReturnSelfFunction<DocType>;
     size: ReturnSelfFunction<DocType>;
 
@@ -459,13 +478,13 @@ OTHER_MANGO_ATTRIBUTES.forEach(function (method) {
 
 
 /**
- * gt, gte, lt, lte, ne, in, nin, all, regex, size, maxDistance
+ * gt, gte, lt, lte, ne, in, nin, regex, size
  *
  *     Thing.where('type').nin(array)
  */
 export const OTHER_MANGO_OPERATORS = [
     'gt', 'gte', 'lt', 'lte', 'ne',
-    'in', 'nin', 'all', 'regex', 'size'
+    'in', 'nin', 'regex', 'size'
 ];
 OTHER_MANGO_OPERATORS.forEach(function ($conditional) {
     (NoSqlQueryBuilderClass.prototype as any)[$conditional] = function () {
@@ -481,11 +500,7 @@ OTHER_MANGO_OPERATORS.forEach(function ($conditional) {
             path = arguments[0];
         }
 
-        const conds = this._conditions[path] === null || typeof this._conditions[path] === 'object' ?
-            this._conditions[path] :
-            (this._conditions[path] = {});
-
-
+        const conds = getOperatorConditions(this._conditions, path);
 
         if ($conditional === 'regex') {
             if (val instanceof RegExp) {
@@ -564,6 +579,57 @@ function _pushArr(opts: any, field: string, value: any) {
     opts.sort.push([field, value]);
 }
 
+
+function isOperatorObject(value: any): boolean {
+    return typeof value === 'object' &&
+        value !== null &&
+        !Array.isArray(value) &&
+        Object.keys(value).every(key => key.startsWith('$'));
+}
+
+/**
+ * Returns the operator object of the given path so that an operator can be set on it.
+ * A shorthand value like { age: 5 } is converted to { age: { $eq: 5 } }
+ * so that the equality condition is kept next to the new operator.
+ */
+function getOperatorConditions(conditions: any, path: string): any {
+    const existing = conditions[path];
+    if (isOperatorObject(existing)) {
+        return existing;
+    }
+    conditions[path] = existing === undefined ? {} : { $eq: existing };
+    return conditions[path];
+}
+
+/**
+ * A selector field can either have a shorthand value like { age: 5 }
+ * or an operator object like { age: { $gt: 3 } }.
+ * When one side of a merge has the shorthand and the other side
+ * has the operator object, the shorthand is converted to { $eq: value }
+ * so that both conditions can be merged into the same operator object.
+ * Returns a flat copy of the source so the input object is not mutated.
+ */
+function normalizeShorthandsBeforeMerge(conditions: any, source: any): any {
+    const ret = { ...source };
+    Object.keys(ret).forEach(field => {
+        if (field.startsWith('$')) {
+            return;
+        }
+        const existing = conditions[field];
+        const incoming = ret[field];
+        if (existing === undefined || incoming === undefined) {
+            return;
+        }
+        const existingIsOperator = isOperatorObject(existing);
+        const incomingIsOperator = isOperatorObject(incoming);
+        if (existingIsOperator && !incomingIsOperator) {
+            ret[field] = { $eq: incoming };
+        } else if (!existingIsOperator && incomingIsOperator) {
+            conditions[field] = { $eq: existing };
+        }
+    });
+    return ret;
+}
 
 /**
  * Determines if `conds` can be merged using `mquery().merge()`

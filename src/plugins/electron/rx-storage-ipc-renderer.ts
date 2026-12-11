@@ -6,9 +6,11 @@ import {
     MessageFromRemote
 } from '../storage-remote/index.ts';
 import {
-    IPC_RENDERER_KEY_PREFIX
+    IPC_RENDERER_KEY_PREFIX,
+    arrayBuffersToBlobsFromIpc,
+    blobsToArrayBuffersForIpc
 } from './electron-helper.ts';
-import { PROMISE_RESOLVE_VOID } from '../utils/index.ts';
+import { PROMISE_RESOLVE_VOID, isPromise } from '../utils/index.ts';
 
 export type RxStorageIpcRendererSettings = {
     /**
@@ -18,7 +20,7 @@ export type RxStorageIpcRendererSettings = {
      */
     key: string;
     ipcRenderer: any;
-    mode: RxStorageRemoteSettings['mode'];
+    mode?: RxStorageRemoteSettings['mode'];
 };
 
 export type RxStorageIpcRenderer = RxStorageRemote;
@@ -31,12 +33,12 @@ export function getRxStorageIpcRenderer(
     ].join('|');
 
     const storage = getRxStorageRemote({
-        identifier: 'electron-ipc-renderer',
+        identifier: 'electron-ipc-renderer|' + settings.key,
         mode: settings.mode,
         messageChannelCreator() {
             const messages$ = new Subject<MessageFromRemote>();
             const listener = (_event: any, message: any) => {
-                messages$.next(message);
+                messages$.next(arrayBuffersToBlobsFromIpc(message));
             };
             settings.ipcRenderer.on(channelId, listener);
             settings.ipcRenderer.postMessage(
@@ -46,10 +48,16 @@ export function getRxStorageIpcRenderer(
             return Promise.resolve({
                 messages$,
                 send(msg) {
-                    settings.ipcRenderer.postMessage(
+                    const postMessage = (message: any) => settings.ipcRenderer.postMessage(
                         channelId,
-                        msg
+                        message
                     );
+                    const serialized = blobsToArrayBuffersForIpc(msg);
+                    if (isPromise(serialized)) {
+                        (serialized as Promise<any>).then(postMessage);
+                    } else {
+                        postMessage(serialized);
+                    }
                 },
                 close() {
                     settings.ipcRenderer.removeListener(channelId, listener);

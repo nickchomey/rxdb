@@ -1,4 +1,5 @@
 import {
+    distinctUntilChanged,
     map
 } from 'rxjs';
 
@@ -6,8 +7,10 @@ import {
     blobToBase64String,
     blobToString,
     createBlobFromBase64,
+    deepEqual,
     flatClone,
-    PROMISE_RESOLVE_VOID
+    hasOwnProperty,
+    setOwnProperty
 } from '../../plugins/utils/index.ts';
 import type {
     RxDocument,
@@ -24,6 +27,7 @@ import {
     assignMethodsToAttachment,
     ensureSchemaSupportsAttachments
 } from './attachments-utils.ts';
+import { isWriteAllowed } from '../../rx-collection-helper.ts';
 
 
 
@@ -54,6 +58,7 @@ export class RxAttachment {
     }
 
     remove(): Promise<void> {
+        isWriteAllowed(this.doc.collection);
         return this.doc.collection.incrementalWriteQueue.addWrite(
             this.doc._data,
             docWriteData => {
@@ -111,6 +116,7 @@ async function _putAttachmentsImpl<RxDocType>(
     attachments: RxAttachmentCreator[]
 ): Promise<RxAttachment[]> {
     ensureSchemaSupportsAttachments(doc);
+    isWriteAllowed(doc.collection);
 
     if (attachments.length === 0) {
         return [];
@@ -131,21 +137,30 @@ async function _putAttachmentsImpl<RxDocType>(
             docWriteData = flatClone(docWriteData);
             docWriteData._attachments = flatClone(docWriteData._attachments);
             for (const att of prepared) {
-                docWriteData._attachments[att.id] = {
+                setOwnProperty(docWriteData._attachments, att.id, {
                     length: att.data.size,
                     type: att.type,
                     data: att.data,
                     digest: att.digest
-                };
+                });
             }
             return docWriteData;
         }
     );
 
     const newDocument = doc.collection._docCache.getCachedRxDocument(writeResult);
+    /**
+     * The write result is the document state after the whole batch of incremental writes.
+     * A later write of the same batch can have removed the attachment,
+     * so the written attachment data is used when the result does not contain it.
+     */
     return prepared.map((att) => fromStorageInstanceResult(
         att.id,
-        writeResult._attachments[att.id],
+        writeResult._attachments[att.id] || {
+            length: att.data.size,
+            type: att.type,
+            digest: att.digest
+        },
         newDocument
     ));
 }
@@ -190,8 +205,16 @@ export function getAttachment(
 ): RxAttachment | null {
     ensureSchemaSupportsAttachments(this);
     const docData: any = this._data;
-    if (!docData._attachments || !docData._attachments[id])
+    /**
+     * Only own properties are attachments,
+     * an id like 'toString' must not resolve to a member of Object.prototype.
+     */
+    if (
+        !hasOwnProperty(docData._attachments, id) ||
+        !docData._attachments[id]
+    ) {
         return null;
+    }
 
     const attachmentData = docData._attachments[id];
     const attachment = fromStorageInstanceResult(
@@ -210,11 +233,6 @@ export function allAttachments(
 ): RxAttachment[] {
     ensureSchemaSupportsAttachments(this);
     const docData: any = this._data;
-
-    // if there are no attachments, the field is missing
-    if (!docData._attachments) {
-        return [];
-    }
     return Object.keys(docData._attachments)
         .map(id => {
             return fromStorageInstanceResult(
@@ -244,12 +262,12 @@ export async function preMigrateDocument<RxDocType>(
                     attachment.digest
                 );
                 const digest = await data.oldCollection.database.hashFunction(rawAttachmentBlob);
-                newAttachments[attachmentId] = {
+                setOwnProperty(newAttachments, attachmentId, {
                     length: rawAttachmentBlob.size,
                     type: attachment.type,
                     data: rawAttachmentBlob,
                     digest
-                };
+                });
             })
         );
 
@@ -259,14 +277,6 @@ export async function preMigrateDocument<RxDocType>(
          */
         (data.docData as RxDocumentWriteData<RxDocType>)._attachments = newAttachments;
     }
-}
-
-export function postMigrateDocument(_action: any): Promise<void> {
-    /**
-     * No longer needed because
-     * we store the attachments data buffers directly in the document.
-     */
-    return PROMISE_RESOLVE_VOID;
 }
 
 export const RxDBAttachmentsPlugin: RxPlugin = {
@@ -283,18 +293,30 @@ export const RxDBAttachmentsPlugin: RxPlugin = {
                 get: function allAttachments$(this: RxDocument) {
                     return this.$
                         .pipe(
-                            map((rxDocument: RxDocument) => Object.entries(
-                                rxDocument.toJSON(true)._attachments
+                            /**
+                             * Only emit when the set of attachments has actually changed.
+                             * Without this filter, any unrelated document revision
+                             * (e.g. a field update) would cause a new emission, which is
+                             * both wasteful and surprising for consumers that only care
+                             * about attachment changes.
+                             * The attachment meta data (digest, length, type) is compared
+                             * together with the ids so that replacing the content of an
+                             * existing attachment emits the new RxAttachment.
+                             */
+                            distinctUntilChanged((prev: RxDocument, curr: RxDocument) => deepEqual(
+                                prev._data._attachments,
+                                curr._data._attachments
                             )),
-                            map((entries: [string, any][]) => {
-                                return entries
-                                    .map(([id, attachmentData]: [string, any]) => {
-                                        return fromStorageInstanceResult(
-                                            id,
-                                            attachmentData,
-                                            this
-                                        );
-                                    });
+                            map((rxDocument: RxDocument) => {
+                                return Object.entries(
+                                    rxDocument.toJSON(true)._attachments
+                                ).map(([id, attachmentData]: [string, any]) => {
+                                    return fromStorageInstanceResult(
+                                        id,
+                                        attachmentData,
+                                        rxDocument
+                                    );
+                                });
                             })
                         );
                 }
@@ -305,9 +327,6 @@ export const RxDBAttachmentsPlugin: RxPlugin = {
     hooks: {
         preMigrateDocument: {
             after: preMigrateDocument
-        },
-        postMigrateDocument: {
-            after: postMigrateDocument
         }
     }
 };

@@ -1,6 +1,6 @@
 import assert from 'assert';
 import clone from 'clone';
-import config, { describeParallel } from './config.ts';
+import config from './config.ts';
 import AsyncTestUtil, {
     randomBoolean,
     randomNumber,
@@ -41,7 +41,8 @@ import {
     parseRevision,
     getChangedDocumentsSince,
     hasPremiumFlag,
-    NON_PREMIUM_COLLECTION_LIMIT
+    NON_PREMIUM_COLLECTION_LIMIT,
+    RxChangeEvent
 } from '../../plugins/core/index.mjs';
 
 import { RxDBUpdatePlugin } from '../../plugins/update/index.mjs';
@@ -76,7 +77,7 @@ describe('rx-collection.test.ts', () => {
                 db.close();
             });
         });
-        describeParallel('.create()', () => {
+        describe('.create()', () => {
             describe('positive', () => {
                 it('human', async () => {
                     const db = await createRxDatabase({
@@ -148,7 +149,7 @@ describe('rx-collection.test.ts', () => {
                 });
             });
         });
-        describeParallel('.checkCollectionName()', () => {
+        describe('.checkCollectionName()', () => {
             describe('positive', () => {
                 it('allow not allow lodash', async () => {
                     const db = await createRxDatabase({
@@ -227,7 +228,7 @@ describe('rx-collection.test.ts', () => {
         });
     });
     describe('instance', () => {
-        describeParallel('.insert()', () => {
+        describe('.insert()', () => {
             describe('positive', () => {
                 it('should insert a human', async () => {
                     const db = await createRxDatabase({
@@ -291,6 +292,111 @@ describe('rx-collection.test.ts', () => {
                     }
                     db.close();
                 });
+                it('should accept an RxDocument instance and copy its data into another collection', async () => {
+                    const db = await createRxDatabase<{
+                        humans: RxCollection<HumanDocumentType>;
+                        archive: RxCollection<HumanDocumentType>;
+                    }>({
+                        name: randomToken(10),
+                        storage: config.storage.getStorage(),
+                    });
+                    const collections = await db.addCollections({
+                        humans: {
+                            schema: schemas.human
+                        },
+                        archive: {
+                            schema: schemas.human
+                        }
+                    });
+                    const docs = await Promise.all(
+                        new Array(4).fill(0).map(() => collections.humans.insert(schemaObjects.humanData()))
+                    );
+                    const plainData = schemaObjects.humanData();
+
+                    const inserted = await collections.archive.insert(docs[0]);
+                    assert.ok(inserted !== docs[0]);
+                    assert.strictEqual(inserted.collection, collections.archive);
+                    assert.deepStrictEqual(inserted.toJSON(), docs[0].toJSON());
+                    assert.ok(inserted.revision.startsWith('1-'));
+
+                    const notExisting = await collections.archive.insertIfNotExists(docs[1]);
+                    assert.deepStrictEqual(notExisting.toJSON(), docs[1].toJSON());
+                    const existing = await collections.archive.insertIfNotExists(docs[1]);
+                    assert.strictEqual(existing, notExisting);
+
+                    const bulkResult = await collections.archive.bulkInsert([docs[2], plainData, docs[3]]);
+                    assert.deepStrictEqual(bulkResult.error, []);
+                    assert.strictEqual(bulkResult.success.length, 3);
+
+                    const stored = await collections.archive.find().exec();
+                    assert.deepStrictEqual(
+                        stored.map(d => d.toJSON()).sort((x, y) => x.passportId.localeCompare(y.passportId)),
+                        docs.map(d => d.toJSON()).concat([plainData]).sort((x, y) => x.passportId.localeCompare(y.passportId))
+                    );
+
+                    // the source documents are not changed
+                    const sourceDocs = await collections.humans.find().exec();
+                    assert.strictEqual(sourceDocs.length, 4);
+                    sourceDocs.forEach(d => assert.ok(d.revision.startsWith('1-')));
+
+                    // a conflict is handled like with plain data
+                    const conflictError: RxError = await assertThrows(
+                        () => collections.archive.insert(docs[0]),
+                        'RxError'
+                    ) as any;
+                    assert.strictEqual(conflictError.code, 'CONFLICT');
+
+                    db.close();
+                });
+                it('should insert an RxDocument instance again after it was removed', async () => {
+                    const c = await humansCollection.create(0);
+                    const doc = await c.insert(schemaObjects.humanData());
+                    await doc.incrementalPatch({ age: 42 });
+                    const latest = doc.getLatest();
+                    await latest.remove();
+                    assert.strictEqual(await c.findOne(doc.primary).exec(), null);
+
+                    const reinserted = await c.insert(latest);
+                    assert.strictEqual(reinserted.deleted, false);
+                    assert.deepStrictEqual(reinserted.toJSON(), latest.toJSON());
+                    const found = await c.findOne(doc.primary).exec(true);
+                    assert.strictEqual(found.age, 42);
+
+                    c.database.close();
+                });
+                it('should validate an RxDocument instance of a collection with a different schema like plain data', async () => {
+                    const db = await createRxDatabase({
+                        name: randomToken(10),
+                        storage: config.storage.getStorage(),
+                    });
+                    const collections = await db.addCollections({
+                        humans: {
+                            schema: schemas.human
+                        },
+                        simple: {
+                            schema: schemas.simpleHuman
+                        }
+                    });
+                    const doc = await collections.humans.insert(schemaObjects.humanData());
+
+                    const plainError: RxError = await assertThrows(
+                        () => collections.simple.insert(doc.toMutableJSON()),
+                        'RxError'
+                    ) as any;
+                    const docError: RxError = await assertThrows(
+                        () => collections.simple.insert(doc),
+                        'RxError'
+                    ) as any;
+                    assert.strictEqual(docError.code, plainError.code);
+                    const bulkResult = await collections.simple.bulkInsert([doc]);
+                    assert.strictEqual(bulkResult.success.length, 0);
+                    assert.strictEqual(bulkResult.error.length, 1);
+
+                    const stored = await collections.simple.find().exec();
+                    assert.strictEqual(stored.length, 0);
+
+                    db.close();
+                });
                 it('should set default values', async () => {
                     const db = await createRxDatabase({
                         name: randomToken(10),
@@ -310,6 +416,183 @@ describe('rx-collection.test.ts', () => {
                     assert.strictEqual((doc as any).age, 20);
 
                     db.close();
+                });
+                it('should have independent non-primitive default values across multiple inserts', async () => {
+                    const mySchema: RxJsonSchema<{ id: string; tags: string[]; }> = {
+                        version: 0,
+                        primaryKey: 'id',
+                        type: 'object',
+                        properties: {
+                            id: {
+                                type: 'string',
+                                maxLength: 100
+                            },
+                            tags: {
+                                type: 'array',
+                                items: { type: 'string' },
+                                default: []
+                            }
+                        },
+                        required: ['id']
+                    };
+                    const db = await createRxDatabase({
+                        name: randomToken(10),
+                        storage: config.storage.getStorage(),
+                    });
+                    const collections = await db.addCollections({
+                        items: {
+                            schema: mySchema
+                        }
+                    });
+
+                    // Insert two documents without specifying the 'tags' field
+                    await collections.items.insert({ id: 'doc1' });
+                    await collections.items.insert({ id: 'doc2' });
+
+                    const doc1 = await collections.items.findOne({ selector: { id: 'doc1' } }).exec(true);
+                    const doc2 = await collections.items.findOne({ selector: { id: 'doc2' } }).exec(true);
+
+                    // Both documents should have the default empty array
+                    assert.deepStrictEqual(doc1.tags, []);
+                    assert.deepStrictEqual(doc2.tags, []);
+
+                    // Update doc1's tags array
+                    await doc1.incrementalPatch({ tags: ['updated-tag'] });
+                    const doc1After = await collections.items.findOne({ selector: { id: 'doc1' } }).exec(true);
+                    assert.deepStrictEqual(doc1After.tags, ['updated-tag']);
+
+                    // doc2's tags must remain unchanged
+                    const doc2After = await collections.items.findOne({ selector: { id: 'doc2' } }).exec(true);
+                    assert.deepStrictEqual(doc2After.tags, []);
+
+                    // Insert a third document and verify it still gets a fresh default
+                    await collections.items.insert({ id: 'doc3' });
+                    const doc3 = await collections.items.findOne({ selector: { id: 'doc3' } }).exec(true);
+                    assert.deepStrictEqual(doc3.tags, []);
+
+                    db.close();
+                });
+                it('should not share nested objects and arrays of a default value between inserted documents', async () => {
+                    type DocType = {
+                        id: string;
+                        meta?: {
+                            labels: string[];
+                            nested: { list: string[]; };
+                        };
+                        rows?: { values: string[]; }[];
+                    };
+                    const mySchema: RxJsonSchema<DocType> = {
+                        version: 0,
+                        primaryKey: 'id',
+                        type: 'object',
+                        properties: {
+                            id: {
+                                type: 'string',
+                                maxLength: 100
+                            },
+                            meta: {
+                                type: 'object',
+                                properties: {
+                                    labels: {
+                                        type: 'array',
+                                        items: { type: 'string' }
+                                    },
+                                    nested: {
+                                        type: 'object',
+                                        properties: {
+                                            list: {
+                                                type: 'array',
+                                                items: { type: 'string' }
+                                            }
+                                        }
+                                    }
+                                },
+                                default: {
+                                    labels: [],
+                                    nested: { list: [] }
+                                }
+                            },
+                            rows: {
+                                type: 'array',
+                                items: {
+                                    type: 'object',
+                                    properties: {
+                                        values: {
+                                            type: 'array',
+                                            items: { type: 'string' }
+                                        }
+                                    }
+                                },
+                                default: [{ values: [] }]
+                            }
+                        },
+                        required: ['id']
+                    };
+                    const db = await createRxDatabase({
+                        name: randomToken(10),
+                        storage: config.storage.getStorage(),
+                    });
+                    const collections = await db.addCollections<{ items: RxCollection<DocType>; }>({
+                        items: {
+                            schema: mySchema
+                        }
+                    });
+                    const collection = collections.items;
+
+                    collection.preInsert((data: DocType) => {
+                        if (data.meta) {
+                            data.meta.labels.push(data.id);
+                            data.meta.nested.list.push(data.id);
+                        }
+                        if (data.rows) {
+                            data.rows[0].values.push(data.id);
+                        }
+                    }, false);
+
+                    await collection.insert({ id: 'doc1' });
+                    await collection.insert({ id: 'doc2' });
+
+                    const doc1 = await collection.findOne('doc1').exec(true);
+                    const doc2 = await collection.findOne('doc2').exec(true);
+                    assert.deepStrictEqual(doc1.toJSON().meta, { labels: ['doc1'], nested: { list: ['doc1'] } });
+                    assert.deepStrictEqual(doc1.toJSON().rows, [{ values: ['doc1'] }]);
+                    assert.deepStrictEqual(doc2.toJSON().meta, { labels: ['doc2'], nested: { list: ['doc2'] } });
+                    assert.deepStrictEqual(doc2.toJSON().rows, [{ values: ['doc2'] }]);
+
+                    assert.deepStrictEqual(collection.schema.defaultValues.meta, { labels: [], nested: { list: [] } });
+                    assert.deepStrictEqual(collection.schema.defaultValues.rows, [{ values: [] }]);
+
+                    db.close();
+                });
+                it('re-insert of a deleted document must get a write time that is newer than the writes that ran in between', async () => {
+                    const c = await humansCollection.create(0);
+                    const reInsertData = schemaObjects.humanData('re-insert');
+                    const doc = await c.insert(reInsertData);
+                    await doc.remove();
+
+                    const emitted: RxDocumentData<HumanDocumentType>[] = [];
+                    const sub = c.$.subscribe(event => emitted.push(event.documentData));
+
+                    await Promise.all([
+                        c.insert(reInsertData),
+                        c.insert(schemaObjects.humanData('other'))
+                    ]);
+                    await waitUntil(() => emitted.length === 2);
+                    sub.unsubscribe();
+
+                    /**
+                     * Consumers like the replication iterate over the changes
+                     * by the write time, so the order of the write times
+                     * must be equal to the order of the writes.
+                     */
+                    const writeOrder = emitted.map(d => d.passportId);
+                    const writeTimeOrder = emitted
+                        .slice(0)
+                        .sort((a, b) => a._meta.lwt - b._meta.lwt)
+                        .map(d => d.passportId);
+                    assert.deepStrictEqual(writeTimeOrder, writeOrder);
+
+                    c.database.close();
                 });
             });
             describe('negative', () => {
@@ -350,6 +633,45 @@ describe('rx-collection.test.ts', () => {
                         'contains \n linebreak',
                         '' // empty string
                     ].map(id => ensurePrimaryKeyInsertThrows(id)));
+                    c.database.close();
+                });
+                it('should not store a document when the primary key is not allowed', async () => {
+                    const c = await humansCollection.create(0);
+                    const invalidPrimaryKeys: [string, string][] = [
+                        ['not-trimmed ', 'DOC21'],
+                        [' not-trimmed', 'DOC21'],
+                        ['', 'DOC20'],
+                        ['contains \n linebreak', 'DOC22'],
+                        ['contains \r linebreak', 'DOC22'],
+                        ['contains " quote', 'DOC23']
+                    ];
+                    for (const [id, code] of invalidPrimaryKeys) {
+                        // the upsert methods have their own errors for an empty primary key
+                        const upsertCode = id === '' ? 'COL3' : code;
+                        const incrementalUpsertCode = id === '' ? 'COL4' : code;
+                        const doc = schemaObjects.humanData(id);
+                        const writes: [() => Promise<any>, string][] = [
+                            [() => c.insert(doc), code],
+                            [() => c.insertIfNotExists(doc), code],
+                            [() => c.bulkInsert([schemaObjects.humanData(), doc]), code],
+                            [() => c.upsert(doc), upsertCode],
+                            [() => c.incrementalUpsert(doc), incrementalUpsertCode],
+                            [() => c.bulkUpsert([schemaObjects.humanData(), doc]), upsertCode]
+                        ];
+                        for (const [write, expectedCode] of writes) {
+                            await assertThrows(write, 'RxError', expectedCode);
+                            const docs = await c.find().exec();
+                            assert.deepStrictEqual(docs.map(d => d.primary), []);
+                        }
+                    }
+
+                    const validDoc = schemaObjects.humanData('valid-key');
+                    await c.insert(validDoc);
+                    const docsAfter = await c.find().exec();
+                    assert.deepStrictEqual(docsAfter.map(d => d.primary), ['valid-key']);
+                    const found = await c.findOne('valid-key').exec(true);
+                    assert.strictEqual(found.firstName, validDoc.firstName);
+
                     c.database.close();
                 });
                 /**
@@ -403,7 +725,7 @@ describe('rx-collection.test.ts', () => {
                 });
             });
         });
-        describeParallel('.insertIfNotExists()', () => {
+        describe('.insertIfNotExists()', () => {
             it('should insert the document when not exists', async () => {
                 const db = await createRxDatabase({
                     name: randomToken(10),
@@ -436,7 +758,7 @@ describe('rx-collection.test.ts', () => {
                 db.close();
             });
         });
-        describeParallel('.bulkInsert()', () => {
+        describe('.bulkInsert()', () => {
             describe('positive', () => {
                 it('should insert some humans', async () => {
                     const db = await createRxDatabase({
@@ -486,6 +808,40 @@ describe('rx-collection.test.ts', () => {
                     const col = await humansCollection.create(0);
                     await col.bulkInsert([]);
                     col.database.close();
+                });
+                it('should deep-freeze the nested objects of the input in dev-mode', async () => {
+                    const col = await humansCollection.createNested(0);
+                    const docData = schemaObjects.nestedHumanData();
+                    await col.bulkInsert([docData]);
+
+                    assert.ok(Object.isFrozen(docData.mainSkill));
+                    assert.strictEqual(Reflect.set(docData.mainSkill, 'level', 999), false);
+                    const doc = await col.findOne(docData.passportId).exec(true);
+                    assert.strictEqual(doc.mainSkill.level, 5);
+
+                    await col.database.close();
+                });
+                it('should not freeze the input of a document that was not written', async () => {
+                    const col = await humansCollection.createNested(0);
+                    const existing = schemaObjects.nestedHumanData();
+                    await col.insert(existing);
+
+                    const rejected = schemaObjects.nestedHumanData({ passportId: existing.passportId });
+                    const written = schemaObjects.nestedHumanData();
+                    const result = await col.bulkInsert([rejected, written]);
+                    assert.strictEqual(result.error.length, 1);
+                    assert.strictEqual(result.error[0].status, 409);
+                    assert.strictEqual(Object.isFrozen(rejected.mainSkill), false);
+                    assert.ok(Object.isFrozen(written.mainSkill));
+
+                    rejected.passportId = randomToken(12);
+                    rejected.mainSkill.level = 3;
+                    const retryResult = await col.bulkInsert([rejected]);
+                    assert.strictEqual(retryResult.error.length, 0);
+                    const doc = await col.findOne(rejected.passportId).exec(true);
+                    assert.strictEqual(doc.mainSkill.level, 3);
+
+                    await col.database.close();
                 });
                 /**
                  * @link https://github.com/pubkey/rxdb/issues/7984
@@ -561,6 +917,45 @@ describe('rx-collection.test.ts', () => {
                     );
 
                     await db.close();
+                });
+                it('reading the success documents after a write of another instance must not make the cache return the old state', async () => {
+                    if (!config.storage.hasMultiInstance) {
+                        return;
+                    }
+                    const dbName = randomToken(10);
+                    const createDb = async () => {
+                        const db = await createRxDatabase({
+                            name: dbName,
+                            storage: config.storage.getStorage(),
+                            ignoreDuplicate: true
+                        });
+                        await db.addCollections({
+                            human: { schema: schemas.primaryHuman }
+                        });
+                        return db;
+                    };
+                    const db1 = await createDb();
+                    const db2 = await createDb();
+                    const col1 = db1.human;
+                    const col2 = db2.human;
+
+                    let updateEvents = 0;
+                    const sub = col1.update$.subscribe(() => updateEvents++);
+
+                    const result = await col1.bulkInsert([schemaObjects.humanData('foobar', 10)]);
+                    const docOther = await col2.findOne('foobar').exec(true);
+                    await docOther.incrementalPatch({ age: 20 });
+                    await waitUntil(() => updateEvents === 1);
+
+                    const doc = result.success[0];
+                    assert.strictEqual(doc.age, 10);
+                    assert.strictEqual(doc.getLatest().age, 20);
+                    const found = await col1.findOne('foobar').exec(true);
+                    assert.strictEqual(found.age, 20);
+
+                    sub.unsubscribe();
+                    await db1.close();
+                    await db2.close();
                 });
             });
             describe('negative', () => {
@@ -712,7 +1107,7 @@ describe('rx-collection.test.ts', () => {
                     });
                 });
             });
-            describeParallel('$eq', () => {
+            describe('$eq', () => {
                 describe('positive', () => {
                     it('find first by passportId', async () => {
                         const c = await humansCollection.create();
@@ -762,7 +1157,7 @@ describe('rx-collection.test.ts', () => {
                 });
                 describe('negative', () => { });
             });
-            describeParallel('.or()', () => {
+            describe('.or()', () => {
                 it('should find the 2 documents with the or-method', async () => {
                     const c = await humansCollection.create(10);
                     // add 2 docs to be found
@@ -810,7 +1205,7 @@ describe('rx-collection.test.ts', () => {
                     c.database.close();
                 });
             });
-            describeParallel('.sort()', () => {
+            describe('.sort()', () => {
                 describe('positive', () => {
                     it('sort by age desc (with own index-search)', async () => {
                         const c = await humansCollection.createAgeIndex();
@@ -965,7 +1360,7 @@ describe('rx-collection.test.ts', () => {
                     });
                 });
             });
-            describeParallel('.limit()', () => {
+            describe('.limit()', () => {
                 describe('positive', () => {
                     it('get first', async () => {
                         const c = await humansCollection.create();
@@ -1003,7 +1398,7 @@ describe('rx-collection.test.ts', () => {
                     });
                 });
             });
-            describeParallel('.skip()', () => {
+            describe('.skip()', () => {
                 describe('positive', () => {
                     it('skip first', async () => {
                         const c = await humansCollection.create(
@@ -1083,7 +1478,7 @@ describe('rx-collection.test.ts', () => {
                     });
                 });
             });
-            describeParallel('.regex()', () => {
+            describe('.regex()', () => {
                 describe('positive', () => {
                     it('find the one where the regex matches', async () => {
                         const c = await humansCollection.create(10);
@@ -1169,7 +1564,7 @@ describe('rx-collection.test.ts', () => {
                     });
                 });
             });
-            describeParallel('.remove()', () => {
+            describe('.remove()', () => {
                 it('should remove one document', async () => {
                     const c = await humansCollection.create(1);
                     const query = c.find();
@@ -1353,7 +1748,7 @@ describe('rx-collection.test.ts', () => {
                     db2.close();
                 });
             });
-            describeParallel('.bulkRemove()', () => {
+            describe('.bulkRemove()', () => {
                 describe('positive', () => {
                     it('should remove some humans', async () => {
                         const amount = 5;
@@ -1378,7 +1773,7 @@ describe('rx-collection.test.ts', () => {
                     });
                 });
             });
-            describeParallel('.update()', () => {
+            describe('.update()', () => {
                 it('sets a field in all documents', async () => {
                     const c = await humansCollection.create(2);
                     const query = c.find();
@@ -1410,7 +1805,7 @@ describe('rx-collection.test.ts', () => {
                 });
             });
         });
-        describeParallel('.findOne()', () => {
+        describe('.findOne()', () => {
             describe('positive', () => {
                 it('find a single document', async () => {
                     const c = await humansCollection.create();
@@ -1517,7 +1912,7 @@ describe('rx-collection.test.ts', () => {
                 });
             });
         });
-        describeParallel('.count()', () => {
+        describe('.count()', () => {
             describe('basics', () => {
                 it('should count one document', async () => {
                     const c = await humansCollection.create(1);
@@ -1555,6 +1950,51 @@ describe('rx-collection.test.ts', () => {
                     c.database.close();
                 });
             });
+            describe('skip and limit', () => {
+                it('must respect skip and limit', async () => {
+                    const c = await humansCollection.create(10);
+                    assert.strictEqual(await c.count({ limit: 3 }).exec(), 3);
+                    assert.strictEqual(await c.count({ limit: 20 }).exec(), 10);
+                    assert.strictEqual(await c.count({ limit: 0 }).exec(), 0);
+                    assert.strictEqual(await c.count({ selector: {}, skip: 8 }).exec(), 2);
+                    assert.strictEqual(await c.count({ skip: 3, limit: 4 }).exec(), 4);
+                    assert.strictEqual(await c.count({ skip: 8, limit: 4 }).exec(), 2);
+                    assert.strictEqual(await c.count({ skip: 20 }).exec(), 0);
+                    assert.strictEqual(await c.count().limit(3).exec(), 3);
+                    assert.strictEqual(await c.count().skip(8).exec(), 2);
+                    assert.strictEqual(await c.count().skip(3).limit(4).exec(), 4);
+                    c.database.close();
+                });
+                it('count().$ must emit the correct value on writes', async () => {
+                    const c = await humansCollection.create(0);
+                    const emitted: number[] = [];
+                    const sub = c.count({ skip: 1, limit: 3 }).$.subscribe(v => emitted.push(v));
+                    await waitUntil(() => emitted.length === 1);
+                    assert.strictEqual(emitted[0], 0);
+
+                    await c.insert(schemaObjects.humanData('a'));
+                    await c.insert(schemaObjects.humanData('b'));
+                    await waitUntil(() => lastOfArray(emitted) === 1);
+
+                    await c.bulkInsert([
+                        schemaObjects.humanData('c'),
+                        schemaObjects.humanData('d'),
+                        schemaObjects.humanData('e'),
+                        schemaObjects.humanData('f')
+                    ]);
+                    await waitUntil(() => lastOfArray(emitted) === 3);
+                    assert.strictEqual(await c.count({ skip: 1, limit: 3 }).exec(), 3);
+
+                    const docs = await c.find().exec();
+                    await c.bulkRemove(docs.slice(0, 4).map(d => d.primary));
+                    await waitUntil(() => lastOfArray(emitted) === 1);
+                    assert.strictEqual(await c.count({ skip: 1, limit: 3 }).exec(), 1);
+
+                    assert.ok(emitted.every(v => v >= 0 && v <= 3), JSON.stringify(emitted));
+                    sub.unsubscribe();
+                    c.database.close();
+                });
+            });
             describe('disallowed usage', () => {
                 it('must throw when query has property of selectorSatisfiedByIndex=false', async () => {
                     const c = await humansCollection.create(0);
@@ -1569,23 +2009,6 @@ describe('rx-collection.test.ts', () => {
                         'RxError',
                         'QU14'
                     );
-                    c.database.close();
-                });
-                it('must throw on limit and skip', async () => {
-                    const c = await humansCollection.create(0);
-                    const query = c.count();
-                    await AsyncTestUtil.assertThrows(
-                        () => query.limit(11),
-                        'RxError',
-                        'QU15'
-                    );
-
-                    await AsyncTestUtil.assertThrows(
-                        () => query.skip(11),
-                        'RxError',
-                        'QU15'
-                    );
-
                     c.database.close();
                 });
             });
@@ -1660,7 +2083,7 @@ describe('rx-collection.test.ts', () => {
                 db.close();
             });
         });
-        describeParallel('.bulkUpsert()', () => {
+        describe('.bulkUpsert()', () => {
             it('insert and update', async () => {
                 const c = await humansCollection.create(0);
                 const amount = 5;
@@ -1748,9 +2171,49 @@ describe('rx-collection.test.ts', () => {
 
                 db.close();
             });
+            it('should accept RxDocument instances mixed with plain data', async () => {
+                const c = await humansCollection.create(0);
+                const doc = await c.insert(schemaObjects.humanData(undefined, 1));
+                const otherDoc = await c.insert(schemaObjects.humanData(undefined, 1));
+                await doc.incrementalPatch({ age: 2 });
+                const plainData = otherDoc.toMutableJSON();
+                plainData.age = 3;
+
+                const result = await c.bulkUpsert([doc, plainData]);
+                assert.deepStrictEqual(result.error, []);
+                assert.strictEqual(result.success.length, 2);
+
+                const stored = await c.find().exec();
+                assert.strictEqual(stored.length, 2);
+                assert.strictEqual(getFromMapOrThrow(new Map(stored.map(d => [d.primary, d])), doc.primary).age, 1);
+                assert.strictEqual(getFromMapOrThrow(new Map(stored.map(d => [d.primary, d])), otherDoc.primary).age, 3);
+
+                c.database.close();
+            });
         });
-        describeParallel('.upsert()', () => {
+        describe('.upsert()', () => {
             describe('positive', () => {
+                it('should write the data of an outdated RxDocument instance', async () => {
+                    const c = await humansCollection.create(0);
+                    const other = await humansCollection.create(0);
+                    const doc = await c.insert(schemaObjects.humanData(undefined, 1));
+                    const updated = await doc.incrementalPatch({ age: 2 });
+                    assert.strictEqual(doc.age, 1);
+
+                    const upserted = await c.upsert(doc);
+                    assert.strictEqual(upserted.age, 1);
+                    assert.deepStrictEqual(upserted.toJSON(), doc.toJSON());
+                    assert.ok(upserted.revision.startsWith('3-'));
+                    assert.strictEqual(updated.getLatest().age, 1);
+
+                    // upsert into a collection that does not have the document
+                    const copy = await other.upsert(updated);
+                    assert.strictEqual(copy.collection, other);
+                    assert.strictEqual(copy.age, 2);
+
+                    c.database.close();
+                    other.database.close();
+                });
                 it('insert when not exists', async () => {
                     const db = await createRxDatabase({
                         name: randomToken(10),
@@ -1869,7 +2332,26 @@ describe('rx-collection.test.ts', () => {
             });
         });
         describe('.incrementalUpsert()', () => {
-            describeParallel('positive', () => {
+            describe('positive', () => {
+                it('should write the data of an outdated RxDocument instance', async () => {
+                    const c = await humansCollection.create(0);
+                    const other = await humansCollection.create(0);
+                    const doc = await c.insert(schemaObjects.humanData(undefined, 1));
+                    await doc.incrementalPatch({ age: 2 });
+
+                    const upserted = await c.incrementalUpsert(doc);
+                    assert.strictEqual(upserted.age, 1);
+                    assert.deepStrictEqual(upserted.toJSON(), doc.toJSON());
+                    const found = await c.findOne(doc.primary).exec(true);
+                    assert.strictEqual(found.age, 1);
+
+                    const copy = await other.incrementalUpsert(doc);
+                    assert.strictEqual(copy.collection, other);
+                    assert.deepStrictEqual(copy.toJSON(), doc.toJSON());
+
+                    c.database.close();
+                    other.database.close();
+                });
                 it('should work in serial', async () => {
                     const c = await humansCollection.createPrimary(0);
                     const docData = schemaObjects.simpleHumanData();
@@ -1989,6 +2471,107 @@ describe('rx-collection.test.ts', () => {
 
                     c.database.close();
                 });
+                it('should run in call order with the incremental writes of the RxDocument', async () => {
+                    const c = await humansCollection.createPrimary(0);
+                    const docData = schemaObjects.simpleHumanData();
+
+                    const inserted = await c.insert(docData);
+                    await Promise.all([
+                        c.incrementalUpsert(Object.assign({}, docData, { firstName: 'upsert', lastName: 'upsert' })),
+                        inserted.incrementalPatch({ lastName: 'patch' })
+                    ]);
+                    let latest = await c.findOne(docData.passportId).exec(true);
+                    assert.strictEqual(latest.firstName, 'upsert');
+                    assert.strictEqual(latest.lastName, 'patch');
+
+                    // same on a document that was created by incrementalUpsert()
+                    const docData2 = schemaObjects.simpleHumanData();
+                    const upserted = await c.incrementalUpsert(docData2);
+                    await Promise.all([
+                        c.incrementalUpsert(Object.assign({}, docData2, { firstName: 'upsert1', lastName: 'upsert1' })),
+                        upserted.incrementalModify(d => {
+                            d.lastName = d.lastName + '-modify';
+                            return d;
+                        }),
+                        c.incrementalUpsert(Object.assign({}, docData2, { firstName: 'upsert2', lastName: 'upsert2' })),
+                        upserted.incrementalPatch({ firstName: 'patch' })
+                    ]);
+                    latest = await c.findOne(docData2.passportId).exec(true);
+                    assert.strictEqual(latest.firstName, 'patch');
+                    assert.strictEqual(latest.lastName, 'upsert2');
+
+                    c.database.close();
+                });
+                it('should run in call order with the incremental writes of the RxDocument when the document is not known at call time', async () => {
+                    const c = await humansCollection.createPrimary(0);
+
+                    // two calls for a new document, then a write on the result of the first call
+                    const docData = schemaObjects.simpleHumanData();
+                    const upsert1 = c.incrementalUpsert(docData);
+                    const upsert2 = c.incrementalUpsert(Object.assign({}, docData, { firstName: 'upsert2', lastName: 'upsert2' }));
+                    const doc = await upsert1;
+                    await Promise.all([
+                        upsert2,
+                        doc.incrementalPatch({ lastName: 'patch' })
+                    ]);
+                    let latest = await c.findOne(docData.passportId).exec(true);
+                    assert.strictEqual(latest.firstName, 'upsert2');
+                    assert.strictEqual(latest.lastName, 'patch');
+
+                    // a postInsert hook that writes to the new document while a second call is queued
+                    const docData2 = schemaObjects.simpleHumanData();
+                    c.postInsert(async (_data, insertedDoc) => {
+                        if (insertedDoc.primary === docData2.passportId) {
+                            await insertedDoc.incrementalPatch({ lastName: 'hook' });
+                        }
+                    }, false);
+                    await Promise.all([
+                        c.incrementalUpsert(docData2),
+                        c.incrementalUpsert(Object.assign({}, docData2, { firstName: 'upsert2', lastName: 'upsert2' }))
+                    ]);
+                    latest = await c.findOne(docData2.passportId).exec(true);
+                    assert.strictEqual(latest.firstName, 'upsert2');
+                    assert.strictEqual(latest.lastName, 'hook');
+
+                    // a stored document that is not in the cache, fetched while the call is running
+                    const name = c.database.name;
+                    await c.database.close();
+                    const c2 = await humansCollection.createPrimary(0, name);
+                    const upsert = c2.incrementalUpsert(Object.assign({}, docData, { firstName: 'upsert3', lastName: 'upsert3' }));
+                    const found = await c2.findOne(docData.passportId).exec(true);
+                    await Promise.all([
+                        upsert,
+                        found.incrementalPatch({ lastName: 'patch3' })
+                    ]);
+                    latest = await c2.findOne(docData.passportId).exec(true);
+                    assert.strictEqual(latest.firstName, 'upsert3');
+                    assert.strictEqual(latest.lastName, 'patch3');
+
+                    c2.database.close();
+                });
+                it('should be applied on top of an upsert() that was called before it', async () => {
+                    const c = await humansCollection.createPrimary(0);
+                    const docData = schemaObjects.simpleHumanData();
+                    const doc = await c.insert(docData);
+
+                    await Promise.all([
+                        c.upsert(Object.assign({}, docData, { firstName: 'upsert' })),
+                        c.incrementalUpsert(Object.assign({}, docData, { firstName: 'incrementalUpsert' }))
+                    ]);
+                    assert.strictEqual(doc.getLatest().firstName, 'incrementalUpsert');
+
+                    await Promise.all([
+                        c.incrementalUpsert(Object.assign({}, docData, { firstName: 'incrementalUpsert1' })),
+                        c.bulkUpsert([Object.assign({}, docData, { firstName: 'bulkUpsert' })]),
+                        c.incrementalUpsert(Object.assign({}, docData, { firstName: 'incrementalUpsert2', lastName: 'incrementalUpsert2' })),
+                        doc.incrementalPatch({ lastName: 'patch' })
+                    ]);
+                    const latest = await c.findOne(docData.passportId).exec(true);
+                    assert.strictEqual(latest.firstName, 'incrementalUpsert2');
+                    assert.strictEqual(latest.lastName, 'patch');
+
+                    c.database.close();
+                });
                 it('should work when inserting on a slow storage', async () => {
                     if (!isNode) return;
                     // use a 'slow' adapter because memory might be to fast
@@ -2075,9 +2658,114 @@ describe('rx-collection.test.ts', () => {
 
                     db.close();
                 });
+                it('should not throw when concurrent upsert creates the same document', async () => {
+                    /**
+                     * When incrementalUpsert races with a concurrent upsert/insert
+                     * for the same primary key on a document that does not yet exist,
+                     * _incrementalUpsertEnsureRxDocumentExists can fail because
+                     * findOne returns null but then insert gets a 409 conflict
+                     * because the other operation already created the document.
+                     * incrementalUpsert must handle this gracefully instead of throwing.
+                     */
+                    const db = await createRxDatabase({
+                        name: randomToken(10),
+                        storage: config.storage.getStorage(),
+                    });
+                    const collections = await db.addCollections({
+                        human: {
+                            schema: schemas.primaryHuman
+                        }
+                    });
+                    const c = collections.human;
+
+                    // Run multiple iterations to increase race likelihood
+                    const iterations = isFastMode() ? 30 : 60;
+                    for (let i = 0; i < iterations; i++) {
+                        const docData = schemaObjects.simpleHumanData();
+                        const primary = docData.passportId;
+                        // Both try to create the same document concurrently
+                        const [r1, r2] = await Promise.all([
+                            c.incrementalUpsert(docData),
+                            c.upsert(docData),
+                        ]);
+                        assert.ok(isRxDocument(r1));
+                        assert.ok(isRxDocument(r2));
+                        // The document must exist afterwards
+                        const found = await c.findOne(primary).exec(true);
+                        assert.strictEqual(found.primary, primary);
+                    }
+
+                    db.close();
+                });
+                it('#9026 issue: a rejected bulkWrite permanently wedges the incremental-write queue', async () => {
+                    const collection = await humansCollection.create(1);
+                    const myDocument = await collection.findOne().exec(true);
+
+                    const storageInstance = collection.storageInstance;
+                    const realBulkWrite = storageInstance.bulkWrite.bind(storageInstance);
+                    storageInstance.bulkWrite = (rows: any, context: string) => {
+                        if (context === 'incremental-write' && rows.some((row: any) => row.document.age === 57)) {
+                            return Promise.reject(new Error('simulated transient storage failure'));
+                        }
+                        return realBulkWrite(rows, context);
+                    };
+
+                    let firstError: any;
+                    const first = myDocument.incrementalPatch({ age: 57 }).then(
+                        () => 'settled 0',
+                        (err) => {
+                            firstError = err;
+                        }
+                    );
+                    const second = myDocument.incrementalPatch({ age: 58 }).then(
+                        () => 'settled 1',
+                        () => { }
+                    );
+                    const outcome = await Promise.race([
+                        Promise.all([first, second]).then(() => 'settled'),
+                        AsyncTestUtil.wait(2000).then(() => 'still pending after 2 seconds')
+                    ]);
+                    assert.strictEqual(outcome, 'settled');
+                    assert.strictEqual(firstError.message, 'simulated transient storage failure');
+                    collection.database.close();
+                });
+                it('should update the document that another instance inserted after a query of this instance', async () => {
+                    if (!config.storage.hasMultiInstance) {
+                        return;
+                    }
+                    const name = randomToken(10);
+                    const createDb = async () => {
+                        const db = await createRxDatabase<{ humans: RxCollection<HumanDocumentType>; }>({
+                            name,
+                            storage: config.storage.getStorage(),
+                            multiInstance: true,
+                            ignoreDuplicate: true
+                        });
+                        await db.addCollections({
+                            humans: { schema: schemas.human }
+                        });
+                        return db;
+                    };
+                    const dbA = await createDb();
+                    const dbB = await createDb();
+                    const docData = schemaObjects.humanData('foobar', 1);
+
+                    assert.strictEqual(await dbB.humans.findOne(docData.passportId).exec(), null);
+                    await dbA.humans.insert(docData);
+
+                    const upserted = await dbB.humans.incrementalUpsert({ ...docData, age: 2 });
+                    assert.strictEqual(upserted.age, 2);
+                    await waitUntil(async () => {
+                        const found = await dbA.humans.findOne(docData.passportId).exec(true);
+                        return found.age === 2;
+                    });
+
+                    await dbA.close();
+                    await dbB.close();
+                });
             });
         });
-        describeParallel('.remove()', () => {
+        describe('.remove()', () => {
             describe('positive', () => {
                 it('should not crash', async () => {
                     const c = await humansCollection.createPrimary(0);
@@ -2107,6 +2795,87 @@ describe('rx-collection.test.ts', () => {
                         }
                     });
                     db.close();
+                });
+                it('should use the new indexes when the collection is re-created with a schema that has more indexes', async () => {
+                    type DocType = { id: string; age: number; name: string; };
+                    const schemaWithoutIndexes: RxJsonSchema<DocType> = {
+                        version: 0,
+                        primaryKey: 'id',
+                        type: 'object',
+                        properties: {
+                            id: { type: 'string', maxLength: 20 },
+                            age: { type: 'integer', minimum: 0, maximum: 100, multipleOf: 1 },
+                            name: { type: 'string', maxLength: 20 }
+                        },
+                        required: ['id', 'age', 'name']
+                    };
+                    const schemaWithIndexes: RxJsonSchema<DocType> = Object.assign({}, schemaWithoutIndexes, {
+                        indexes: ['age', 'name']
+                    });
+                    const db = await createRxDatabase<{ docs: RxCollection<DocType>; }>({
+                        name: randomToken(10),
+                        storage: config.storage.getStorage(),
+                        multiInstance: false
+                    });
+                    await db.addCollections({ docs: { schema: schemaWithoutIndexes } });
+                    await db.docs.insert({ id: 'a', age: 1, name: 'a' });
+                    await db.docs.remove();
+
+                    await db.addCollections({ docs: { schema: schemaWithIndexes } });
+                    await db.docs.bulkInsert([
+                        { id: 'b', age: 5, name: 'b' },
+                        { id: 'c', age: 3, name: 'a' }
+                    ]);
+                    const byName = await db.docs.find({ selector: { name: { $gt: '' } }, sort: [{ name: 'asc' }] }).exec();
+                    assert.deepStrictEqual(byName.map(d => d.id), ['c', 'b']);
+
+                    const doc = await db.docs.findOne('c').exec(true);
+                    const deletedDoc = await doc.remove();
+                    const deletedLwt = deletedDoc.toJSON(true)._meta.lwt;
+                    await waitUntil(() => Date.now() > deletedLwt);
+                    while (!await db.docs.storageInstance.cleanup(0)) { }
+                    const deletedDocs = await db.docs.storageInstance.findDocumentsById(['c'], true);
+                    assert.deepStrictEqual(deletedDocs, []);
+
+                    await db.remove();
+                });
+                it('should be possible to re-create the collection with another primary key', async () => {
+                    type DocType = { id: string; name: string; };
+                    const schemaWithId: RxJsonSchema<DocType> = {
+                        version: 0,
+                        primaryKey: 'id',
+                        type: 'object',
+                        properties: {
+                            id: { type: 'string', maxLength: 100 },
+                            name: { type: 'string', maxLength: 100 }
+                        },
+                        required: ['id', 'name']
+                    };
+                    const schemaWithName: RxJsonSchema<DocType> = {
+                        ...schemaWithId,
+                        primaryKey: 'name'
+                    };
+                    const db = await createRxDatabase<{ human: RxCollection<DocType>; }>({
+                        name: randomToken(10),
+                        storage: config.storage.getStorage()
+                    });
+                    const collections = await db.addCollections({
+                        human: { schema: schemaWithId }
+                    });
+                    await collections.human.insert({ id: 'a', name: 'x' });
+                    await collections.human.remove();
+
+                    const collections2 = await db.addCollections({
+                        human: { schema: schemaWithName }
+                    });
+                    await collections2.human.insert({ id: 'b', name: 'y' });
+                    const docs = await collections2.human.find({
+                        selector: { name: { $gt: 'a' } }
+                    }).exec();
+                    assert.deepStrictEqual(docs.map(d => d.toJSON()), [{ id: 'b', name: 'y' }]);
+                    const byPrimary = await collections2.human.findOne('y').exec(true);
+                    assert.strictEqual(byPrimary.id, 'b');
+                    await db.close();
                 });
                 it('should not contain document when re-creating', async () => {
                     const db = await createRxDatabase({
@@ -2221,6 +2990,100 @@ describe('rx-collection.test.ts', () => {
                     db.close();
                 });
             });
+            describe('garbage collection', () => {
+                it('should release a removed collection while the database stays open', async function () {
+                    const gc = global.gc;
+                    if (
+                        !gc ||
+                        config.storage.name.includes('random-delay')
+                    ) {
+                        return;
+                    }
+                    this.timeout(60 * 1000);
+                    const db = await createRxDatabase<{ human: RxCollection<HumanDocumentType>; }>({
+                        name: randomToken(10),
+                        storage: config.storage.getStorage()
+                    });
+
+                    /**
+                     * The collection is created and removed in its own function scope
+                     * so that only the WeakRef points to it afterwards.
+                     */
+                    async function addAndRemoveCollection(): Promise<WeakRef<RxCollection<HumanDocumentType>>> {
+                        const collections = await db.addCollections({
+                            human: {
+                                schema: schemas.human
+                            }
+                        });
+                        await collections.human.insert(schemaObjects.humanData());
+                        const docs = await collections.human.find().exec();
+                        assert.strictEqual(docs.length, 1);
+                        const ref = new WeakRef(collections.human);
+                        await collections.human.remove();
+                        return ref;
+                    }
+                    const weakRefs: WeakRef<RxCollection<HumanDocumentType>>[] = [];
+                    for (let i = 0; i < 3; i++) {
+                        weakRefs.push(await addAndRemoveCollection());
+                    }
+
+                    const intervalId = setInterval(() => gc(), 100);
+                    try {
+                        await waitUntil(
+                            () => weakRefs.every(ref => !ref.deref()),
+                            10 * 1000,
+                            100
+                        );
+                    } finally {
+                        clearInterval(intervalId);
+                    }
+
+                    await db.close();
+                });
+                it('should release the change events that were emitted by collection.$', async function () {
+                    const gc = global.gc;
+                    if (
+                        !gc ||
+                        config.storage.name.includes('random-delay')
+                    ) {
+                        return;
+                    }
+                    this.timeout(60 * 1000);
+                    const c = await humansCollection.create(0);
+
+                    const weakRefs: WeakRef<RxChangeEvent<HumanDocumentType>>[] = [];
+                    const sub = c.$.subscribe(ev => {
+                        weakRefs.push(new WeakRef(ev));
+                    });
+                    for (let i = 0; i < 5; i++) {
+                        await c.insert(schemaObjects.humanData());
+                    }
+                    await waitUntil(() => weakRefs.length === 5);
+
+                    /**
+                     * Later writes ensure that the first events
+                     * are no longer the latest emitted ones.
+                     */
+                    for (let i = 0; i < 5; i++) {
+                        await c.insert(schemaObjects.humanData());
+                    }
+                    await waitUntil(() => weakRefs.length === 10);
+
+                    const intervalId = setInterval(() => gc(), 100);
+                    try {
+                        await waitUntil(
+                            () => weakRefs.slice(0, 5).every(ref => !ref.deref()),
+                            10 * 1000,
+                            100
+                        );
+                    } finally {
+                        clearInterval(intervalId);
+                    }
+
+                    sub.unsubscribe();
+                    await c.database.close();
+                });
+            });
             describe('negative', () => {
                 it('should not have the collection in the collections-list', async () => {
                     const c = await humansCollection.createPrimary(0);
@@ -2232,7 +3095,33 @@ describe('rx-collection.test.ts', () => {
                 });
             });
         });
-        describeParallel('.findByIds()', () => {
+        describe('.close()', () => {
+            it('should close the collection only once when close() is called twice without awaiting', async () => {
+                const c = await humansCollection.createPrimary(0);
+                const db = c.database;
+                const closedEvents: string[] = [];
+                const sub = db.collections$.subscribe(event => {
+                    if (event.type === 'CLOSED') {
+                        closedEvents.push(event.collection.name);
+                    }
+                });
+
+                const results = await Promise.all([
+                    c.close(),
+                    c.close()
+                ]);
+                assert.deepStrictEqual(results, [true, true]);
+                assert.deepStrictEqual(closedEvents, [c.name]);
+                assert.strictEqual(c.closed, true);
+
+                assert.strictEqual(await c.close(), false);
+                assert.deepStrictEqual(closedEvents, [c.name]);
+
+                sub.unsubscribe();
+                await db.close();
+            });
+        });
+        describe('.findByIds()', () => {
             it('should not crash', async () => {
                 const c = await humansCollection.create();
                 const res = await c.findByIds([
@@ -2253,6 +3142,21 @@ describe('rx-collection.test.ts', () => {
                 assert.strictEqual(res.size, 5);
 
                 c.database.close();
+            });
+            it('changing the returned Map must not change the results of later calls', async () => {
+                const c = await humansCollection.create(3);
+                const ids = (await c.find().exec()).map(d => d.primary);
+
+                const first = await c.findByIds(ids).exec();
+                first.delete(ids[0]);
+                first.clear();
+
+                const second = await c.findByIds(ids).exec();
+                assert.deepStrictEqual(Array.from(second.keys()).sort(), ids.slice(0).sort());
+                const emitted = await firstValueFrom(c.findByIds(ids).$);
+                assert.strictEqual(emitted.size, 3);
+
+                await c.database.close();
             });
             it('should find the documents when they are not in the docCache', async () => {
                 const c = await humansCollection.create(5);
@@ -2293,6 +3197,63 @@ describe('rx-collection.test.ts', () => {
                     .count({ selector: { firstName: 'abcdefghi' } })
                     .exec();
                 assert.strictEqual(res, 5);
+                c.database.close();
+            });
+            it('findByIds().modify() should return a Map, not an Array', async () => {
+                const c = await humansCollection.create(5);
+                const docs = await c.find().exec();
+                const ids = docs.map((d) => d.primary);
+
+                const result = await c.findByIds(ids).modify((doc) => {
+                    doc.firstName = 'modified-map-test';
+                    return doc;
+                });
+
+                // The return value must be a Map (matching RxQueryResult for findByIds)
+                assert.ok(result instanceof Map, 'findByIds().modify() should return a Map but got ' + typeof result);
+                assert.strictEqual(result.size, 5);
+
+                // Each entry in the map should be keyed by primary and be a valid RxDocument
+                for (const [key, doc] of result) {
+                    assert.strictEqual(typeof key, 'string');
+                    assert.strictEqual(doc.firstName, 'modified-map-test');
+                }
+
+                c.database.close();
+            });
+            it('findByIds().incrementalPatch() should return a Map, not an Array', async () => {
+                const c = await humansCollection.create(5);
+                const docs = await c.find().exec();
+                const ids = docs.map((d) => d.primary);
+
+                const result = await c.findByIds(ids).incrementalPatch({ firstName: 'patched-map-test' });
+
+                // The return value must be a Map (matching RxQueryResult for findByIds)
+                assert.ok(result instanceof Map, 'findByIds().incrementalPatch() should return a Map but got ' + typeof result);
+                assert.strictEqual(result.size, 5);
+
+                for (const [key, doc] of result) {
+                    assert.strictEqual(typeof key, 'string');
+                    assert.strictEqual(doc.firstName, 'patched-map-test');
+                }
+
+                c.database.close();
+            });
+            it('findByIds().remove() should return a Map, not crash', async () => {
+                const c = await humansCollection.create(5);
+                const docs = await c.find().exec();
+                const ids = docs.map((d) => d.primary);
+
+                const result = await c.findByIds(ids).remove();
+
+                // The return value must be a Map (matching RxQueryResult for findByIds)
+                assert.ok(result instanceof Map, 'findByIds().remove() should return a Map but got ' + typeof result);
+                assert.strictEqual(result.size, 5);
+
+                // All documents should now be deleted
+                const remaining = await c.count().exec();
+                assert.strictEqual(remaining, 0);
+
                 c.database.close();
             });
             /**
@@ -2343,9 +3304,29 @@ describe('rx-collection.test.ts', () => {
 
                 c.database.close();
             });
+            it('should not return a deleted document when the ids array contains an id twice', async () => {
+                const c = await humansCollection.create(2);
+                const docs = await c.find().exec();
+                const removeId = docs[0].primary;
+                const keepId = docs[1].primary;
+                const query = c.findByIds([removeId, keepId, removeId]);
+
+                const before = await query.exec();
+                assert.deepStrictEqual(Array.from(before.keys()).sort(), [removeId, keepId].sort());
+
+                await docs[0].remove();
+
+                const after = await query.exec();
+                assert.deepStrictEqual(Array.from(after.keys()), [keepId]);
+
+                const emitted = await firstValueFrom(query.$);
+                assert.deepStrictEqual(Array.from(emitted.keys()), [keepId]);
+
+                c.database.close();
+            });
         });
     });
-    describeParallel('.findByIds.$()', () => {
+    describe('.findByIds.$()', () => {
         it('should not crash and emit a map', async () => {
             const c = await humansCollection.create(5);
             const docs = await c.find().exec();
@@ -2402,6 +3383,53 @@ describe('rx-collection.test.ts', () => {
             assert.strictEqual(false, res4.has('foobar'));
 
             c.database.close();
+        });
+        it('should not emit again when the write does not change the result', async () => {
+            for (const eventReduce of [false, true]) {
+                const db = await createRxDatabase({
+                    name: randomToken(10),
+                    storage: config.storage.getStorage(),
+                    eventReduce,
+                    liveQueryUpdateThrottleTime: 20
+                });
+                const collections = await db.addCollections({
+                    humans: {
+                        schema: schemas.primaryHuman
+                    }
+                });
+                const c: RxCollection<HumanDocumentType> = collections.humans;
+                await c.bulkInsert([
+                    schemaObjects.humanData('id-b'),
+                    schemaObjects.humanData('other')
+                ]);
+                const emitted: string[][] = [];
+                const sub = c.findByIds(['id-b', 'id-a']).$.subscribe(result => {
+                    emitted.push(
+                        Array.from(result.values()).map(d => d.primary + '|' + d.revision).sort()
+                    );
+                });
+                await waitUntil(() => emitted.length === 1);
+
+                await c.insert(schemaObjects.humanData('id-a'));
+                await waitUntil(() => emitted.length === 2);
+                assert.strictEqual(emitted[1].length, 2);
+
+                // more writes than the change event buffer contains, none of them changes the result
+                const other = await c.findOne('other').exec(true);
+                await other.incrementalPatch({ firstName: 'foobar' });
+                await c.bulkInsert(
+                    new Array(110).fill(0).map((_, i) => schemaObjects.humanData('unrelated' + i))
+                );
+                await c.find().exec();
+                await wait(isFastMode() ? 100 : 200);
+
+                assert.deepStrictEqual(emitted.slice(2), []);
+                const execResult = await c.findByIds(['id-b', 'id-a']).exec();
+                assert.strictEqual(execResult.size, 2);
+
+                sub.unsubscribe();
+                await db.remove();
+            }
         });
 
     });

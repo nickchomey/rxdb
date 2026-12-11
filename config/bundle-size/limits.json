@@ -1,0 +1,14 @@
+{
+    "memory-minimal": {
+        "minified": 158793,
+        "gzip": 51410
+    },
+    "todo-dexie": {
+        "minified": 275930,
+        "gzip": 89729
+    },
+    "todo-dexie-plugins": {
+        "minified": 364186,
+        "gzip": 117260
+    }
+}

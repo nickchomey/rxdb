@@ -3,7 +3,7 @@ import {
     first
 } from 'rxjs/operators';
 
-import config, { describeParallel } from './config.ts';
+import config from './config.ts';
 import {
     schemaObjects,
     schemas,
@@ -20,7 +20,7 @@ import {
 
 
 describe('hooks.test.js', () => {
-    describeParallel('get/set', () => {
+    describe('get/set', () => {
         it('should set a hook', async () => {
             const c = await humansCollection.create(0);
             c.preSave(function () { }, false);
@@ -43,15 +43,15 @@ describe('hooks.test.js', () => {
             c.database.close();
         });
     });
-    describeParallel('insert', () => {
+    describe('insert', () => {
         describe('pre', () => {
             describe('positive', () => {
                 it('series', async () => {
                     const c = await humansCollection.create(0);
                     const human = schemaObjects.humanData();
                     let count = 0;
-                    c.preInsert((data, instance) => {
-                        assert.strictEqual(typeof instance, 'undefined');
+                    c.preInsert(function () {
+                        assert.strictEqual(typeof arguments[1], 'undefined');
                         count++;
                     }, false);
                     await c.insert(human);
@@ -62,13 +62,13 @@ describe('hooks.test.js', () => {
                     const c = await humansCollection.create(0);
                     const human = schemaObjects.humanData();
                     let count = 0;
-                    c.preInsert(function (doc, instance) {
-                        assert.strictEqual(typeof instance, 'undefined');
+                    c.preInsert(function () {
+                        assert.strictEqual(typeof arguments[1], 'undefined');
                         count++;
                     }, false);
                     let countp = 0;
-                    c.preInsert(function (doc, instance) {
-                        assert.strictEqual(typeof instance, 'undefined');
+                    c.preInsert(function () {
+                        assert.strictEqual(typeof arguments[1], 'undefined');
                         countp++;
                     }, true);
                     await c.insert(human);
@@ -80,8 +80,8 @@ describe('hooks.test.js', () => {
                     const c = await humansCollection.createPrimary(0);
                     const human = schemaObjects.simpleHumanData();
 
-                    c.preInsert(function (d, instance) {
-                        assert.strictEqual(typeof instance, 'undefined');
+                    c.preInsert(function (d) {
+                        assert.strictEqual(typeof arguments[1], 'undefined');
                         d.lastName = 'foobar';
                     }, false);
 
@@ -90,12 +90,42 @@ describe('hooks.test.js', () => {
                     assert.strictEqual(doc.get('lastName'), 'foobar');
                     c.database.close();
                 });
+                it('should pass plain data to the hooks when an RxDocument instance is inserted', async () => {
+                    const c = await humansCollection.createPrimary(0);
+                    const other = await humansCollection.createPrimary(0);
+                    const sourceDoc = await c.insert(schemaObjects.simpleHumanData());
+
+                    const preInsertData: any[] = [];
+                    other.preInsert(function (d) {
+                        assert.strictEqual(typeof arguments[1], 'undefined');
+                        preInsertData.push(Object.assign({}, d));
+                        d.lastName = 'foobar';
+                    }, false);
+                    const postInsertData: any[] = [];
+                    other.postInsert(function (d) {
+                        postInsertData.push(d);
+                    }, false);
+
+                    const copy = await other.insert(sourceDoc);
+                    assert.strictEqual(copy.lastName, 'foobar');
+                    assert.ok(sourceDoc.lastName !== 'foobar');
+                    assert.strictEqual(preInsertData.length, 1);
+                    assert.strictEqual(isRxDocument(preInsertData[0]), false);
+                    assert.strictEqual(preInsertData[0].passportId, sourceDoc.passportId);
+                    assert.strictEqual(preInsertData[0].lastName, sourceDoc.lastName);
+                    assert.strictEqual(postInsertData.length, 1);
+                    assert.strictEqual(isRxDocument(postInsertData[0]), false);
+                    assert.strictEqual(postInsertData[0].passportId, sourceDoc.passportId);
+
+                    c.database.close();
+                    other.database.close();
+                });
                 it('async: should save a modified document', async () => {
                     const c = await humansCollection.createPrimary(0);
                     const human = schemaObjects.simpleHumanData();
 
-                    c.preInsert(async function (d, instance) {
-                        assert.strictEqual(typeof instance, 'undefined');
+                    c.preInsert(async function (d) {
+                        assert.strictEqual(typeof arguments[1], 'undefined');
                         await promiseWait(10);
                         d.lastName = 'foobar';
                     }, false);
@@ -182,7 +212,7 @@ describe('hooks.test.js', () => {
             });
         });
     });
-    describeParallel('save', () => {
+    describe('save', () => {
         describe('pre', () => {
             describe('positive', () => {
                 it('series', async () => {
@@ -304,11 +334,28 @@ describe('hooks.test.js', () => {
                     assert.strictEqual(count, 1);
                     c.database.close();
                 });
+                it('should receive the RxDocument instance as second argument', async () => {
+                    const c = await humansCollection.createPrimary(0);
+                    const human = schemaObjects.simpleHumanData();
+                    await c.insert(human);
+                    const doc = await c.findOne(human.passportId).exec(true);
+                    let count = 0;
+                    let receivedInstance: any;
+                    c.postSave(function (data, instance) {
+                        receivedInstance = instance;
+                        count++;
+                    }, false);
+                    await doc.incrementalPatch({ firstName: 'foobar' });
+                    assert.strictEqual(count, 1);
+                    assert.ok(isRxDocument(receivedInstance));
+                    assert.strictEqual(receivedInstance.primary, human.passportId);
+                    c.database.close();
+                });
             });
             describe('negative', () => { });
         });
     });
-    describeParallel('remove', () => {
+    describe('remove', () => {
         describe('pre', () => {
             describe('positive', () => {
                 it('series', async () => {
@@ -400,6 +447,38 @@ describe('hooks.test.js', () => {
 
                     c.database.close();
                 });
+                it('should fully remove the document when the hook changes an indexed field', async () => {
+                    const c = await humansCollection.create(2);
+                    const firstDoc = await c.findOne().exec(true);
+                    const storedFirstName = firstDoc.firstName;
+
+                    const emitted: RxChangeEvent<any>[] = [];
+                    c.$.subscribe(event => emitted.push(event));
+
+                    c.preRemove((data) => {
+                        data.firstName = 'by-hook';
+                    }, false);
+                    await firstDoc.remove();
+
+                    const all = await c.find().exec();
+                    assert.strictEqual(all.length, 1);
+                    assert.notStrictEqual(all[0].primary, firstDoc.primary);
+
+                    const byIndex = await c.find({
+                        selector: { firstName: { $gt: '' } },
+                        sort: [{ firstName: 'asc' }]
+                    }).exec();
+                    assert.strictEqual(byIndex.length, 1);
+                    assert.strictEqual(await c.count({ selector: { firstName: { $gt: '' } } }).exec(), 1);
+
+                    const ev = emitted[0];
+                    assert.strictEqual(ev.operation, 'DELETE');
+                    assert.strictEqual(ev.documentData.firstName, 'by-hook');
+                    assert.ok(ev.previousDocumentData);
+                    assert.strictEqual(ev.previousDocumentData.firstName, storedFirstName);
+
+                    c.database.close();
+                });
             });
             describe('negative', () => { });
         });
@@ -469,7 +548,7 @@ describe('hooks.test.js', () => {
             describe('negative', () => { });
         });
     });
-    describeParallel('postCreate', () => {
+    describe('postCreate', () => {
         describe('positive', () => {
             it('should define a getter', async () => {
                 const db = await createRxDatabase({
@@ -523,7 +602,7 @@ describe('hooks.test.js', () => {
             });
         });
     });
-    describeParallel('issues', () => {
+    describe('issues', () => {
         it('ISSUE #158 : Throwing error in async preInsert does not prevent insert', async () => {
             const c = await humansCollection.create(0);
             c.preInsert(async function () {
@@ -541,6 +620,59 @@ describe('hooks.test.js', () => {
             const allDocs = await c.find().exec();
             assert.strictEqual(allDocs.length, 0);
             c.database.close();
+        });
+        it('should auto-generate composite primary key when set in preInsert hook', async () => {
+            const db = await createRxDatabase({
+                name: randomToken(10),
+                storage: config.storage.getStorage(),
+                multiInstance: true
+            });
+            const collections = await db.addCollections({
+                humans: {
+                    schema: {
+                        version: 0,
+                        primaryKey: {
+                            key: 'id',
+                            fields: ['name', 'number'],
+                            separator: '|'
+                        },
+                        type: 'object',
+                        properties: {
+                            id: {
+                                type: 'string',
+                                maxLength: 100
+                            },
+                            name: {
+                                type: 'string',
+                                maxLength: 100
+                            },
+                            number: {
+                                type: 'integer',
+                                minimum: 0,
+                                maximum: 9999
+                            }
+                        },
+                        required: [
+                            'id',
+                            'name',
+                            'number'
+                        ]
+                    }
+                }
+            });
+            const collection = collections.humans;
+
+            collection.preInsert((docData) => {
+                docData.name = 'alice';
+                docData.number = 5;
+            }, false);
+
+            const doc = await collection.insert({} as any);
+            assert.strictEqual(doc.id, 'alice|5');
+            assert.strictEqual(doc.name, 'alice');
+            assert.strictEqual(doc.number, 5);
+
+            db.close();
         });
     });
 });

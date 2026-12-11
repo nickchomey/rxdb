@@ -34,6 +34,7 @@ import { RxStorageDexie } from './rx-storage-dexie.ts';
 import {
     attachmentObjectId,
     closeDexieDb,
+    deleteDexieDb,
     fromStorageToDexie,
     getDexieDbWithTables,
     getDocsInDb,
@@ -41,7 +42,7 @@ import {
 } from './dexie-helper.ts';
 import { dexieCount, dexieQuery } from './dexie-query.ts';
 import { getPrimaryFieldOfPrimaryKey } from '../../rx-schema-helper.ts';
-import { categorizeBulkWriteRows, flatCloneDocWithMeta } from '../../rx-storage-helper.ts';
+import { applySkipAndLimitToCount, categorizeBulkWriteRows, flatCloneDocWithMeta } from '../../rx-storage-helper.ts';
 import { addRxStorageMultiInstanceSupport } from '../../rx-storage-multiinstance.ts';
 import { newRxError } from '../../rx-error.ts';
 
@@ -254,7 +255,7 @@ export class RxStorageInstanceDexie<RxDocType> implements RxStorageInstance<
         if (preparedQuery.queryPlan.selectorSatisfiedByIndex) {
             const result = await dexieCount(this, preparedQuery);
             return {
-                count: result,
+                count: applySkipAndLimitToCount(result, preparedQuery.query),
                 mode: 'fast'
             };
         } else {
@@ -316,8 +317,7 @@ export class RxStorageInstanceDexie<RxDocType> implements RxStorageInstance<
 
     async remove(): Promise<void> {
         ensureNotClosed(this);
-        const state = await this.internals;
-        await state.dexieTable.clear()
+        await deleteDexieDb(this.internals);
         return this.close();
     }
 

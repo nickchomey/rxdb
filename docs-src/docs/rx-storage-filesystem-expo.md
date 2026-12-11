@@ -1,39 +1,58 @@
 ---
-title: Expo Filesystem RxStorage for React Native
+title: Expo Filesystem RxStorage - A Database on expo-file-system
 slug: rx-storage-filesystem-expo.html
-description: A high-performance RxStorage for React Native and Expo apps based on the expo-file-system library.
+description: Store RxDB data in plain files with expo-file-system. An RxStorage for React Native and Expo apps that adds queries, live updates and sync on top of the Expo file system.
 image: /headers/rx-storage-filesystem-expo.jpg
 ---
 
 import {BetaBlock} from '@site/src/components/beta-block';
 import {PremiumBlock} from '@site/src/components/premium-block';
+import {Steps} from '@site/src/components/steps';
 import { PerformanceChart } from '@site/src/components/performance-chart';
 import { PERFORMANCE_DATA_EXPO, PERFORMANCE_METRICS } from '@site/src/components/performance-data';
 
-# Expo Filesystem RxStorage
+import {HeadlineWithIcon} from '@site/src/components/headline-with-icon';
+import {Faq, FaqItem} from '@site/src/components/faq';
 
-<BetaBlock since="17.0.0" />
+# <HeadlineWithIcon h1 icon={<img src="/files/icons/expo.svg" alt="Expo" />} subtitle="Faster than SQLite">Expo Filesystem RxStorage</HeadlineWithIcon>
+
 
 The Expo Filesystem [RxStorage](./rx-storage.md) for RxDB is built on top of the [expo-file-system](https://docs.expo.dev/versions/latest/sdk/filesystem/) library, bringing blazing-fast direct filesystem capabilities to React Native and Expo applications.
 It stores data in plain files and achieves vastly superior performance compared to traditional React Native storage solutions like Async Storage or SQLite.
+
+<BetaBlock since="17.0.0" />
 
 ### Pros
 
 - **Extreme Performance**: Significantly faster than SQLite and Async Storage in React Native.
 - **Easy Integration**: Drops right into any Expo or React Native project.
-- Directly utilizes the Expo FileSystem for minimum overhead without relying on an intermediate database engine.
+- Directly uses the Expo FileSystem for minimum overhead without relying on an intermediate database engine.
 
 <PremiumBlock />
 
 ## Installation
 
-> **Note:** This storage plugin requires at least **Expo SDK 54** or the equivalent React Native `expo-file-system` version to function.
+> **Note:** This storage plugin requires at least **Expo SDK 54 (or newer)** or the equivalent React Native `expo-file-system` version to function.
+
+<Steps>
+
+### Install expo-file-system
 
 First, you need to install the `expo-file-system` dependency:
 
 ```bash
 npx expo install expo-file-system
 ```
+
+### Install expo-opfs
+
+You also have to install the `expo-opfs` peer dependency:
+
+```bash
+npx expo install expo-opfs
+```
+
+</Steps>
 
 
 ## Usage
@@ -61,7 +80,7 @@ const myRxDatabase = await createRxDatabase({
 
 ### Synchronous API
 
-Because the expo filesystem also has a sync API, you can utilize that which has faster writes but slower reads.
+Because the expo filesystem also has a sync API, you can use the sync storage which has faster writes but slower reads.
 
 ```ts
 import { createRxDatabase } from 'rxdb';
@@ -87,7 +106,7 @@ In contrast, the **Expo Filesystem RxStorage** skips the relational SQL database
 
 Because of this streamlined, direct-to-filesystem approach, operations like inserting large batches of documents or executing complex queries are handled with minimal overhead. This makes it one of the absolute fastest local storage engines available for React Native.
 
-Here is a performance comparison of the **Expo Filesystem RxStorage** compared to the **SQLite RxStorage** (using `expo-sqlite`), tested with RxDB's internal performance testing suite (3000 documents, 4 collections):
+Here is a performance comparison of the **Expo Filesystem RxStorage** compared to the **[SQLite RxStorage](./rx-storage-sqlite.md)** (using `expo-sqlite`), tested with RxDB's internal performance testing suite (3000 documents, 4 collections):
 
 <PerformanceChart title="Expo Storages" data={PERFORMANCE_DATA_EXPO} metrics={PERFORMANCE_METRICS} />
 
@@ -122,37 +141,30 @@ On iOS, no additional permissions or setup are necessary for standard filesystem
 
 ## FAQ
 
-<details>
-<summary>Why is SQLite slow in React-Native?</summary>
+<Faq>
+<FaqItem question="Why is SQLite slow in React-Native?">
 
 In React Native, SQLite suffers from translation overhead. Every operation requires sending JavaScript queries to the native side, translating them into SQL statements, running the native query planner, and mapping the relational rows back into JavaScript objects. For bulk operations, this parsing and mapping causes noticeable performance degradation.
 
-</details>
-
-<details>
-<summary>Which database works best with React Native/Expo for performance?</summary>
+</FaqItem>
+<FaqItem question="Which database works best with React Native/Expo for performance?">
 
 A NoSQL document store that avoids relational SQL overhead provides the fastest performance. RxDB paired with the Expo Filesystem RxStorage skips the SQLite engine entirely. It stores documents directly as plain JSON text appended to files, resulting in superior read and write speeds.
 
-</details>
-
-<details>
-<summary>How can I optimize database queries in React Native?</summary>
+</FaqItem>
+<FaqItem question="How can I optimize database queries in React Native?">
 
 You can optimize queries by using proper indexing to prevent full database scans. Switching from a relational SQL database to a local-first NoSQL database that queries directly against raw file data removes the translation steps between JavaScript objects and the storage layer, reducing query resolution times.
 
-</details>
-
-<details>
-<summary>How do I handle large datasets efficiently in React-Native?</summary>
+</FaqItem>
+<FaqItem question="How do I handle large datasets efficiently in React-Native?">
 
 You should use a storage engine that supports fast bulk writes. The Expo Filesystem RxStorage manages large batches of documents by serializing them dynamically using highly optimized UTF-8 decoding, writing the entire batch directly to the filesystem in one continuous operation rather than parsing individual SQL insert statements.
 
-</details>
+</FaqItem>
+<FaqItem question="How to improve performance with offline caching in React Native?">
 
-<details>
-<summary>How to improve performance with offline caching in React Native?</summary>
+Use an [offline-first](./offline-first.md) database like RxDB to maintain a persistent local replica of your data on the device filesystem. Read operations resolve instantly from the local cache, while background [replication](./replication.md) synchronizes data modifications with your remote server asynchronously.
 
-Use an offline-first database like RxDB to maintain a persistent local replica of your data on the device filesystem. Read operations resolve instantly from the local cache, while background replication synchronizes data modifications with your remote server asynchronously.
-
-</details>
+</FaqItem>
+</Faq>

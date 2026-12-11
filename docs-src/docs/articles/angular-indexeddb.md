@@ -1,7 +1,7 @@
 ---
-title: Build Smarter Offline-First Angular Apps - How RxDB Beats IndexedDB Alone
+title: IndexedDB in Angular - Offline-First Apps with RxDB
 slug: angular-indexeddb.html
-description: Discover how to harness IndexedDB in Angular with RxDB for robust offline apps. Learn reactive queries, advanced features, and more.
+description: How to use IndexedDB in an Angular app. See what the raw IndexedDB API lacks and how RxDB adds reactive queries, schemas, encryption and sync on top of it.
 image: /headers/angular-indexeddb.jpg
 ---
 
@@ -10,6 +10,8 @@ import { PERFORMANCE_DATA_BROWSER, PERFORMANCE_METRICS } from '@site/src/compone
 
 import {Tabs} from '@site/src/components/tabs';
 import {Steps} from '@site/src/components/steps';
+import {Faq, FaqItem} from '@site/src/components/faq';
+import {CenteredImage} from '@site/src/components/centered-image';
 
 # Build Smarter Offline-First Angular Apps: How RxDB Beats IndexedDB Alone
 
@@ -18,9 +20,7 @@ In modern web applications, offline capabilities and fast interactions are cruci
 ## What Is IndexedDB?
 [IndexedDB](https://developer.mozilla.org/en-US/docs/Web/API/IndexedDB_API) is a low-level JavaScript API for client-side storage of large amounts of structured data. It allows you to create key-value or object store-based data storage right in the user's browser. IndexedDB supports transactions and indexing but lacks a robust query API and can be complex to use due to its callback-based nature.
 
-<center>
-        <img src="../files/icons/angular.svg" alt="Angular IndexedDB" width="120" />
-</center>
+<p align="center"><img src="../files/icons/angular.svg" alt="Angular IndexedDB" width="120" />&nbsp;&nbsp;&nbsp;<img src="../files/icons/indexeddb.svg" alt="IndexedDB Angular" width="105" /></p>
 
 ## Why Use IndexedDB in Angular
 
@@ -48,17 +48,15 @@ Despite the advantages, directly working with IndexedDB has several drawbacks:
 
 - **Cross-Tab Synchronization**: Handling concurrent data changes across multiple browser tabs is difficult in IndexedDB. RxDB has built-in multi-tab support that keeps all tabs in sync.
 
-- **Advanced Features Missing**: IndexedDB lacks built-in support for encryption, compression, or other advanced data management features.
+- **Advanced Features Missing**: IndexedDB lacks built-in support for [encryption](../encryption.md), compression, or other advanced data management features.
 
 - **Browser-Only**: IndexedDB works in the browser but not in environments like [React Native](../react-native-database.md) or [Electron](../electron-database.md). RxDB offers storage adapters to seamlessly reuse the same code on different platforms.
 
-<center>
-    <a href="https://rxdb.info/">
-        <img src="../files/logo/rxdb_javascript_database.svg" alt="JavaScript Database" width="220" />
-    </a>
-</center>
+<RxdbLogo alt="JavaScript Database" />
 
 ## Set Up RxDB in Angular
+
+<Steps>
 
 ### Installing RxDB
 
@@ -77,7 +75,9 @@ RxDB creates RxJS observables outside of Angular's zone, meaning Angular won't a
 /**
  * IMPORTANT: RxDB creates rxjs observables outside of Angular's zone
  * So you have to import the rxjs patch to ensure change detection works correctly.
- * @link https://www.bennadel.com/blog/3448-binding-rxjs-observable-sources-outside-of-the-ngzone-in-angular-6-0-2.htm
+ * @link https://www.bennadel.com/blog/
+ * 3448-binding-rxjs-observable-sources-
+ * outside-of-the-ngzone-in-angular-6-0-2.htm
  */
 import 'zone.js/plugins/zone-patch-rxjs';
 ```
@@ -90,10 +90,10 @@ RxDB supports multiple storage options. The free and simple approach is using th
 import { createRxDatabase } from 'rxdb/plugins/core';
 
 // Define your schema
-const heroSchema = {
-  title: 'hero schema',
+const todoSchema = {
+  title: 'todo schema',
   version: 0,
-  description: 'Describes a hero in your app',
+  description: 'Describes a todo in your app',
   primaryKey: 'id',
   type: 'object',
   properties: {
@@ -104,11 +104,24 @@ const heroSchema = {
     name: {
       type: 'string'
     },
-    power: {
-      type: 'string'
+    done: {
+      type: 'boolean',
+      default: false
+    },
+    dueAt: {
+      type: 'string',
+      format: 'date-time',
+      maxLength: 30
+    },
+    priority: {
+      type: 'integer',
+      minimum: 0,
+      maximum: 10,
+      multipleOf: 1
     }
   },
-  required: ['id', 'name']
+  required: ['id', 'name', 'done', 'dueAt', 'priority'],
+  indexes: ['dueAt']
 };
 ```
 
@@ -121,14 +134,14 @@ import { getRxStorageLocalstorage } from 'rxdb/plugins/storage-localstorage';
 export async function initDB() {
   // Create a database
   const db = await createRxDatabase({
-    name: 'heroesdb', // the name of the database
+    name: 'mydatabase', // the name of the database
     storage: getRxStorageLocalstorage()
   });
 
   // Add collections
   await db.addCollections({
-    heroes: {
-      schema: heroSchema
+    todos: {
+      schema: todoSchema
     }
   });
 
@@ -143,14 +156,14 @@ import { getRxStorageIndexedDB } from 'rxdb-premium/plugins/storage-indexeddb';
 export async function initDB() {
   // Create a database
   const db = await createRxDatabase({
-    name: 'heroesdb', // the name of the database
+    name: 'mydatabase', // the name of the database
     storage: getRxStorageIndexedDB()
   });
 
   // Add collections
   await db.addCollections({
-    heroes: {
-      schema: heroSchema
+    todos: {
+      schema: todoSchema
     }
   });
 
@@ -168,34 +181,52 @@ Once your database is initialized, you can perform all CRUD operations:
 
 ```ts
 // insert
-await db.heroes.insert({ name: 'Iron Man', power: 'Genius-level intellect' });
+await db.todos.insert({
+  id: 'todo1',
+  name: 'Buy groceries',
+  done: false,
+  dueAt: '2026-03-01T10:00:00.000Z',
+  priority: 2
+});
 
 // bulk insert
-await db.heroes.bulkInsert([
-  { name: 'Thor', power: 'God of Thunder' },
-  { name: 'Hulk', power: 'Superhuman Strength' }
+await db.todos.bulkInsert([
+  {
+    id: 'todo2',
+    name: 'Write report',
+    done: false,
+    dueAt: '2026-03-02T09:00:00.000Z',
+    priority: 8
+  },
+  {
+    id: 'todo3',
+    name: 'Call the dentist',
+    done: true,
+    dueAt: '2026-02-20T14:00:00.000Z',
+    priority: 5
+  }
 ]);
 
 // find and findOne
-const heroes = await db.heroes.find().exec();
-const ironMan = await db.heroes.findOne({ selector: { name: 'Iron Man' } }).exec();
+const todos = await db.todos.find().exec();
+const report = await db.todos.findOne({ selector: { name: 'Write report' } }).exec();
 
 // update
-const doc = await db.heroes.findOne({ selector: { name: 'Hulk' } }).exec();
-await doc.update({ $set: { power: 'Unlimited Strength' } });
+const reportDoc = await db.todos.findOne('todo2').exec();
+await reportDoc.patch({ done: true });
 
 // delete
-const doc = await db.heroes.findOne({ selector: { name: 'Thor' } }).exec();
-await doc.remove();
+const dentistDoc = await db.todos.findOne('todo3').exec();
+await dentistDoc.remove();
 ```
+
+</Steps>
 
 ## Reactive Queries and Live Updates
 
 A key benefit of RxDB is reactivity. You can subscribe to changes and have your UI automatically reflect updates in [real time](./realtime-database.md) even across browser tabs.
 
-<p align="center">
-  <img src="../files/animations/realtime.gif" alt="realtime ui updates" width="700" />
-</p>
+<CenteredImage src="../files/animations/realtime.gif" alt="realtime ui updates" width={700} height={257} />
 
 ### With RxJS Observables and Async Pipes
 
@@ -203,31 +234,33 @@ In Angular, you can display this data with the `AsyncPipe`:
 
 ```ts
 constructor(private dbService: DatabaseService) {
-  this.heroes$ = this.dbService.db.heroes.find({
+  this.todos$ = this.dbService.db.todos.find({
     selector: {},
-    sort: [{ name: 'asc' }]
+    sort: [{ dueAt: 'asc' }]
   }).$;
 }
 ```
 
 ```html
 <ul>
-  <li *ngFor="let hero of heroes$ | async">
-    {{ hero.name }}
+  <li *ngFor="let todo of todos$ | async">
+    {{ todo.name }}
   </li>
 </ul>
 ```
 
 ### With Angular Signals
 
-Angular Signals are a newer approach for reactivity. RxDB supports them via a [custom reactivity](../reactivity.md) factory. You can convert RxJS Observables to Signals using Angular's `toSignal`:
+Angular Signals are a newer approach for reactivity. RxDB supports them via a [custom reactivity](../reactivity.md) factory, which is described step by step in the guide on [using RxDB with Angular](../angular.md). You can convert RxJS Observables to Signals using Angular's `toSignal`:
 
 ```ts
 import { RxReactivityFactory } from 'rxdb/plugins/core';
 import { Signal, untracked, Injector } from '@angular/core';
 import { toSignal } from '@angular/core/rxjs-interop';
 
-export function createReactivityFactory(injector: Injector): RxReactivityFactory<Signal<any>> {
+export function createReactivityFactory(
+  injector: Injector
+): RxReactivityFactory<Signal<any>> {
   return {
     fromObservable(observable$, initialValue) {
       return untracked(() =>
@@ -259,13 +292,13 @@ const database = await createRxDatabase({
 Use the double-dollar sign (`$$`) to get a `Signal` instead of an `Observable`:
 
 ```ts
-const heroesSignal = database.heroes.find().$$;
+const todosSignal = database.todos.find().$$;
 ```
 
 ```html
 <ul>
-  <li *ngFor="let hero of heroesSignal()">
-    {{ hero.name }}
+  <li *ngFor="let todo of todosSignal()">
+    {{ todo.name }}
   </li>
 </ul>
 ```
@@ -278,13 +311,13 @@ A comprehensive example of RxDB in an Angular application is available in the [R
 
 Beyond simple CRUD and local data storage, RxDB supports:
 
-- **Replication**: Sync your local data with a remote database. Learn more at [RxDB Replication](https://rxdb.info/replication.html).
+- **[Replication](../replication.md)**: Sync your local data with a remote database. Learn more at [RxDB Replication](https://rxdb.info/replication.html).
 
 - **Data Migration on Schema Changes**: RxDB supports automatic or manual schema migrations to manage backward-compatibility and evolve your data structure. See [RxDB Migration](https://rxdb.info/migration-schema.html).
 
 - **Encryption**: Easily encrypt sensitive data at rest. See [RxDB Encryption](https://rxdb.info/encryption.html).
 
-- **Compression**: Reduce storage and bandwidth usage using key compression. Learn more at [RxDB Key Compression](https://rxdb.info/key-compression.html).
+- **Compression**: Reduce storage and bandwidth usage using [key compression](../key-compression.md). Learn more at [RxDB Key Compression](https://rxdb.info/key-compression.html).
 
 ## Limitations of IndexedDB
 
@@ -298,7 +331,7 @@ While IndexedDB works well for many use cases, it does have a few constraints:
 
 Depending on your needs, you might explore:
 
-- **Origin Private File System (OPFS)**: A newer browser storage mechanism that can offer better performance. RxDB supports [OPFS storage](../rx-storage-opfs.md).
+- **Origin Private File System (OPFS)**: A newer [browser storage](./browser-storage.md) mechanism that can offer better performance. RxDB supports [OPFS storage](../rx-storage-opfs.md).
 
 - **SQLite**: When building a mobile or hybrid app (e.g., with [Capacitor](../capacitor-database.md) or [Ionic](./ionic-database.md)), you can use SQLite locally. See [RxDB with SQLite](../rx-storage-sqlite.md).
 
@@ -309,11 +342,18 @@ Here is a [performance overview](../rx-storage-performance.md) of the various br
 
 ## FAQ
 
-<details>
-<summary>How do I properly use IndexedDB in an Angular application?</summary>
+<Faq>
+<FaqItem question="Should I use IndexedDB or SQLite in an Angular app?">
+
+In the browser, IndexedDB is built in and needs no download, while SQLite has to be loaded as a WebAssembly file of [about 938.9 kB](https://sqlite.org/download.html). In a Capacitor or Ionic app, native SQLite is the better storage. With RxDB the choice is a configuration option: the same Angular code runs on the [IndexedDB storage](../rx-storage-indexeddb.md) in the browser and on the [SQLite storage](../rx-storage-sqlite.md) in a hybrid app. The [Angular database](./angular-database.md#angular-vs-sqlite) page compares Angular with SQLite in detail.
+
+</FaqItem>
+<FaqItem question="How do I properly use IndexedDB in an Angular application?">
 
 You should avoid interacting with the raw IndexedDB callback API inside Angular components. Instead, you wrap IndexedDB in a reactive abstraction like **[RxDB](https://rxdb.info)**. RxDB seamlessly translates IndexedDB data changes into standard RxJS Observables. By configuring a custom reactivity factory with `toSignal` from `@angular/core/rxjs-interop`, you can extract pure Angular Signals straight from local IndexedDB queries, guaranteeing extremely fast and fully reactive UI renders.
-</details>
+
+</FaqItem>
+</Faq>
 
 ## Follow Up
 

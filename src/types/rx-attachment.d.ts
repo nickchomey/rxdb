@@ -16,6 +16,14 @@ export type RxAttachmentCreator = {
     data: Blob;
 };
 
+/**
+ * Document data for insert and upsert calls
+ * with optional inline attachments.
+ */
+export type WithInlineAttachments<RxDocType> = RxDocType | (RxDocType & {
+    _attachments?: RxAttachmentCreator[];
+});
+
 export type RxAttachmentCreatorBase64 = {
     id: string;
     /**
@@ -37,7 +45,6 @@ export declare class RxAttachment<RxDocumentType, OrmMethods = {}, Reactivity = 
     readonly type: string;
     readonly length: number;
     readonly digest: string;
-    readonly rev: string;
 
     remove(): Promise<void>;
     getData(): Promise<Blob>;

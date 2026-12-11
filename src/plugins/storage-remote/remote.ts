@@ -1,5 +1,6 @@
 import { filter, Subscription } from 'rxjs';
 import type {
+    BulkWriteRow,
     RxStorageInstance,
     RxStorageInstanceCreationParams
 } from '../../types/index.d.ts';
@@ -8,7 +9,11 @@ import {
     ensureNotFalsy,
     RXDB_VERSION
 } from '../../plugins/utils/index.ts';
-import { createAnswer, createErrorAnswer } from './storage-remote-helpers.ts';
+import {
+    createAnswer,
+    createErrorAnswer,
+    getAttachmentDigests
+} from './storage-remote-helpers.ts';
 import type {
     MessageFromRemote,
     MessageToRemote,
@@ -29,6 +34,11 @@ export function exposeRxStorageRemote(settings: RxStorageRemoteExposeSettings): 
         storageInstancePromise: Promise<RxStorageInstance<any, any, any>>;
         connectionIds: Set<string>;
         params: RxStorageInstanceCreationParams<any, any>;
+        /**
+         * Set while the close() or remove() call
+         * of the last connection is running.
+         */
+        closing?: Promise<void>;
     };
     const instanceByFullName: Map<string, InstanceState> = new Map();
 
@@ -75,7 +85,9 @@ export function exposeRxStorageRemote(settings: RxStorageRemoteExposeSettings): 
                     existingSchema: storageInstance.schema
                 }));
             }
-            return Promise.resolve(storageInstance);
+            return Promise.resolve(Object.assign({}, storageInstance, {
+                bulkWrite: ensureNotFalsy(storageInstance.bulkWriteUnchanged)
+            }));
         } else {
             throw new Error('no base given');
         }
@@ -120,6 +132,14 @@ export function exposeRxStorageRemote(settings: RxStorageRemoteExposeSettings): 
             params.schema.version
         ].join('|');
         let state = instanceByFullName.get(fullName);
+        /**
+         * An instance that is being closed must not be handed out.
+         * Wait until it is closed and removed, so that a new one is created.
+         */
+        while (state && state.closing) {
+            await state.closing;
+            state = instanceByFullName.get(fullName);
+        }
         if (!state) {
             try {
                 state = {
@@ -133,14 +153,6 @@ export function exposeRxStorageRemote(settings: RxStorageRemoteExposeSettings): 
                     params
                 };
                 instanceByFullName.set(fullName, state);
-
-                /**
-                 * Must await the creation here
-                 * so that in case of an error,
-                 * it knows about the error message and can send
-                 * that back to the main process. 
-                 */
-                await state.storageInstancePromise;
             } catch (err: any) {
                 settings.send(createErrorAnswer(msg, err));
                 return;
@@ -155,7 +167,24 @@ export function exposeRxStorageRemote(settings: RxStorageRemoteExposeSettings): 
         state.connectionIds.add(msg.connectionId);
         const subs: Subscription[] = [];
 
-        const storageInstance = await state.storageInstancePromise;
+        /**
+         * Must await the creation inside of a try-catch
+         * so that in case of an error,
+         * it knows about the error message and can send
+         * that back to the main process.
+         * A failed state is removed so that the next
+         * create-call starts a new creation.
+         */
+        let storageInstance: RxStorageInstance<any, any, any>;
+        try {
+            storageInstance = await state.storageInstancePromise;
+        } catch (err: any) {
+            if (instanceByFullName.get(fullName) === state) {
+                instanceByFullName.delete(fullName);
+            }
+            settings.send(createErrorAnswer(msg, err));
+            return;
+        }
         /**
          * Automatically subscribe to the changeStream()
          * because we always need them.
@@ -177,11 +206,16 @@ export function exposeRxStorageRemote(settings: RxStorageRemoteExposeSettings): 
         );
 
         let connectionClosed = false;
+        let onCloseOwner: { onClose: (() => any)[]; } | undefined;
+        const onCloseHandler = () => closeThisConnectionOnInstanceClose();
         function closeThisConnection() {
             if (connectionClosed) {
                 return;
             }
             connectionClosed = true;
+            if (onCloseOwner) {
+                onCloseOwner.onClose = onCloseOwner.onClose.filter(fn => fn !== onCloseHandler);
+            }
             subs.forEach(sub => sub.unsubscribe());
             ensureNotFalsy(state).connectionIds.delete(connectionId);
             instanceByFullName.delete(fullName);
@@ -190,15 +224,38 @@ export function exposeRxStorageRemote(settings: RxStorageRemoteExposeSettings): 
              */
         }
 
-        // also close the connection when the collection gets closed
+        /**
+         * Also close the connection when the collection gets closed.
+         * The client is not notified about that, so its later requests
+         * must still be answered. Otherwise the calls on the client
+         * would never settle.
+         */
+        function closeThisConnectionOnInstanceClose() {
+            if (connectionClosed) {
+                return;
+            }
+            closeThisConnection();
+            const closedSub = settings.messages$.pipe(
+                filter((subMsg: MessageToRemote) => subMsg.connectionId === connectionId)
+            ).subscribe((message: MessageToRemote) => {
+                if (message.method === 'close') {
+                    closedSub.unsubscribe();
+                    settings.send(createAnswer(message, null));
+                } else {
+                    settings.send(createErrorAnswer(message, newRxError('RM2', {
+                        collection: collectionName,
+                        args: {
+                            method: message.method
+                        }
+                    })));
+                }
+            });
+        }
         if ((settings as RxStorageRemoteExposeSettingsRxDatabase).database) {
             const database = (settings as RxStorageRemoteExposeSettingsRxDatabase).database;
             const collection = database.collections[collectionName];
-            if (collection) {
-                collection.onClose.push(() => closeThisConnection());
-            } else {
-                database.onClose.push(() => closeThisConnection());
-            }
+            onCloseOwner = collection ? collection : database;
+            onCloseOwner.onClose.push(onCloseHandler);
         }
 
         subs.push(
@@ -216,6 +273,7 @@ export function exposeRxStorageRemote(settings: RxStorageRemoteExposeSettings): 
                     return;
                 }
                 let result;
+                let closingDone: (() => void) | undefined;
                 try {
                     if (
                         message.method === 'close' &&
@@ -227,6 +285,7 @@ export function exposeRxStorageRemote(settings: RxStorageRemoteExposeSettings): 
                          * In that case we only close the instance
                          * when the RxDatabase gets closed.
                          */
+                        closeThisConnection();
                         settings.send(createAnswer(message, null));
                         return;
                     }
@@ -245,12 +304,34 @@ export function exposeRxStorageRemote(settings: RxStorageRemoteExposeSettings): 
                         return;
                     }
 
+                    if (
+                        message.method === 'close' ||
+                        message.method === 'remove'
+                    ) {
+                        ensureNotFalsy(state).closing = new Promise<void>(res => closingDone = res);
+                    }
+
                     if (message.method === 'getChangedDocumentsSince' && !storageInstance.getChangedDocumentsSince) {
                         result = await getChangedDocumentsSince(
                             storageInstance,
                             message.params[0],
                             message.params[1]
                         );
+                    } else if (message.method === 'bulkWrite') {
+                        const rows: BulkWriteRow<any>[] = message.params[0];
+                        const digestsBefore = rows.map(row => getAttachmentDigests(row));
+                        result = await storageInstance.bulkWrite(rows, message.params[1]);
+                        const changedAttachmentDigests: [number, string, string][] = [];
+                        rows.forEach((row, rowIndex) => {
+                            Object.entries(getAttachmentDigests(row)).forEach(([attachmentId, digest]) => {
+                                if (digestsBefore[rowIndex][attachmentId] !== digest) {
+                                    changedAttachmentDigests.push([rowIndex, attachmentId, digest]);
+                                }
+                            });
+                        });
+                        if (changedAttachmentDigests.length > 0) {
+                            result = Object.assign({}, result, { changedAttachmentDigests });
+                        }
                     } else {
                         result = await (storageInstance as any)[message.method](
                             message.params[0],
@@ -271,6 +352,11 @@ export function exposeRxStorageRemote(settings: RxStorageRemoteExposeSettings): 
                         settings.send(createErrorAnswer(message, err));
                     } catch (innerErr) {
                         // Connection might have been closed, ignore send errors
+                    }
+                } finally {
+                    if (closingDone) {
+                        ensureNotFalsy(state).closing = undefined;
+                        closingDone();
                     }
                 }
             })

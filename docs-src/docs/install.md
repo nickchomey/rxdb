@@ -5,6 +5,8 @@ description: Learn how to install RxDB via npm, configure polyfills, and fix glo
 image: /headers/install.jpg
 ---
 
+import {InstallTabs} from '@site/src/components/install-tabs';
+import {Tabs} from '@site/src/components/tabs';
 
 # Install RxDB
 
@@ -12,24 +14,87 @@ image: /headers/install.jpg
 
 To install the latest release of `rxdb` and its dependencies and save it to your `package.json`, run:
 
-`npm i rxdb --save`
+<InstallTabs packageName="rxdb" />
 
 ## peer-dependency
 
 You also need to install the peer-dependency `rxjs` if you have not installed it before.
 
-`npm i rxjs --save`
+<InstallTabs packageName="rxjs" />
+
+## Use the ES2015 build of RxJS
+
+RxJS 7 ships an ES5 build and an ES2015 build. The ES2015 build is only resolved when your bundler sets the `es2015` export condition. Vite, webpack, Rollup and esbuild do not set it by default, so they bundle the ES5 build together with the `tslib` helpers. In an RxDB app built with Vite, adding the condition reduces the bundle by about `6.6 KB` minified (`1.6 KB` gzipped). The Angular CLI already sets the condition, so Angular projects need no change.
+
+<Tabs>
+
+### Vite
+
+Vite 6 or newer:
+
+```ts
+// vite.config.ts
+import { defineConfig, defaultClientConditions } from 'vite';
+
+export default defineConfig({
+    resolve: {
+        conditions: ['es2015', ...defaultClientConditions]
+    }
+});
+```
+
+### webpack
+
+webpack 5 or newer, `'...'` keeps the default conditions:
+
+```js
+// webpack.config.js
+module.exports = {
+    resolve: {
+        conditionNames: ['es2015', '...']
+    }
+};
+```
+
+### Rollup
+
+With `@rollup/plugin-node-resolve`:
+
+```js
+// rollup.config.mjs
+import { nodeResolve } from '@rollup/plugin-node-resolve';
+
+export default {
+    plugins: [
+        nodeResolve({ browser: true, exportConditions: ['es2015'] })
+    ]
+};
+```
+
+### esbuild
+
+Setting `conditions` replaces the default `module` condition, so add it again:
+
+```js
+await esbuild.build({
+    conditions: ['es2015', 'module']
+});
+```
+
+</Tabs>
 
 ## polyfills
 
-RxDB is coded with ES8 and transpiled to ES5. This means you have to install [polyfills](https://developer.mozilla.org/en-US/docs/Glossary/Polyfill) to support older browsers. For example you can use the babel-polyfills with:
+RxDB is coded with ES8 and transpiled to ES5. This means you have to install [polyfills](https://developer.mozilla.org/en-US/docs/Glossary/Polyfill) to support older browsers. For example you can use [core-js](https://github.com/zloirock/core-js) with:
 
-`npm i @babel/polyfill --save`
+```bash
+npm i core-js --save
+```
 
 If you need polyfills, you have to import them in your code.
 
 ```typescript
-import '@babel/polyfill';
+import 'core-js/stable';
 ```
 
 ## Polyfill the `global` variable
@@ -72,4 +137,91 @@ import {
   createRxDatabase,       // ./rx-database.md
   /* ... */
 } from 'rxdb';
+```
+
+## Import Reference
+
+RxDB has three kinds of import paths:
+
+- `rxdb` (or `rxdb/plugins/core`): the core functions and all TypeScript types.
+- `rxdb/plugins/<name>`: the open-source plugins.
+- `rxdb-premium/plugins/<name>`: the [premium plugins <PremiumIcon />](/premium/).
+
+### Core Functions
+
+```ts
+import {
+    createRxDatabase,
+    addRxPlugin,
+    removeRxDatabase,
+    isRxDatabase,
+    isRxCollection,
+    isRxDocument,
+    isRxQuery,
+    toTypedRxJsonSchema
+} from 'rxdb';
+```
+
+### TypeScript Types
+
+All types are exported from `rxdb`. Use `import type` so that they do not end up in your bundle.
+
+```ts
+import type {
+    RxDatabase,
+    RxCollection,
+    RxDocument,
+    RxQuery,
+    RxJsonSchema,
+    RxStorage,
+    RxConflictHandler,
+    ExtractDocumentTypeFromTypedRxJsonSchema,
+    ReplicationPullHandler,
+    ReplicationPushHandler
+} from 'rxdb';
+```
+
+How to combine these types is shown in the [TypeScript tutorial](./tutorials/typescript.md).
+
+### Storages
+
+| Storage | Import |
+| --- | --- |
+| [Memory](./rx-storage-memory.md) | `import { getRxStorageMemory } from 'rxdb/plugins/storage-memory';` |
+| [LocalStorage](./rx-storage-localstorage.md) | `import { getRxStorageLocalstorage } from 'rxdb/plugins/storage-localstorage';` |
+| [Dexie.js](./rx-storage-dexie.md) | `import { getRxStorageDexie } from 'rxdb/plugins/storage-dexie';` |
+| [SQLite Trial](./rx-storage-sqlite.md) | `import { getRxStorageSQLiteTrial } from 'rxdb/plugins/storage-sqlite';` |
+| [MongoDB](./rx-storage-mongodb.md) | `import { getRxStorageMongoDB } from 'rxdb/plugins/storage-mongodb';` |
+| [DenoKV](./rx-storage-denokv.md) (deprecated) | `import { getRxStorageDenoKV } from 'rxdb/plugins/storage-denokv';` |
+| [FoundationDB](./rx-storage-foundationdb.md) | `import { getRxStorageFoundationDB } from 'rxdb/plugins/storage-foundationdb';` |
+| [Remote](./rx-storage-remote.md) | `import { getRxStorageRemote } from 'rxdb/plugins/storage-remote';` |
+| [Electron IpcRenderer](./electron.md) | `import { getRxStorageIpcRenderer } from 'rxdb/plugins/electron';` |
+| [IndexedDB <PremiumIcon />](./rx-storage-indexeddb.md) | `import { getRxStorageIndexedDB } from 'rxdb-premium/plugins/storage-indexeddb';` |
+| [OPFS <PremiumIcon />](./rx-storage-opfs.md) | `import { getRxStorageOPFS, getRxStorageOPFSMainThread } from 'rxdb-premium/plugins/storage-opfs';` |
+| [SQLite <PremiumIcon />](./rx-storage-sqlite.md) | `import { getRxStorageSQLite } from 'rxdb-premium/plugins/storage-sqlite';` |
+| [Expo Filesystem <PremiumIcon />](./rx-storage-filesystem-expo.md) | `import { getRxStorageExpoAsync } from 'rxdb-premium/plugins/storage-filesystem-expo';` |
+| [Node.js Filesystem <PremiumIcon />](./rx-storage-filesystem-node.md) | `import { getRxStorageFilesystemNode } from 'rxdb-premium/plugins/storage-filesystem-node';` |
+| [Worker <PremiumIcon />](./rx-storage-worker.md) | `import { getRxStorageWorker } from 'rxdb-premium/plugins/storage-worker';` |
+| [SharedWorker <PremiumIcon />](./rx-storage-shared-worker.md) | `import { getRxStorageSharedWorker } from 'rxdb-premium/plugins/storage-worker';` |
+| [Sharding <PremiumIcon />](./rx-storage-sharding.md) | `import { getRxStorageSharding } from 'rxdb-premium/plugins/storage-sharding';` |
+
+For unit tests, use the [Memory RxStorage](./rx-storage-memory.md). It needs no setup and all data is gone when the process ends. When your tests need a fresh database per test, give each database a random name with `randomToken()` from `rxdb`. More testing patterns are on the [testing page](./testing.md).
+
+### Common Plugins
+
+```ts
+import { RxDBDevModePlugin } from 'rxdb/plugins/dev-mode';
+import { wrappedValidateAjvStorage } from 'rxdb/plugins/validate-ajv';
+import { RxDBMigrationSchemaPlugin } from 'rxdb/plugins/migration-schema';
+import { RxDBLocalDocumentsPlugin } from 'rxdb/plugins/local-documents';
+import { RxDBLeaderElectionPlugin } from 'rxdb/plugins/leader-election';
+import { RxDBAttachmentsPlugin } from 'rxdb/plugins/attachments';
+import { RxDBQueryBuilderPlugin } from 'rxdb/plugins/query-builder';
+import { RxDBUpdatePlugin } from 'rxdb/plugins/update';
+import { RxDBCleanupPlugin } from 'rxdb/plugins/cleanup';
+import { wrappedKeyCompressionStorage } from 'rxdb/plugins/key-compression';
+import {
+    wrappedKeyEncryptionCryptoJsStorage
+} from 'rxdb/plugins/encryption-crypto-js';
+import { replicateRxCollection, RxReplicationState } from 'rxdb/plugins/replication';
 ```

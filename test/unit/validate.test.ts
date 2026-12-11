@@ -5,7 +5,7 @@ import {
     deepEqual
 } from 'async-test-util';
 
-import config, { describeParallel } from './config.ts';
+import config from './config.ts';
 import {
     schemaObjects,
     schemas,
@@ -62,7 +62,7 @@ const validationImplementations: {
 
 
 validationImplementations.forEach(
-    validationImplementation => describeParallel('validate.test.js (' + validationImplementation.key + ') ', () => {
+    validationImplementation => describe('validate.test.js (' + validationImplementation.key + ') ', () => {
         const testContext = 'validate' + validationImplementation.key;
         async function assertBulkWriteNoError<RxDocType>(
             instance: RxStorageInstance<RxDocType, any, any>,
@@ -98,7 +98,11 @@ validationImplementations.forEach(
         let storage: RxStorage<any, any>;
         describe('init', () => {
             it('create storage', () => {
-                const innerStorage: RxStorage<any, any> = config.storage.getStorage();
+                /**
+                 * Use the storage without the validation wrapper of the test config
+                 * so that only the tested validation implementation is used.
+                 */
+                const innerStorage: RxStorage<any, any> = config.storage.getPerformanceStorage().storage;
                 storage = validationImplementation.implementation({
                     storage: innerStorage
                 });
@@ -704,6 +708,116 @@ validationImplementations.forEach(
             });
         });
         describe('issues', () => {
+            it('should accept decimal values that are a multiple of a decimal multipleOf', async () => {
+                const db = await createRxDatabase({
+                    name: randomToken(10),
+                    storage
+                });
+                const collections = await db.addCollections({
+                    products: {
+                        schema: {
+                            version: 0,
+                            primaryKey: 'id',
+                            type: 'object',
+                            properties: {
+                                id: {
+                                    type: 'string',
+                                    maxLength: 100
+                                },
+                                price: {
+                                    type: 'number',
+                                    minimum: 0,
+                                    maximum: 100000,
+                                    multipleOf: 0.01
+                                }
+                            },
+                            required: ['id', 'price'],
+                            indexes: ['price']
+                        }
+                    }
+                });
+                const validPrices = [19.99, 0.07, 1.15, 4.35, 33.33, 0.5, 99.99, 12345.67];
+                for (const price of validPrices) {
+                    await collections.products.insert({
+                        id: 'product-' + price,
+                        price
+                    });
+                }
+                const docs = await collections.products.find({ sort: [{ price: 'asc' }] }).exec();
+                assert.deepStrictEqual(
+                    docs.map(d => d.price),
+                    validPrices.slice(0).sort((a, b) => a - b)
+                );
+
+                await assertThrows(
+                    () => collections.products.insert({
+                        id: 'invalid-price',
+                        price: 1.005
+                    }),
+                    'RxError',
+                    'VD2'
+                );
+                await db.close();
+            });
+            it('should accept documents without an optional field that has the name of an Object.prototype member', async () => {
+                const db = await createRxDatabase({
+                    name: randomToken(10),
+                    storage
+                });
+                const collections = await db.addCollections({
+                    drivers: {
+                        schema: {
+                            version: 0,
+                            primaryKey: 'id',
+                            type: 'object',
+                            properties: {
+                                id: {
+                                    type: 'string',
+                                    maxLength: 100
+                                },
+                                constructor: {
+                                    type: 'string'
+                                },
+                                stats: {
+                                    type: 'object',
+                                    properties: {
+                                        valueOf: {
+                                            type: 'number'
+                                        }
+                                    }
+                                }
+                            },
+                            required: ['id']
+                        }
+                    }
+                });
+                await collections.drivers.insert({
+                    id: 'without',
+                    stats: {}
+                });
+                await collections.drivers.insert({
+                    id: 'with',
+                    constructor: 'ferrari',
+                    stats: {
+                        valueOf: 1
+                    }
+                });
+                const docs = await collections.drivers.find({ sort: [{ id: 'asc' }] }).exec();
+                assert.deepStrictEqual(
+                    docs.map(d => d.primary),
+                    ['with', 'without']
+                );
+
+                await assertThrows(
+                    () => collections.drivers.insert({
+                        id: 'invalid',
+                        constructor: 1
+                    } as any),
+                    'RxError',
+                    'VD2'
+                );
+                await db.close();
+            });
             /**
              * date-time is used by most users and also in the quickstart guide
              * and docs, so it must be supported by default.
@@ -889,7 +1003,7 @@ validationImplementations.forEach(
                 const name = randomToken(10);
                 const db = await createRxDatabase({
                     name,
-                    storage: config.storage.getStorage(),
+                    storage,
                     eventReduce: true,
                     ignoreDuplicate: true
                 });
@@ -937,7 +1051,7 @@ validationImplementations.forEach(
 
 
 
-describeParallel('validate.test.js (custom formats) ', () => {
+describe('validate.test.js (custom formats) ', () => {
     const schemaWithEmail = clone(schemas.human);
     schemaWithEmail.properties.email = {
         type: 'string',

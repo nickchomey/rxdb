@@ -1,29 +1,35 @@
 ---
-title: CRDT - Conflict-free replicated data type Database
+title: CRDT - Conflict-free Replicated Data Types in RxDB
 slug: crdt.html
-description: Learn how RxDB's CRDT Plugin resolves document conflicts automatically in distributed systems, ensuring seamless merges and consistent data.
+description: A CRDT (conflict-free replicated data type) is a data structure that several devices can change independently and merge without conflicts. Learn how the RxDB CRDT plugin stores CRDT operations in documents.
 image: /headers/crdt.jpg
 ---
 
+import {Faq, FaqItem} from '@site/src/components/faq';
+import {CenteredImage} from '@site/src/components/centered-image';
+import {DocsAnimation} from '@site/src/components/docs-animation';
+import {CrdtMerge} from '@site/src/components/animations/crdt-merge';
 
 # RxDB CRDT Plugin
+
+A **CRDT** (conflict-free replicated data type) is a data structure that can be changed on several devices independently, also while they are offline, and that can be merged afterwards into the same state on all devices without a conflict that someone has to resolve. The RxDB CRDT plugin brings this to the documents of an [RxDB](./) database.
 
 Whenever there are multiple instances in a distributed system, data writes can cause conflicts. Two different clients could do a write to the same document at the same time or while they are both offline. When the clients replicate the document state with the server, a conflict emerges that must be resolved by the system.
 
 In [RxDB](./), conflicts are normally resolved by setting a `conflictHandler` when creating a collection. The conflict handler is a JavaScript function that gets the two conflicting states of the same document and it will return the resolved document state.
-The [default conflict handler](./replication.md#conflict-handling) will always drop the fork state and use the master state to ensure that clients that have been offline for a long time, do not overwrite other clients changes when they go online again.
+The [default conflict handler](./transactions-conflicts-revisions.md#replication-conflicts) will always drop the fork state and use the master state to ensure that clients that have been offline for a long time, do not overwrite other clients changes when they go online again.
 
-<p align="center">
-  <img src="./files/document-replication-conflict.svg" alt="document replication conflict" width="250" />
-</p>
+<CenteredImage src="./files/document-replication-conflict.svg" alt="document replication conflict" width={250} height={190} />
 
 
 With CRDTs (short for [Conflict-free replicated data type](https://en.wikipedia.org/wiki/Conflict-free_replicated_data_type)), all document 
 writes are represented as CRDT operations in plain JSON. The CRDT operations are stored together with the document and each time a conflict arises, the CRDT conflict handler will automatically merge the operations in a deterministic way. Using CRDTs is an easy way to "magically" handle all conflict problems in your application by storing the deltas of writes together with the document data.
 
-<p align="center">
-  <img src="./files/crdt-conflict-free-replicated-data-type.svg" alt="CRDT Conflict-free replicated data type" width="300" />
-</p>
+<CenteredImage src="./files/crdt-conflict-free-replicated-data-type.svg" alt="CRDT Conflict-free replicated data type" width={300} height={227} />
+
+<DocsAnimation subtitle="Concurrent increments merged without a conflict">
+<CrdtMerge />
+</DocsAnimation>
 
 ## RxDB CRDT operations
 
@@ -34,13 +40,13 @@ A CRDT operator example:
 
 ```js
 const myCRDTOperation = {
-    // increment the points field by +1
+    // increment the priority field by +1
     $inc: {
-        points: 1
+        priority: 1
     },
-    // set the modified field to true
+    // set the done field to true
     $set: {
-        modified: true
+        done: true
     }
 };
 ```
@@ -58,7 +64,10 @@ The following operators can be used at this point in time:
 - `$push`
 - `$addToSet`
 - `$pop`
+- `$pull`
 - `$pullAll`
+- `$mul`
+- `$bit`
 - `$rename`
 
 For the exact definition on how each operator behaves, check out the [MongoDB documentation on update operators](https://www.mongodb.com/docs/manual/reference/operator/update/).
@@ -89,12 +98,12 @@ addRxPlugin(RxDBcrdtPlugin);
 import { createRxDatabase } from 'rxdb';
 import { getRxStorageLocalstorage } from 'rxdb/plugins/storage-localstorage';
 const myDatabase = await createRxDatabase({
-  name: 'heroesdb',
+  name: 'mydatabase',
   storage: getRxStorageLocalstorage()
 });
 
 // create a schema with the CRDT options
-const mySchema = {
+const todoSchema = {
     version: 0,
     primaryKey: 'id',
     type: 'object',
@@ -103,34 +112,42 @@ const mySchema = {
             type: 'string',
             maxLength: 100
         },
-        points: {
-            type: 'number',
-            maximum: 100,
-            minimum: 0
+        name: {
+            type: 'string'
+        },
+        priority: {
+            type: 'integer',
+            minimum: 0,
+            maximum: 10,
+            multipleOf: 1
         },
         crdts: getCRDTSchemaPart() // use this field to store the CRDT operations
     },
-    required: ['id', 'points'],
+    required: ['id', 'name', 'priority'],
     crdt: { // CRDT options
         field: 'crdts'
     }
 }
 
 // add a collection
-await db.addCollections({
-    users: {
-        schema: mySchema
+await myDatabase.addCollections({
+    todos: {
+        schema: todoSchema
     }
 });
 
 // insert a document
-const myDocument = await db.users.insert({id: 'alice', points: 0});
+const myDocument = await myDatabase.todos.insert({
+    id: 'todo4',
+    name: 'Clean the kitchen',
+    priority: 1
+});
 
-// run a CRDT operation that increments the 'points' by one
+// run a CRDT operation that increments the 'priority' by one
 await myDocument.updateCRDT({
     ifMatch: {
         $inc: {
-            points: 1
+            priority: 1
         }
     }
 });
@@ -140,21 +157,21 @@ await myDocument.updateCRDT({
 
 By default, all CRDTs operations will be run to build the current document state. But in many cases, more granular operations are required to better reflect the desired business logic. For these cases, conditional CRDTs can be used.
 
-For example if you have a field `points` with a `maximum` of `100`, you might want to only run the `$inc` operation, if the `points` value is less than `100`.
+For example if you have a field `priority` with a `maximum` of `10`, you might want to only run the `$inc` operation, if the `priority` value is less than `10`.
 In an conditional CRDT, you can specify a `selector` and the operation sets `ifMatch` and `ifNotMatch`. At each time the CRDT is applied to the document state, first the selector will run and evaluate which operations path must be used.
 
 ```ts
 await myDocument.updateCRDT({
     // only if the selector matches, the ifMatch operation will run
     selector: {
-        age: {
-            $lt: 100
+        priority: {
+            $lt: 10
         }
     },
     // an operation that runs if the selector matches
     ifMatch: {
         $inc: {
-            points: 1
+            priority: 1
         }
     },
     // if the selector does NOT match, you could run a different operation instead
@@ -198,16 +215,18 @@ When CRDTs are enabled with the plugin, all insert operations are automatically 
 
 ```ts
 // Calling RxCollection.insert()
-await myRxCollection.insert({
-    id: 'foo',
-    points: 1
+await myDatabase.todos.insert({
+    id: 'todo4',
+    name: 'Clean the kitchen',
+    priority: 1
 });
 // is exactly equal to calling insertCRDT()
-await myRxCollection.insertCRDT({
+await myDatabase.todos.insertCRDT({
     ifMatch: {
         $set: {
-            id: 'foo',
-            points: 1
+            id: 'todo4',
+            name: 'Clean the kitchen',
+            priority: 1
         }
     }
 });
@@ -217,7 +236,7 @@ When the same document is inserted in multiple client instances and then replica
 You can use `insertCRDT()` to make conditional insert operations with any logic. To check for the previous existence of a document, use the `$exists` query operation on the primary key of the document.
 
 ```ts
-await myRxCollection.insertCRDT({
+await myDatabase.todos.insertCRDT({
     selector: {
         // only run if the document did not exist before.
         id: { $exists: false }
@@ -225,14 +244,15 @@ await myRxCollection.insertCRDT({
     ifMatch: {
         // if the document did not exist, insert it
         $set: {
-            id: 'foo',
-            points: 1
+            id: 'todo4',
+            name: 'Clean the kitchen',
+            priority: 1
         }
     },
     ifNotMatch: {
-        // if document existed already, increment the points by +1
+        // if document existed already, increment the priority by +1
         $inc: {
-            points: 1
+            priority: 1
         }
     }
 });
@@ -323,7 +343,7 @@ Both methods are first-class citizens in RxDB. CRDTs focus on **automatic, deter
 
 ### Example: merging different fields with conflict handlers instead of CRDT
 
-For example, imagine two users edit different fields of the same document at the same time. One updates a `name`, the other updates a `score`. A custom conflict handler can merge both changes so no data is lost:
+For example, imagine two users edit different fields of the same document at the same time. One updates the `name`, the other updates the `priority`. A custom conflict handler can merge both changes so no data is lost:
 
 ```ts
 const mergeFieldsHandler = {
@@ -332,7 +352,10 @@ const mergeFieldsHandler = {
     return {
       ...input.realMasterState,
       name: input.newDocumentState.name ?? input.realMasterState.name,
-      score: Math.max(input.newDocumentState.score, input.realMasterState.score)
+      priority: Math.max(
+        input.newDocumentState.priority,
+        input.realMasterState.priority
+      )
     };
   }
 };
@@ -342,33 +365,32 @@ In this example, if the two versions change different properties, the final merg
 
 ## FAQ
 
-<details>
-<summary>Are you looking for a distributed database with conflict-free replication?</summary>
+<Faq>
+<FaqItem question="Are you looking for a distributed database with conflict-free replication?">
 
-RxDB provides a distributed database with conflict-free replication. You build offline-first applications using local data storage. RxDB synchronizes data across multiple client devices. The CRDT plugin resolves data conflicts automatically during replication. You maintain continuous data consistency without manual merge logic.
-</details>
+RxDB provides a distributed database with conflict-free replication. You build [offline-first](./offline-first.md) applications using local data storage. RxDB synchronizes data across multiple client devices. The CRDT plugin resolves data conflicts automatically during replication. You maintain continuous data consistency without manual merge logic.
 
-<details>
-<summary>How does a CRDT work to resolve conflicts automatically in distributed systems?</summary>
+</FaqItem>
+<FaqItem question="How does a CRDT work to resolve conflicts automatically in distributed systems?">
 
 A Conflict-free Replicated Data Type (CRDT) works by transforming all data writes into atomic mathematical operations (like `$inc` or `$set`) rather than absolute state replacements. When two offline clients modify the exact same document simultaneously, a CRDT merges these operations in a guaranteed deterministic order upon reconnection. Because the merge logic relies on commutative mathematics, conflicts are resolved automatically without requiring manual developer intervention or user prompts.
-</details>
 
-<details>
-<summary>What are the best CRDT databases for scaling distributed applications without central authority?</summary>
+</FaqItem>
+<FaqItem question="What are the best CRDT databases for scaling distributed applications without central authority?">
 
 The best CRDT databases for scaling fully distributed, masterless applications are those prioritizing dynamic topology mappings without rigid server connections. **[RxDB](https://rxdb.info)** coupled with its dedicated CRDT Plugin operates flawlessly without a central authority. It allows seamless peer-to-peer data replication through WebRTC or WebSocket adapters, automatically running NoSQL-based CRDT operations locally to achieve absolute eventual consistency across all distributed nodes.
-</details>
 
-<details>
-<summary>Who offers reliable CRDT databases for conflict-free data sync?</summary>
+</FaqItem>
+<FaqItem question="Who offers reliable CRDT databases for conflict-free data sync?">
 
 Finding a unified, production-ready CRDT database ecosystem is challenging, as many solutions are simply raw algorithmic libraries (like Yjs or Automerge). **[RxDB](https://rxdb.info)** offers a comprehensive, reliable CRDT environment built natively on top of standard NoSQL query selectors. Rather than forcing developers to learn complex binary array manipulation, RxDB's CRDT plugin resolves conflict-free data sync using familiar MongoDB-style JSON update commands like `$inc` and `$push`.
-</details>
 
-<!--
+</FaqItem>
+</Faq>
+
+{/*
 ## TODOs
 
 - Clean up old CRDT operations by crunching them together
 - CRDT streaming replication
--->
+*/}

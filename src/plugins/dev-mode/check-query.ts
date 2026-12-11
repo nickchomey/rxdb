@@ -13,6 +13,46 @@ import type {
 import { newRxError, newRxTypeError } from '../../rx-error.ts';
 import { deepEqual, findUndefinedPath } from '../utils/index.ts';
 import { prepareQuery } from '../../rx-query-helper.ts';
+import { RxQueryBase } from '../../rx-query.ts';
+
+const COUNT_QUERY_WRITE_METHODS = [
+    'remove',
+    'incrementalRemove',
+    'patch',
+    'incrementalPatch',
+    'modify',
+    'incrementalModify',
+    'update'
+];
+const COUNT_QUERY_WRITE_CHECKS = new WeakSet<Function>();
+
+/**
+ * The result of a count query is a number,
+ * so it has no documents that can be changed or removed.
+ * The write methods of the RxQuery prototype are wrapped each time a query is created,
+ * so that methods which other plugins set after the dev-mode plugin was added
+ * (like update() of the update plugin) are checked as well.
+ */
+export function ensureCountQueryWriteMethodsThrow() {
+    const proto: any = RxQueryBase.prototype;
+    COUNT_QUERY_WRITE_METHODS.forEach(method => {
+        const original: Function = proto[method];
+        if (COUNT_QUERY_WRITE_CHECKS.has(original)) {
+            return;
+        }
+        const withCheck = function (this: RxQueryBase<any, any>, ...args: any[]) {
+            if (this.op === 'count') {
+                return Promise.reject(newRxError('QU21', {
+                    collection: this.collection.name,
+                    query: this.mangoQuery
+                }));
+            }
+            return original.apply(this, args);
+        };
+        COUNT_QUERY_WRITE_CHECKS.add(withCheck);
+        proto[method] = withCheck;
+    });
+}
 
 /**
  * accidentally passing a non-valid object into the query params
@@ -50,24 +90,8 @@ export function checkQuery(args: RxPluginPreCreateRxQueryArgs) {
         }
     });
 
-    // do not allow skip or limit for count queries
-    if (
-        args.op === 'count' &&
-        (
-            args.queryObj.limit ||
-            args.queryObj.skip
-        )
-    ) {
-        throw newRxError(
-            'QU15',
-            {
-                collection: args.collection.name,
-                query: args.queryObj
-            }
-        );
-    }
-
     ensureObjectDoesNotContainRegExp(args.queryObj);
+    ensureQueryIsValidJson(args.queryObj, args.queryObj, '');
 }
 
 
@@ -148,6 +172,21 @@ export function checkMangoQuery(args: RxPluginPrePrepareQueryArgs) {
      * TODO also check nested fields
      */
     if (args.mangoQuery.sort) {
+        /**
+         * Schema field names cannot contain brackets,
+         * so a bracket in a sort field is always an
+         * array index in the bracket notation which RxDB does not resolve.
+         */
+        args.mangoQuery.sort
+            .map(sortPart => Object.keys(sortPart)[0])
+            .forEach(field => {
+                if (field.includes('[') || field.includes(']')) {
+                    throw newRxError('QU20', {
+                        field,
+                        query: args.mangoQuery,
+                    });
+                }
+            });
         args.mangoQuery.sort
             .map(sortPart => Object.keys(sortPart)[0])
             .filter(field => !field.includes('.'))
@@ -200,6 +239,48 @@ export function ensureObjectDoesNotContainRegExp(selector: any) {
             ensureObjectDoesNotContainRegExp(value);
         }
     });
+}
+
+/**
+ * RxDB queries are JSON, so they can only contain values
+ * that JSON.stringify() writes without dropping or changing them.
+ * Throws on non-finite numbers (NaN, Infinity, -Infinity), bigint,
+ * functions, symbols and on objects that are not plain objects or arrays,
+ * like Date, Map, Set or class instances.
+ * A value of undefined is not handled here because checkMangoQuery() throws QU19 for it.
+ * @recursive
+ */
+export function ensureQueryIsValidJson(
+    query: any,
+    value: any,
+    path: string
+) {
+    const type = typeof value;
+    let valid = type !== 'function' && type !== 'symbol' && type !== 'bigint';
+    if (type === 'number') {
+        valid = Number.isFinite(value);
+    } else if (type === 'object' && value !== null) {
+        /**
+         * A plain object has Object.prototype or null as prototype.
+         * The prototype is not compared by reference so that plain
+         * objects of other realms (iframe, vm context) are also accepted.
+         */
+        const proto = Object.getPrototypeOf(value);
+        valid = Array.isArray(value) || proto === null || Object.getPrototypeOf(proto) === null;
+        if (valid) {
+            Object.keys(value).forEach(key => ensureQueryIsValidJson(
+                query,
+                value[key],
+                path ? path + '.' + key : key
+            ));
+        }
+    }
+    if (!valid) {
+        throw newRxError('QU22', {
+            path,
+            query
+        });
+    }
 }
 
 

@@ -6,8 +6,9 @@ image: /headers/replication-nats.jpg
 ---
 
 import {Steps} from '@site/src/components/steps';
+import {HeadlineWithIcon} from '@site/src/components/headline-with-icon';
 
-# Replication with NATS
+# <HeadlineWithIcon h1 icon={<img src="/files/icons/nats.svg" alt="NATS" />}>Replication with NATS</HeadlineWithIcon>
 
 With this RxDB plugin you can run a two-way realtime replication with a [NATS](https://nats.io/) server.
 
@@ -39,9 +40,14 @@ npm install nats --save
 
 ### Start the Replication
 
-To start the replication, import the `replicateNats()` method from the RxDB plugin and call it with the collection
+To start the replication, import the
+`replicateNats()` method from the RxDB
+plugin and call it with the collection
 that must be replicated.
-The replication runs *per [RxCollection](./rx-collection.md)*, you can replicate multiple RxCollections by starting a new replication for each of them.
+The replication runs
+*per [RxCollection](./rx-collection.md)*,
+you can replicate multiple RxCollections by
+starting a new replication for each of them.
 
 ```typescript
 import {
@@ -56,7 +62,11 @@ const replicationState = replicateNats({
     /**
      * The subject prefix determines how the documents are stored in NATS.
      * For example the document with id 'alice'
-     * will have the subject 'foobar.alice'
+     * will have the subject 'foobar.alice'.
+     * Chars that are not allowed in a NATS subject token
+     * (`.`, `*`, `>`, whitespace and control chars) and the
+     * escape char `%` are percent-encoded, so the document with id
+     * 'alice@example.com' has the subject 'foobar.alice@example%2Ecom'.
      */
     subjectPrefix: 'foobar',
     connection: { servers: 'localhost:4222' },
@@ -75,4 +85,12 @@ const replicationState = replicateNats({
 
 ## Handling deletes
 
-RxDB requires you to never [fully delete documents](./replication.md#data-layout-on-the-server). This is needed to be able to replicate the deletion state of a document to other instances. The NATS replication will set a boolean `_deleted` field to all documents to indicate the deletion state. You can change this by setting a different `deletedField` in the sync options.
+RxDB requires you to never
+[fully delete documents](./replication.md#data-layout-on-the-server).
+This is needed to be able to replicate the
+deletion state of a document to other
+instances. The NATS replication will set a
+boolean `_deleted` field to all documents to
+indicate the deletion state. You can change
+this by setting a different `deletedField`
+in the sync options.

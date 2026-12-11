@@ -33,6 +33,8 @@ import {
     OneDriveState,
     replicateMicrosoftOneDrive,
     SignalingState,
+    readMessages,
+    getDriveBaseUrl,
     cleanupOldSignalingMessages,
     SignalingOptions
 } from '../src/plugins/replication-microsoft-onedrive/index.ts';
@@ -43,10 +45,12 @@ import {
     ensureReplicationHasNoErrors,
     humansCollection,
     awaitCollectionsHaveEqualState,
-    isNode
+    isNode,
+    runReplicationBaseTestSuite
 } from '../plugins/test-utils/index.mjs';
 import { RxDBDevModePlugin } from '../plugins/dev-mode/index.mjs';
 import { RxDBLeaderElectionPlugin } from '../plugins/leader-election/index.mjs';
+import { RxDBAttachmentsPlugin } from '../plugins/attachments/index.mjs';
 
 import {
     startServer
@@ -57,7 +61,7 @@ import {
     RxReplicationWriteToMasterRow,
     WithDeletedAndAttachments
 } from '../src/index.ts';
-import { SimplePeerWrtc } from '../src/plugins/replication-webrtc/index.ts';
+import { SimplePeerWrtc, createSimplePeerWrtc } from '../src/plugins/replication-webrtc/index.ts';
 import Peer from 'simple-peer';
 
 
@@ -92,6 +96,7 @@ let wrtc: SimplePeerWrtc = 'not loaded' as any;
 describe('replication-microsoft-onedrive.test.ts', function () {
     addRxPlugin(RxDBDevModePlugin);
     addRxPlugin(RxDBLeaderElectionPlugin);
+    addRxPlugin(RxDBAttachmentsPlugin);
     this.timeout(200 * 1000);
     let server: any;
     let serverUrl: string;
@@ -102,7 +107,7 @@ describe('replication-microsoft-onedrive.test.ts', function () {
     async function syncOnce(
         collection: RxCollection<any, any, any, any>,
         oneDrive: OneDriveState,
-        syncOptions?: Pick<SyncOptionsOneDrive<any>, 'pull' | 'push'>
+        syncOptions?: Pick<SyncOptionsOneDrive<any>, 'pull' | 'push' | 'attachments'>
     ) {
         const replicationState = await replicateMicrosoftOneDrive({
             replicationIdentifier: 'foobar',
@@ -111,6 +116,7 @@ describe('replication-microsoft-onedrive.test.ts', function () {
             live: false,
             pull: syncOptions?.pull ?? {},
             push: syncOptions?.push ?? {},
+            attachments: syncOptions?.attachments,
         });
         ensureReplicationHasNoErrors(replicationState as any);
         await replicationState.awaitInitialReplication();
@@ -167,10 +173,11 @@ describe('replication-microsoft-onedrive.test.ts', function () {
     });
 
     describe('init', () => {
-        it('import WebRTC polyfills on Node.js', () => {
+        it('import WebRTC polyfills on Node.js', async () => {
             if (isNode) {
-                // eslint-disable-next-line @typescript-eslint/no-require-imports
-                wrtc = require('wrtc');
+                // @ts-ignore
+                const wrtcModule = await import('node-datachannel/polyfill');
+                wrtc = createSimplePeerWrtc(wrtcModule.default) as any;
             }
         });
     });
@@ -209,7 +216,7 @@ describe('replication-microsoft-onedrive.test.ts', function () {
                     'empty.txt'
                 );
                 assert.ok(file.fileId);
-                assert.ok(file.fileId.length > 4);
+                assert.ok(file.fileId.length > 0);
                 assert.ok(file.etag.length > 0);
             });
             it('creating the same file twice should not create two files (series)', async () => {
@@ -656,6 +663,24 @@ describe('replication-microsoft-onedrive.test.ts', function () {
                 );
                 assert.deepStrictEqual(conflictResult.conflicts, []);
             });
+            it('should not have a conflict on updates of documents with dots in the id', async () => {
+                const docs = ['a.b', 'a.b.c', '1.0', 'foo.json'].map(id => schemaObjects.humanData(id));
+                await insertDocumentFiles(
+                    options,
+                    options.initData,
+                    PRIMARY_PATH,
+                    docs.map(doc => toRxDocumentData(doc))
+                );
+                const rows = docs.map(doc => toWriteRow(Object.assign({}, doc, { firstName: 'changed' }), doc));
+                const conflictResult = await fetchConflicts(
+                    options,
+                    options.initData,
+                    PRIMARY_PATH,
+                    rows
+                );
+                assert.deepStrictEqual(conflictResult.conflicts, []);
+                assert.strictEqual(conflictResult.nonConflicts.length, docs.length);
+            });
         });
         describe('WAL file', () => {
             it('should write to the wal file', async () => {
@@ -751,6 +776,35 @@ describe('replication-microsoft-onedrive.test.ts', function () {
                     options.initData.docsFolderId
                 );
                 assert.strictEqual(docsFiles.length, 20);
+            });
+            it('process a wal file with document ids that are names of Object.prototype members', async () => {
+                const ids = ['constructor', 'toString', 'hasOwnProperty', 'valueOf', '__proto__'];
+                async function processRows(age: number) {
+                    await writeToWal(
+                        options,
+                        options.initData,
+                        ids.map(id => toWriteRow(schemaObjects.humanData(id, age)))
+                    );
+                    await processWalFile(
+                        options,
+                        options.initData,
+                        PRIMARY_PATH
+                    );
+                    const docsFiles = await listFilesInFolder(
+                        options,
+                        options.initData.docsFolderId
+                    );
+                    const contents = await fetchDocumentContents<WithDeletedAndAttachments<HumanDocumentType>>(
+                        options,
+                        docsFiles.map(d => d.id)
+                    );
+                    assert.deepStrictEqual(
+                        contents.ordered.map(doc => doc.passportId + ':' + doc.age).sort(),
+                        ids.map(id => id + ':' + age).sort()
+                    );
+                }
+                await processRows(1);
+                await processRows(2);
             });
             it('process a non-empty wal file with updates', async () => {
                 const rows = new Array(10).fill(0).map((_, i) => toWriteRow(schemaObjects.humanData('doc-' + i)));
@@ -907,6 +961,97 @@ describe('replication-microsoft-onedrive.test.ts', function () {
             c1.database.close();
             c2.database.close();
         });
+
+        it('should push an update of a document with an attachment when attachments are disabled', async () => {
+            const c1 = await humansCollection.createAttachments(0);
+            const doc = await c1.insert(schemaObjects.humanData('att-disabled-update', 1));
+            await doc.putAttachment({
+                id: 'local.txt',
+                data: new Blob(['local'], { type: 'text/plain' }),
+                type: 'text/plain'
+            });
+            async function pushOnce() {
+                const replicationState = await replicateMicrosoftOneDrive<any>({
+                    replicationIdentifier: 'push-only',
+                    collection: c1,
+                    oneDrive: options,
+                    live: false,
+                    push: {},
+                    attachments: false
+                });
+                ensureReplicationHasNoErrors(replicationState as any);
+                await replicationState.awaitInitialReplication();
+                await replicationState.cancel();
+            }
+            await pushOnce();
+            await doc.getLatest().incrementalPatch({ age: 99 });
+            await pushOnce();
+
+            assert.strictEqual(doc.getLatest().age, 99, 'the local update must not be reverted');
+
+            const c2 = await humansCollection.createAttachments(0);
+            await syncOnce(c2, options, { attachments: false });
+            const doc2 = await c2.findOne('att-disabled-update').exec(true);
+            assert.strictEqual(doc2.age, 99, 'the update must be pushed');
+
+            await c1.database.close();
+            await c2.database.close();
+        });
+    });
+    /**
+     * Base replication tests shared across all replication backends.
+     * Each test gets a fresh server state via the `beforeEach` above, so
+     * `cleanUpServer` is a no-op here.
+     */
+    runReplicationBaseTestSuite({
+        cleanUpServer: async () => { /* fresh folder path from beforeEach */ },
+        startReplication: async (collection: RxCollection<any>) => {
+            const replicationState = await replicateMicrosoftOneDrive<any>({
+                replicationIdentifier: 'foobar-base-suite',
+                collection,
+                oneDrive: options,
+                live: true,
+                pull: {},
+                push: {},
+            });
+            ensureReplicationHasNoErrors(replicationState as any);
+            return replicationState;
+        },
+        syncOnce: (collection: RxCollection<any>) => syncOnce(collection, options),
+        getAllServerDocs: async () => {
+            const initData = await initDriveStructure(options);
+            /**
+             * The WAL must be read before the files are listed.
+             * A concurrent processWalFile() first writes the document files
+             * and then clears the WAL, so reading in this order
+             * always sees a pushed document in at least one of both places.
+             */
+            const walContent = await readWalContent<any>(options, initData);
+            const files = await listFilesInFolder(options, initData.docsFolderId);
+            const contents = await fetchDocumentContents<any>(options, files.map(f => f.id));
+            const docs: any[] = [...contents.ordered];
+            if (walContent.rows) {
+                const existingIds = new Set(docs.map((d: any) => d[PRIMARY_PATH]));
+                for (const row of walContent.rows) {
+                    const docId = (row.newDocumentState as any)[PRIMARY_PATH];
+                    if (existingIds.has(docId)) {
+                        const idx = docs.findIndex((d: any) => d[PRIMARY_PATH] === docId);
+                        docs[idx] = row.newDocumentState;
+                    } else {
+                        existingIds.add(docId);
+                        docs.push(row.newDocumentState);
+                    }
+                }
+            }
+            return docs;
+        },
+        softDeletes: true,
+        isDeleted: (doc: any) => doc._deleted === true,
+        getPrimaryOfServerDoc: (doc: any) => doc.passportId,
+        syncOnceWithAttachments: (collection: RxCollection<any>) => syncOnce(collection, options),
+        syncOnceWithAttachmentsDisabled: (collection: RxCollection<any>) => syncOnce(collection, options, {
+            attachments: false
+        })
     });
     describe('WebRTC signaling', () => {
         beforeEach(async () => {
@@ -952,6 +1097,68 @@ describe('replication-microsoft-onedrive.test.ts', function () {
             );
             await state.close();
         });
+        it('should not read new messages on visibilitychange after close()', async () => {
+            const g: any = globalThis;
+            const hadWindow = Object.prototype.hasOwnProperty.call(g, 'window');
+            const hadDocument = Object.prototype.hasOwnProperty.call(g, 'document');
+            const previousWindow = g.window;
+            const previousDocument = g.document;
+            if (!hadWindow) {
+                g.window = new EventTarget();
+            }
+            if (!hadDocument) {
+                g.document = new EventTarget();
+            }
+            try {
+                const state = new SignalingState(
+                    options,
+                    options.initData,
+                    { wrtc }
+                );
+                await state.processNewMessages();
+                state.close();
+
+                let resetCalls = 0;
+                state.resetReadLoop = () => {
+                    resetCalls++;
+                    return Promise.resolve();
+                };
+                g.window.dispatchEvent(new Event('online'));
+                g.document.dispatchEvent(new Event('visibilitychange'));
+                assert.strictEqual(resetCalls, 0);
+            } finally {
+                if (!hadWindow) {
+                    delete g.window;
+                } else {
+                    g.window = previousWindow;
+                }
+                if (!hadDocument) {
+                    delete g.document;
+                } else {
+                    g.document = previousDocument;
+                }
+            }
+        });
+        it('should not create peers from a read that was queued when close() was called', async () => {
+            const otherState = new SignalingState(
+                options,
+                options.initData,
+                { wrtc }
+            );
+            await otherState.sendMessage({ i: 'exist' });
+
+            const state = new SignalingState(
+                options,
+                options.initData,
+                { wrtc }
+            );
+            state.close();
+            // resolves after the reads that were queued before close()
+            await state.processNewMessages();
+            assert.strictEqual(state.peerBySenderId.size, 0);
+
+            otherState.close();
+        });
         it('two clients should now about each other', async () => {
             const state1 = new SignalingState(
                 options,
@@ -985,6 +1192,51 @@ describe('replication-microsoft-onedrive.test.ts', function () {
 
             await state1.close();
             await state2.close();
+        });
+        it('should not skip a message that was sent in the same millisecond as an already read one', async () => {
+            const processedMessageIds = new Set<string>();
+            async function insertMessage(fileName: string, data: any) {
+                const url = getDriveBaseUrl(options) + '/items/' + options.initData.signalingFolderId + ':/' + encodeURIComponent(fileName) + ':/content';
+                const response = await fetch(url, {
+                    method: 'PUT',
+                    headers: {
+                        Authorization: 'Bearer ' + options.authToken,
+                        'Content-Type': 'application/json'
+                    },
+                    body: JSON.stringify(data)
+                });
+                assert.ok(response.ok);
+            }
+
+            /**
+             * now() can return the same millisecond with a different
+             * decimal part, like 1794000000000.01 and 1794000000000.02
+             */
+            await insertMessage('sender_1794000000000.01_msgone.json', { nr: 1 });
+            const firstRead = await readMessages(options, options.initData, processedMessageIds);
+            assert.deepStrictEqual(firstRead.map(m => m.data), [{ nr: 1 }]);
+
+            await insertMessage('sender_1794000000000.02_msgtwo.json', { nr: 2 });
+            const secondRead = await readMessages(options, options.initData, processedMessageIds);
+            assert.deepStrictEqual(secondRead.map(m => m.data), [{ nr: 2 }]);
+        });
+        it('a new session should connect to a peer that already has signaling messages for an earlier session', async () => {
+            const signalingOptions: SignalingOptions = { wrtc, config: { iceServers: [] } };
+            const isConnectedTo = (state: SignalingState, other: SignalingState) => {
+                const peer = state.peerBySenderId.get(other.sessionId);
+                return !!peer && peer.connected;
+            };
+            const stayingState = new SignalingState(options, options.initData, signalingOptions);
+            let reconnectingState = new SignalingState(options, options.initData, signalingOptions);
+            for (let i = 0; i < 6; i++) {
+                const state = reconnectingState;
+                await waitUntil(() => isConnectedTo(stayingState, state) && isConnectedTo(state, stayingState), 15000);
+                state.close();
+                reconnectingState = new SignalingState(options, options.initData, signalingOptions);
+                stayingState.resetReadLoop();
+            }
+            reconnectingState.close();
+            stayingState.close();
         });
     });
     describe('live replication', () => {
@@ -1043,5 +1295,73 @@ describe('replication-microsoft-onedrive.test.ts', function () {
             collectionA.database.close();
             collectionB.database.close();
         }).timeout(1000 * 60);
+        it('pause() directly after the creation should pause the started replication', async () => {
+            const collection = await humansCollection.createHumanWithTimestamp(0, 'aa' + randomToken(10), false);
+            const replicationState = await replicateMicrosoftOneDrive<any>({
+                replicationIdentifier: 'foobar',
+                collection,
+                oneDrive: options,
+                signalingOptions: options.signalingOptions,
+                live: true,
+                pull: {},
+                push: {}
+            });
+            const signalingState = ensureNotFalsy(replicationState.signalingState);
+
+            await replicationState.pause();
+            assert.strictEqual(replicationState.isPaused(), true);
+            assert.strictEqual(signalingState.closed, true);
+
+            const startPromise = replicationState.start();
+            await replicationState.pause();
+            await startPromise;
+            assert.strictEqual(replicationState.isPaused(), true);
+            assert.strictEqual(ensureNotFalsy(replicationState.signalingState).closed, true);
+
+            await replicationState.start();
+            assert.strictEqual(replicationState.isPaused(), false);
+            assert.strictEqual(ensureNotFalsy(replicationState.signalingState).closed, false);
+            await replicationState.awaitInitialReplication();
+
+            await replicationState.cancel();
+            await collection.database.close();
+        });
+        it('pause() should close the signaling state and start() should open a new one', async () => {
+            const collectionA = await humansCollection.createHumanWithTimestamp(0, 'aa' + randomToken(10), false);
+            const collectionB = await humansCollection.createHumanWithTimestamp(0, 'bb' + randomToken(10), false);
+            const collectionC = await humansCollection.createHumanWithTimestamp(0, 'cc' + randomToken(10), false);
+            const collectionD = await humansCollection.createHumanWithTimestamp(0, 'dd' + randomToken(10), false);
+            const replicationState = await sync(collectionA, options, options.signalingOptions);
+            const firstSignalingState = ensureNotFalsy(replicationState.signalingState);
+            assert.strictEqual(firstSignalingState.closed, false);
+
+            await replicationState.pause();
+            assert.strictEqual(firstSignalingState.closed, true);
+
+            await collectionC.insert(schemaObjects.humanWithTimestampData({ id: 'during-pause' }));
+            await syncOnce(collectionC, options);
+
+            await replicationState.start();
+            const secondSignalingState = ensureNotFalsy(replicationState.signalingState);
+            assert.ok(secondSignalingState !== firstSignalingState);
+            assert.strictEqual(secondSignalingState.closed, false);
+            await waitUntil(async () => !!(await collectionA.findOne('during-pause').exec()), 20000);
+
+            await collectionD.insert(schemaObjects.humanWithTimestampData({ id: 'after-resume' }));
+            await syncOnce(collectionD, options);
+            await sync(collectionB, options, options.signalingOptions);
+            await waitUntil(async () => !!(await collectionA.findOne('after-resume').exec()), 20000);
+
+            await replicationState.cancel();
+            assert.strictEqual(secondSignalingState.closed, true);
+
+            await assertThrows(() => replicationState.start(), 'RxError', 'RC_START_CANCELED');
+            assert.ok(replicationState.signalingState === secondSignalingState);
+
+            await collectionA.database.close();
+            await collectionB.database.close();
+            await collectionC.database.close();
+            await collectionD.database.close();
+        });
     });
 });

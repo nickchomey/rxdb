@@ -1,5 +1,5 @@
 import assert from 'assert';
-import config, { describeParallel } from './config.ts';
+import config from './config.ts';
 import AsyncTestUtil from 'async-test-util';
 
 import {
@@ -17,8 +17,17 @@ import {
     createBlob,
     blobToString,
     CompressionMode,
-    ensureNotFalsy
+    ensureNotFalsy,
+    addRxPlugin,
+    fillWithDefaultSettings,
+    now,
+    defaultHashSha256,
+    getChangedDocumentsSince,
+    RxDocumentData,
+    RxDocumentWriteData
 } from '../../plugins/core/index.mjs';
+import { RxDBMigrationSchemaPlugin } from '../../plugins/migration-schema/index.mjs';
+import { RxDBAttachmentsPlugin } from '../../plugins/attachments/index.mjs';
 
 import {
     wrappedAttachmentsCompressionStorage,
@@ -27,9 +36,12 @@ import {
     isCompressibleType
 } from '../../plugins/attachments-compression/index.mjs';
 
+addRxPlugin(RxDBMigrationSchemaPlugin);
+addRxPlugin(RxDBAttachmentsPlugin);
+
 const modes: CompressionMode[] = ['deflate', 'gzip'];
 modes.forEach(mode => {
-    describeParallel('attachments-compression.test.ts (mode: ' + mode + ')', () => {
+    describe('attachments-compression.test.ts (mode: ' + mode + ')', () => {
         if (
             !config.storage.hasAttachments
         ) {
@@ -319,6 +331,32 @@ modes.forEach(mode => {
                 assert.strictEqual(isCompressibleType('video/mp4', defaultTypes), false);
                 assert.strictEqual(isCompressibleType('audio/mpeg', defaultTypes), false);
             });
+            it('should match types that include RFC 2045 parameters like charset', () => {
+                // Blobs often expose a MIME type with parameters (e.g. 'application/json;charset=utf-8').
+                // The parameter suffix must not prevent matching against an exact compressible pattern
+                // like 'application/json'. Without the fix, these attachments silently bypass compression.
+                assert.strictEqual(
+                    isCompressibleType('application/json; charset=utf-8', defaultTypes),
+                    true,
+                    'application/json with charset parameter should be compressible'
+                );
+                assert.strictEqual(
+                    isCompressibleType('application/json;charset=UTF-8', defaultTypes),
+                    true,
+                    'application/json with no-space charset parameter should be compressible'
+                );
+                assert.strictEqual(
+                    isCompressibleType('image/svg+xml; charset=utf-8', defaultTypes),
+                    true,
+                    'image/svg+xml with charset parameter should be compressible'
+                );
+                // Non-compressible types with parameters must still be rejected.
+                assert.strictEqual(
+                    isCompressibleType('image/jpeg; boundary=foo', defaultTypes),
+                    false,
+                    'image/jpeg with parameter must not become compressible'
+                );
+            });
         });
 
         describe('MIME type preservation', () => {
@@ -357,6 +395,130 @@ modes.forEach(mode => {
                 const blob = await ensureNotFalsy(attachment).getData();
                 assert.strictEqual(blob.type, 'image/jpeg', 'retrieved Blob should have image/jpeg MIME type (non-compressed path)');
                 c.database.close();
+            });
+        });
+        describe('issues', () => {
+            it('re-inserting a removed document with an inline attachment must store the attachment data', async () => {
+                const c = await createCompressedAttachmentsCollection(0);
+                const docData = schemaObjects.humanData();
+                const textData = 'compress me '.repeat(30);
+                const doc = await c.insert(docData);
+                await doc.remove();
+                await c.insert({
+                    ...docData,
+                    _attachments: [{
+                        id: 'a.txt',
+                        type: 'text/plain',
+                        data: createBlob(textData, 'text/plain')
+                    }]
+                });
+                const reinserted = await c.findOne(docData.passportId).exec(true);
+                const attachmentData = await ensureNotFalsy(reinserted.getAttachment('a.txt')).getStringData();
+                assert.strictEqual(attachmentData, textData);
+                c.database.close();
+            });
+            it('must read a compressed attachment after a migration to a schema that does not compress its type', async () => {
+                const dbName = randomToken(10);
+                const storage = wrappedAttachmentsCompressionStorage({
+                    storage: config.storage.getStorage()
+                });
+                const getSchema = (version: number, compressibleTypes?: string[]) => {
+                    const schemaJson = clone(schemas.human);
+                    schemaJson.version = version;
+                    schemaJson.attachments = {
+                        compression: mode,
+                        compressibleTypes
+                    };
+                    return schemaJson;
+                };
+                const textData = 'compress me '.repeat(30);
+
+                const db = await createRxDatabase({
+                    name: dbName,
+                    storage,
+                    multiInstance: false
+                });
+                const cols = await db.addCollections({
+                    humans: {
+                        schema: getSchema(0)
+                    }
+                });
+                const docData = schemaObjects.humanData();
+                const doc = await cols.humans.insert(docData);
+                await doc.putAttachment({
+                    id: 'a.txt',
+                    type: 'text/plain',
+                    data: createBlob(textData, 'text/plain')
+                });
+                await db.close();
+
+                const db2 = await createRxDatabase({
+                    name: dbName,
+                    storage,
+                    multiInstance: false
+                });
+                const cols2 = await db2.addCollections({
+                    humans: {
+                        schema: getSchema(1, ['application/json']),
+                        migrationStrategies: {
+                            1: (d: any) => d
+                        }
+                    }
+                });
+                const migratedDoc = await cols2.humans.findOne(docData.passportId).exec(true);
+                const attachmentData = await ensureNotFalsy(migratedDoc.getAttachment('a.txt')).getStringData();
+                assert.strictEqual(attachmentData, textData);
+                await db2.close();
+            });
+            it('must not reorder bulkWrite() calls so that getChangedDocumentsSince() does not miss a document', async () => {
+                const storage = wrappedAttachmentsCompressionStorage({
+                    storage: config.storage.getStorage()
+                });
+                const schemaJson = clone(schemas.human);
+                schemaJson.attachments = {
+                    compression: mode
+                };
+                const storageInstance = await storage.createStorageInstance<HumanDocumentType>({
+                    databaseInstanceToken: randomToken(10),
+                    databaseName: randomToken(10),
+                    collectionName: randomToken(10),
+                    schema: fillWithDefaultSettings(schemaJson),
+                    options: {},
+                    multiInstance: false,
+                    devMode: false
+                });
+                const lwt = now();
+                const getDocData = (passportId: string, time: number): RxDocumentData<HumanDocumentType> => Object.assign(
+                    schemaObjects.humanData(passportId),
+                    {
+                        _deleted: false,
+                        _rev: '1-aaaaaaaaaa',
+                        _meta: { lwt: time },
+                        _attachments: {}
+                    }
+                );
+                const textData = 'compress me '.repeat(30);
+                const withAttachment: RxDocumentWriteData<HumanDocumentType> = {
+                    ...getDocData('a', lwt),
+                    _attachments: {
+                        'a.txt': {
+                            type: 'text/plain',
+                            length: textData.length,
+                            digest: await defaultHashSha256(textData),
+                            data: createBlob(textData, 'text/plain')
+                        }
+                    }
+                };
+                const firstWrite = storageInstance.bulkWrite([{ document: withAttachment }], 'test');
+                await storageInstance.bulkWrite([{ document: getDocData('b', lwt + 1) }], 'test');
+                const changesBefore = await getChangedDocumentsSince(storageInstance, 10);
+                await firstWrite;
+                const changesAfter = await getChangedDocumentsSince(storageInstance, 10, changesBefore.checkpoint);
+
+                const returnedIds = changesBefore.documents.concat(changesAfter.documents).map(d => d.passportId);
+                assert.deepStrictEqual(returnedIds, ['a', 'b']);
+
+                await storageInstance.remove();
             });
         });
 

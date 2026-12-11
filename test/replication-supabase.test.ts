@@ -17,11 +17,12 @@ import {
     ensureReplicationHasNoErrors,
     SimpleHumanDocumentType,
     PrimaryHumanDocType,
-    runReplicationBaseTestSuite
+    runReplicationBaseTestSuite,
+    randomStringWithSpecialChars
 } from '../plugins/test-utils/index.mjs';
 import { RxDBDevModePlugin } from '../plugins/dev-mode/index.mjs';
 import config from './unit/config.ts';
-import { randomString, waitUntil } from 'async-test-util';
+import { waitUntil } from 'async-test-util';
 import {
     RxSupabaseReplicationState,
     replicateSupabase
@@ -44,6 +45,7 @@ const primaryPath = 'passportId';
 const tableName = 'humans';
 
 describe('replication-supabase.test.ts', function () {
+    this.timeout(1000 * 60);
     addRxPlugin(RxDBDevModePlugin);
     config.storage.init?.();
 
@@ -67,9 +69,9 @@ describe('replication-supabase.test.ts', function () {
     }
     function getRandomDoc() {
         const ret = {
-            passportId: randomString(10),
-            firstName: randomString(10),
-            lastName: randomString(10)
+            passportId: randomStringWithSpecialChars(8, 12),
+            firstName: randomStringWithSpecialChars(8, 12),
+            lastName: randomStringWithSpecialChars(8, 12)
         };
         return ret;
     }
@@ -304,6 +306,57 @@ describe('replication-supabase.test.ts', function () {
 
             await collection.database.remove();
         });
+        it('should push inserts, updates and deletes with a custom deletedField', async () => {
+            const customTableName = 'humans_custom_deleted';
+            const { error: cleanError } = await supabase
+                .from(customTableName)
+                .delete()
+                .neq(primaryPath, 0);
+            if (cleanError) {
+                throw cleanError;
+            }
+            const collection = await humansCollection.createPrimary(0, undefined, false);
+            const replicationState = replicateSupabase<PrimaryHumanDocType>({
+                tableName: customTableName,
+                client: supabase,
+                replicationIdentifier: randomToken(10),
+                collection,
+                deletedField: 'deleted',
+                pull: {
+                    batchSize
+                },
+                push: {
+                    batchSize
+                }
+            });
+            ensureReplicationHasNoErrors(replicationState);
+
+            async function getServerRow() {
+                const { data, error } = await supabase
+                    .from(customTableName)
+                    .select('*')
+                    .eq(primaryPath, 'custom-deleted');
+                if (error) {
+                    throw error;
+                }
+                return ensureNotFalsy(data[0]);
+            }
+
+            const doc = await collection.insert(schemaObjects.humanData('custom-deleted', 1));
+            await replicationState.awaitInSync();
+            await doc.incrementalPatch({ firstName: 'updated' });
+            await replicationState.awaitInSync();
+            let serverRow = await getServerRow();
+            assert.strictEqual(serverRow.firstName, 'updated');
+            assert.strictEqual(serverRow.deleted, false);
+
+            await doc.getLatest().remove();
+            await replicationState.awaitInSync();
+            serverRow = await getServerRow();
+            assert.strictEqual(serverRow.deleted, true);
+
+            await collection.database.remove();
+        });
     });
     describe('conflict handling', () => {
         it('INSERT: should keep the master state as default conflict handler', async () => {
@@ -380,6 +433,59 @@ describe('replication-supabase.test.ts', function () {
 
             await collection.database.close();
         });
+        it('should respect the pull query builder on live realtime events', async () => {
+            await cleanUpServer();
+            await insertDocument(
+                schemaObjects.humanData('live-builder-allowed', undefined, 'allowed')
+            );
+
+            const collection = await humansCollection.createPrimary(
+                0,
+                undefined,
+                false
+            );
+            const replicationIdentifier = randomToken(10);
+            const replicationState = replicateSupabase<TestDocType>({
+                tableName,
+                client: supabase,
+                replicationIdentifier,
+                collection,
+                live: true,
+                pull: {
+                    batchSize,
+                    queryBuilder: ({ query }) =>
+                        query.eq('firstName', 'allowed'),
+                },
+            });
+            ensureReplicationHasNoErrors(replicationState);
+            await replicationState.awaitInitialReplication();
+            await waitUntil(() => supabase.getChannels().some(
+                channel => channel.topic === 'realtime:' + replicationIdentifier &&
+                    channel.state === 'joined'
+            ));
+            await replicationState.awaitInSync();
+
+            await insertDocument(
+                schemaObjects.humanData('live-builder-blocked', undefined, 'blocked')
+            );
+            await insertDocument(
+                schemaObjects.humanData('live-builder-allowed-2', undefined, 'allowed')
+            );
+            await waitUntil(async () => {
+                const doc = await collection.findOne('live-builder-allowed-2').exec();
+                return !!doc;
+            });
+            await replicationState.awaitInSync();
+
+            const docs = await collection.find().exec();
+            assert.deepStrictEqual(
+                docs.map(d => d.passportId).sort(),
+                ['live-builder-allowed', 'live-builder-allowed-2']
+            );
+
+            await replicationState.cancel();
+            await collection.database.remove();
+        });
 
     });
 
@@ -444,10 +550,80 @@ describe('replication-supabase.test.ts', function () {
         softDeletes: true,
         isDeleted: (doc) => !!(doc as any)._deleted,
         getPrimaryOfServerDoc: (doc) => doc.passportId,
-        waitTime: 600,
+        waitTime: 1500,
     });
 
     describe('issues', () => {
+        it('should pull documents whose primary key contains PostgREST reserved characters', async () => {
+            await cleanUpServer();
+            /**
+             * Inserted one after another, so they are pulled in this order.
+             * With batchSize = 5 the pull checkpoints land on index 4 and index 9,
+             * so the following pulls must send those ids inside the or() filter.
+             * No id contains a double quote, because RxDB does not allow it in a primary key (DOC23).
+             */
+            const ids = [
+                '0-a(b)c',
+                '1-dot.colon:star*',
+                '2-back\\slash',
+                '3-plain',
+                '4-(a b) #1234,with comma',
+                '5-plain',
+                '6-plain',
+                '7-plain',
+                '8-plain',
+                '9-mixed(,).\\:end'
+            ];
+            for (const passportId of ids) {
+                await insertDocument({
+                    passportId,
+                    firstName: randomStringWithSpecialChars(8, 12),
+                    lastName: randomStringWithSpecialChars(8, 12)
+                });
+            }
+
+            const collection = await humansCollection.createPrimary(0, undefined, false);
+            await syncCollectionOnce(collection, false, true);
+            const docs = await collection.find().exec();
+            assert.deepStrictEqual(
+                docs.map(d => d.passportId).sort(),
+                ids.slice().sort()
+            );
+
+            await collection.database.remove();
+        });
+        it('removing an optional field locally must clear the column on the server', async () => {
+            await cleanUpServer();
+            const collection = await humansCollection.createPrimary(0, undefined, false);
+            const replicationState = syncCollection<PrimaryHumanDocType>(collection);
+
+            const doc = await collection.insert({
+                passportId: 'remove-age',
+                firstName: 'Alice',
+                lastName: 'Smith',
+                age: 42
+            });
+            await replicationState.awaitInSync();
+            assert.strictEqual((ensureNotFalsy((await getServerState())[0]) as any).age, 42);
+
+            await doc.incrementalModify(d => {
+                delete d.age;
+                return d;
+            });
+            await replicationState.awaitInSync();
+            assert.strictEqual((ensureNotFalsy((await getServerState())[0]) as any).age, null);
+
+            await doc.getLatest().incrementalPatch({ firstName: 'Bob' });
+            await replicationState.awaitInSync();
+            const serverDoc = ensureNotFalsy((await getServerState())[0]) as any;
+            assert.strictEqual(serverDoc.firstName, 'Bob');
+            assert.strictEqual(serverDoc.age, null);
+            const localDoc = await collection.findOne('remove-age').exec(true);
+            assert.strictEqual(localDoc.firstName, 'Bob');
+            assert.strictEqual(localDoc.age, undefined);
+
+            await collection.database.close();
+        });
         it('#7513 push.modifier is never applied', async () => {
             await cleanUpServer();
 

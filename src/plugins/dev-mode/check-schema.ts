@@ -24,6 +24,8 @@ import {
 } from '../../plugins/utils/index.ts';
 import { rxDocumentProperties } from './entity-properties.ts';
 
+export const FIELD_NAME_REGEX_STRING = '^[a-zA-Z](?:[a-zA-Z0-9_]*[a-zA-Z0-9])?$';
+
 /**
  * checks if the fieldname is allowed
  * this makes sure that the fieldnames can be transformed into javascript-vars
@@ -41,8 +43,7 @@ export function checkFieldNameRegex(fieldName: string) {
         });
     }
 
-    const regexStr = '^[a-zA-Z](?:[[a-zA-Z0-9_]*]?[a-zA-Z0-9])?$';
-    const regex = new RegExp(regexStr);
+    const regex = new RegExp(FIELD_NAME_REGEX_STRING);
     if (
         /**
          * It must be allowed to set _id as primaryKey.
@@ -53,10 +54,27 @@ export function checkFieldNameRegex(fieldName: string) {
         !fieldName.match(regex)
     ) {
         throw newRxError('SC1', {
-            regex: regexStr,
+            regex: FIELD_NAME_REGEX_STRING,
             fieldName
         });
     }
+}
+
+/**
+ * The values of these schema keywords are document data,
+ * so their keys are not field names and must not be checked.
+ */
+const dataKeywords = ['default', 'enum', 'const', 'example', 'examples'];
+
+function isPathInsideDataKeyword(path: string): boolean {
+    let isFieldMap = false;
+    return path.split('.').some(part => {
+        if (!isFieldMap && dataKeywords.includes(part)) {
+            return true;
+        }
+        isFieldMap = !isFieldMap && (part === 'properties' || part === 'patternProperties');
+        return false;
+    });
 }
 
 /**
@@ -141,7 +159,7 @@ export function validateFieldsDeep(rxJsonSchema: RxJsonSchema<any>): true {
 
         // nested only
         if (isNested) {
-            if ((schemaObj as any).default) {
+            if (Object.prototype.hasOwnProperty.call(schemaObj, 'default')) {
                 throw newRxError('SC7', {
                     path
                 });
@@ -177,11 +195,19 @@ export function validateFieldsDeep(rxJsonSchema: RxJsonSchema<any>): true {
         }
     }
 
-    function traverse(currentObj: any, currentPath: any) {
+    /**
+     * @param isFieldMap true if the keys of currentObj are field names,
+     * like in the value of 'properties'. Then a key like 'default'
+     * is a field and not a schema keyword.
+     */
+    function traverse(currentObj: any, currentPath: any, isFieldMap: boolean) {
         if (!currentObj || typeof currentObj !== 'object') {
             return;
         }
         Object.keys(currentObj).forEach(attributeName => {
+            if (!isFieldMap && dataKeywords.includes(attributeName)) {
+                return;
+            }
             const schemaObj = currentObj[attributeName];
             if (
                 !currentObj.properties &&
@@ -197,10 +223,14 @@ export function validateFieldsDeep(rxJsonSchema: RxJsonSchema<any>): true {
             }
             let nextPath = currentPath;
             if (attributeName !== 'properties') nextPath = nextPath + '.' + attributeName;
-            traverse(schemaObj, nextPath);
+            traverse(
+                schemaObj,
+                nextPath,
+                !isFieldMap && (attributeName === 'properties' || attributeName === 'patternProperties')
+            );
         });
     }
-    traverse(rxJsonSchema, '');
+    traverse(rxJsonSchema, '', false);
     return true;
 }
 
@@ -303,7 +333,7 @@ export function checkSchema(jsonSchema: RxJsonSchema<any>) {
 
     // check version
     if (!Object.prototype.hasOwnProperty.call(jsonSchema, 'version') ||
-        typeof jsonSchema.version !== 'number' ||
+        !Number.isInteger(jsonSchema.version) ||
         jsonSchema.version < 0
     ) {
         throw newRxError('SC11', {
@@ -314,10 +344,11 @@ export function checkSchema(jsonSchema: RxJsonSchema<any>) {
     validateFieldsDeep(jsonSchema);
     checkPrimaryKey(jsonSchema);
 
+    const primaryPath = getPrimaryFieldOfPrimaryKey(jsonSchema.primaryKey);
     Object.keys(jsonSchema.properties).forEach(key => {
         const value: any = jsonSchema.properties[key];
         // check primary
-        if (key === jsonSchema.primaryKey) {
+        if (key === primaryPath) {
             if (jsonSchema.indexes && jsonSchema.indexes.includes(key)) {
                 throw newRxError('SC13', {
                     value,
@@ -389,7 +420,12 @@ export function checkSchema(jsonSchema: RxJsonSchema<any>) {
                     jsonSchema,
                     fieldName
                 );
-
+                if (!schemaPart || typeof schemaPart !== 'object') {
+                    throw newRxError('SC21', {
+                        index: fieldName,
+                        schema: jsonSchema
+                    });
+                }
 
                 const type: JsonSchemaTypes = schemaPart.type as any;
                 switch (type) {
@@ -495,6 +531,8 @@ export function checkSchema(jsonSchema: RxJsonSchema<any>) {
             return split.join('.');
         })
         .filter(key => key !== '')
+        .filter(key => key.indexOf('.patternProperties.') === -1) // regex in patternProperties not interpreted as array index
+        .filter(key => !isPathInsideDataKeyword(key))
         .filter((elem, pos, arr) => arr.indexOf(elem) === pos) // unique
         .filter(key => { // check if this path defines an index
             const value = getProperty(jsonSchema, key);
@@ -560,5 +598,58 @@ export function checkSchema(jsonSchema: RxJsonSchema<any>) {
                     });
                 }
             });
+
+        /**
+         * Encrypted fields must not be nested inside other encrypted fields.
+         * When a parent path is encrypted, the whole object gets encrypted
+         * as a single string so child paths cannot also be encrypted separately.
+         */
+        jsonSchema.encrypted
+            .forEach(propPath => {
+                const hasEncryptedParent = jsonSchema.encrypted!.some(
+                    otherPath => otherPath !== propPath && propPath.startsWith(otherPath + '.')
+                );
+                if (hasEncryptedParent) {
+                    throw newRxError('SC43', {
+                        field: propPath,
+                        schema: jsonSchema
+                    });
+                }
+            });
+
+        /**
+         * The storage only sees the ciphertext of an encrypted field,
+         * so an index on that field or on a path below it
+         * can never be used to query or sort by the real value.
+         */
+        (jsonSchema.indexes || []).forEach(index => {
+            const indexAsArray = isMaybeReadonlyArray(index) ? index : [index];
+            indexAsArray.forEach(field => {
+                const isEncrypted = jsonSchema.encrypted!.some(
+                    encryptedPath => field === encryptedPath || field.startsWith(encryptedPath + '.')
+                );
+                if (isEncrypted) {
+                    throw newRxError('SC46', {
+                        field,
+                        index,
+                        schema: jsonSchema
+                    });
+                }
+            });
+        });
+
+        if (typeof jsonSchema.primaryKey === 'object') {
+            jsonSchema.primaryKey.fields.forEach(field => {
+                const isEncrypted = jsonSchema.encrypted!.some(
+                    encryptedPath => field === encryptedPath || field.startsWith(encryptedPath + '.')
+                );
+                if (isEncrypted) {
+                    throw newRxError('SC47', {
+                        field,
+                        schema: jsonSchema
+                    });
+                }
+            });
+        }
     }
 }

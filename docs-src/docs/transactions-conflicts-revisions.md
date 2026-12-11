@@ -5,6 +5,9 @@ description: Learn RxDB's approach to local and replication conflicts. Discover 
 image: /headers/transactions-conflicts-revisions.jpg
 ---
 
+import {DocsAnimation} from '@site/src/components/docs-animation';
+import {ConflictHandling} from '@site/src/components/animations/conflict-handling';
+
 # Transactions, Conflicts and Revisions
 
 In contrast to most SQL databases, RxDB does not have the concept of relational ACID transactions. Instead, RxDB has to apply different techniques that better suit the offline-first, client-side world where it is not possible to create a transaction between multiple maybe-offline client devices.
@@ -40,7 +43,7 @@ Each document is stored together with its revision string, that looks like `1-9d
 - The revision height, a number that starts with `1` and is increased with each write to that document.
 - The database instance token.
 
-An operation to the RxDB data layer does not only contain the new document data, but also the previous document data with its revision string. If the previous revision matches the revision that is currently stored in the database, the write operation can succeed. If the previous revision is **different** than the revision that is currently stored in the database, the operation will throw a `409 CONFLICT` error.
+An operation to the RxDB data layer does not only contain the new document data, but also the previous document data with its revision string. If the previous revision matches the revision that is currently stored in the database, the write operation can succeed. If the previous revision is **different** than the revision that is currently stored in the database, the operation will throw a [`409 CONFLICT`](./errors.md#CONFLICT) error.
 
 ## Conflicts
 
@@ -50,7 +53,7 @@ There are two types of conflicts in RxDB, the **local conflict** and the **repli
 
 A local conflict can happen when a write operation assumes a different previous document state, than what is currently stored in the database. This can happen when multiple parts of your application do simultaneous writes to the same document. This can happen on a single browser tab, or when multiple tabs write at once or when a write appears while the document gets replicated from a remote server replication.
 
-When a local conflict appears, RxDB will throw a `409 CONFLICT` error. The calling code must then handle the error properly, depending on the application logic.
+When a local conflict appears, RxDB will throw a [`409 CONFLICT`](./errors.md#CONFLICT) error. The calling code must then handle the error properly, depending on the application logic.
 
 Instead of handling local conflicts, in most cases it is easier to ensure that they cannot happen, by using `incremental` database operations like [incrementalModify()](./rx-document.md), [incrementalPatch()](./rx-document.md) or [incrementalUpsert()](./rx-collection.md). These write operations have a built-in way to handle conflicts by re-applying the mutation functions to the conflicting document state.
 
@@ -58,9 +61,27 @@ Instead of handling local conflicts, in most cases it is easier to ensure that t
 
 A replication conflict appears when multiple clients write to the same documents at once and these documents are then replicated to the backend server. 
 
+<DocsAnimation subtitle="Two offline edits of the same document resolved into one revision">
+<ConflictHandling />
+</DocsAnimation>
+
 When you replicate with the [GraphQL replication](./replication-graphql.md) and the [replication primitives](./replication.md), RxDB assumes that conflicts are **detected** and **resolved** at the client side.
 
-When a document is sent to the backend and the backend detected a conflict (by comparing revisions or other properties), the backend will respond with the actual document state so that the client can compare this with the local document state and create a new, resolved document state that is then pushed to the server again. You can read more about the replication conflicts [here](./replication.md#conflict-handling).
+When a document is sent to the backend and the backend detected a conflict (by comparing revisions or other properties), the backend will respond with the actual document state so that the client can compare this with the local document state and create a new, resolved document state that is then pushed to the server again.
+
+When multiple clients (or the server) modify the same document at the same time (or when they are offline), it can happen that a conflict arises during the replication.
+
+<p align="center"><img src="./files/replication-conflict.svg" alt="RxDB replication conflict" width="780" /></p>
+
+In the case above, the client would tell the master to move the document state from `B1` to `C2` by calling `pushHandler()`. But because the actual master state is `C1` and not `B1`, the master would reject the write by sending back the actual master state `C1`. 
+**RxDB resolves all conflicts on the client** so it would call the conflict handler of the [RxCollection](./rx-collection.md) and create a new document state `D` that can then be written to the master.
+
+<p align="center"><img src="./files/replication-conflict-resolved.svg" alt="RxDB replication conflict resolved on the client" width="780" /></p>
+
+The default conflict handler will always drop the fork state and use the master state. This ensures that clients that are offline for a very long time, do not accidentally overwrite other people's changes when they go online again.
+You can specify a custom conflict handler by setting the property `conflictHandler` when calling `addCollection()`, like shown in the next section.
+
+Each conflict that the remote reports in the response of the push handler is also emitted on the [`conflict$` observable of the RxReplicationState](./rx-replication-state.md#observable), together with the resolved document state.
 
 
 ## Custom conflict handler
@@ -74,27 +95,36 @@ Because the conflict handler also is used for conflict detection, it will run ma
 Lets have a look at the [default conflict handler](https://github.com/pubkey/rxdb/blob/master/src/replication-protocol/default-conflict-handler.ts) of RxDB to learn how to create a custom one:
 
 ```ts
-import { deepEqual } from 'rxdb/plugins/utils';
+import {
+    deepEqual,
+    flatClone
+} from '../plugins/utils/index.ts';
+import { stripAttachmentsDataFromDocument } from '../rx-storage-helper.ts';
+import type { RxConflictHandler, RxDocumentData } from '../types';
+
 export const defaultConflictHandler: RxConflictHandler<any> = {
-    isEqual(a, b) {
+    isEqual(a, b, _ctx) {
+        a = addAttachmentsIfNotExists(a);
+        b = addAttachmentsIfNotExists(b);
+
         /**
-         * isEqual() is used to detect conflicts or to detect if a
-         * document has to be pushed to the remote.
          * If the documents are deep equal,
          * we have no conflict.
-         * Because deepEqual is CPU expensive, on your custom conflict handler you might only
-         * check some properties, like the updatedAt time or revisions
-         * for better performance.
-         */
-        return deepEqual(a, b);
+         * On your custom conflict handler you might only
+         * check some properties, like the updatedAt time,
+         * for better performance, because deepEqual is expensive.
+        */
+        const ret = deepEqual(
+            stripAttachmentsDataFromDocument(a),
+            stripAttachmentsDataFromDocument(b)
+        );
+
+        return ret;
     },
     resolve(i) {
         /**
          * The default conflict handler will always
          * drop the fork state and use the master state instead.
-         * 
-         * In your custom conflict handler you likely want to merge properties
-         * of the realMasterState and the newDocumentState instead.
          */
         return i.realMasterState;
     }

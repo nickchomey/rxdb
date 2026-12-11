@@ -1,4 +1,10 @@
-import { Client, createClient } from 'graphql-ws';
+/**
+ * Import from 'graphql-ws/client' instead of 'graphql-ws' so that
+ * only the zero-dependency client is bundled. The package root also
+ * contains the server code which pulls in the whole graphql package.
+ * @link https://github.com/enisdenjo/graphql-ws/blob/master/CHANGELOG.md#600
+ */
+import { Client, createClient } from 'graphql-ws/client';
 import { getFromMapOrCreate, getFromMapOrThrow } from '../../plugins/utils/index.ts';
 import { WebSocket } from 'ws';
 import { RxGraphQLPullWSOptions } from '../../types';
@@ -14,15 +20,22 @@ export const GRAPHQL_WEBSOCKET_BY_URL: Map<string, WebsocketWithRefCount> = new 
 
 export function getGraphQLWebSocket(
     url: string,
-    headers?: { [k: string]: string; },
+    headers?: { [k: string]: string; } | (() => { [k: string]: string; }),
     options: RxGraphQLPullWSOptions = {},
+    socketKey: string = url
 ): Client {
 
     const has = getFromMapOrCreate(
         GRAPHQL_WEBSOCKET_BY_URL,
-        url,
+        socketKey,
         () => {
-            const connectionParamsHeaders = headers ? { headers } : undefined;
+            /**
+             * graphql-ws calls this function each time it opens a connection,
+             * so that a reconnect uses the headers that are set at that time.
+             */
+            const connectionParamsHeaders = headers ? () => ({
+                headers: typeof headers === 'function' ? headers() : headers
+            }) : undefined;
             const wsClient = createClient({
                 ...options,
                 url,
@@ -45,12 +58,12 @@ export function getGraphQLWebSocket(
 
 
 export function removeGraphQLWebSocketRef(
-    url: string
+    socketKey: string
 ) {
-    const obj = getFromMapOrThrow(GRAPHQL_WEBSOCKET_BY_URL, url);
+    const obj = getFromMapOrThrow(GRAPHQL_WEBSOCKET_BY_URL, socketKey);
     obj.refCount = obj.refCount - 1;
     if (obj.refCount === 0) {
-        GRAPHQL_WEBSOCKET_BY_URL.delete(url);
+        GRAPHQL_WEBSOCKET_BY_URL.delete(socketKey);
         obj.socket.dispose();
     }
 }

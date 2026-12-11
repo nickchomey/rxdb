@@ -5,6 +5,9 @@ description: Enhance your RxDB workflow with pre and post hooks. Quickly add cus
 image: /headers/middleware.jpg
 ---
 
+import {DocsAnimation} from '@site/src/components/docs-animation';
+import {MiddlewareHook} from '@site/src/components/animations/middleware-hook';
+
 # Middleware
 RxDB middleware-hooks (also called pre and post hooks) are functions which are passed control during execution of asynchronous functions.
 The hooks are specified on RxCollection-level and help to create a clear what-happens-when-structure of your code.
@@ -12,6 +15,10 @@ The hooks are specified on RxCollection-level and help to create a clear what-ha
 Hooks can be defined to run **parallel** or **in series** one after another.
 Hooks can be **synchronous** or **asynchronous** when they return a `Promise`.
 To stop the operation at a specific hook, throw an error.
+
+<DocsAnimation subtitle="A preInsert hook changing a document before it is stored">
+<MiddlewareHook />
+</DocsAnimation>
 
 ## List
 RxDB supports the following hooks:
@@ -25,8 +32,8 @@ RxDB supports the following hooks:
 
 
 ### Why is there no validate-hook?
-Different to mongoose, the validation on document-data is running on the field-level for every change to a document.
-This means if you set the value `lastName` of a RxDocument, then the validation will only run on the changed field, not the whole document.
+In contrast to mongoose, the validation of the document data is not part of the middleware.
+The [schema validation](./schema-validation.md) is a wrapper around the [RxStorage](./rx-storage.md) and validates the whole document on every write of an [RxDocument](./rx-document.md), after the `preInsert` and `preSave` hooks have run.
 Therefore it is not useful to have validate-hooks when a document is written to the database.
 
 ## Use Cases
@@ -53,11 +60,11 @@ An insert-hook receives the data-object of the new document.
 - RxCollection.insert is called
 - preInsert series-hooks
 - preInsert parallel-hooks
-- schema validation runs
+- [schema validation](./schema-validation.md) runs
 - new document is written to database
+- event is emitted to [RxDatabase](./rx-database.md) and [RxCollection](./rx-collection.md)
 - postInsert series-hooks
 - postInsert parallel-hooks
-- event is emitted to [RxDatabase](./rx-database.md) and [RxCollection](./rx-collection.md)
 
 #### preInsert
 
@@ -107,15 +114,16 @@ myCollection.postInsert(function(plainData, rxDocument){
 
 ### Save
 A save-hook receives the document which is saved.
+The save-hooks run when an existing document is changed with `patch()`, `modify()`, `update()`, `incrementalPatch()`, `incrementalModify()`, or `incrementalUpdate()`, when an upsert writes to a document that already exists, and when an [attachment](./rx-attachment.md) is added or removed.
 
 #### lifecycle
-- RxDocument.save is called
+- RxDocument.patch or another method that changes an existing document is called
 - preSave series-hooks
 - preSave parallel-hooks
 - updated document is written to database
+- event is emitted to RxDatabase and RxCollection
 - postSave series-hooks
 - postSave parallel-hooks
-- event is emitted to RxDatabase and RxCollection
 
 #### preSave
 
@@ -172,9 +180,9 @@ A remove-hook receives the document which is removed.
 - preRemove series-hooks
 - preRemove parallel-hooks
 - deleted document is written to database
+- event is emitted to RxDatabase and RxCollection
 - postRemove series-hooks
 - postRemove parallel-hooks
-- event is emitted to RxDatabase and RxCollection
 
 #### preRemove
 

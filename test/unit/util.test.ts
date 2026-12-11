@@ -28,7 +28,13 @@ import {
     trimDots,
     parseRevision,
     getHeightOfRevision,
-    createRevision
+    sortObject,
+    createRevision,
+    flattenObject,
+    getFromObjectOrThrow,
+    createPromiseWithResolvers,
+    promiseWaitSkippable,
+    deepEqual
 } from '../../plugins/core/index.mjs';
 import config from './config.ts';
 
@@ -78,6 +84,27 @@ describe('util.test.js', () => {
         });
     });
     describe('.sortObject()', () => {
+        it('should not mutate the arrays of the given object', () => {
+            const input = {
+                b: ['b', 'a', 'c'],
+                a: {
+                    nested: ['z', 'y']
+                }
+            };
+            const sorted = sortObject(input);
+            assert.deepStrictEqual(sorted, {
+                a: {
+                    nested: ['y', 'z']
+                },
+                b: ['a', 'b', 'c']
+            });
+            assert.deepStrictEqual(input.b, ['b', 'a', 'c']);
+            assert.deepStrictEqual(input.a.nested, ['z', 'y']);
+
+            const inputArray = ['b', 'a'];
+            assert.deepStrictEqual(sortObject(inputArray), ['a', 'b']);
+            assert.deepStrictEqual(inputArray, ['b', 'a']);
+        });
     });
     describe('.trimDots()', () => {
         it('should return the same string when no boundary dots exist', () => {
@@ -119,6 +146,47 @@ describe('util.test.js', () => {
             const result = trimDots(str);
             assert.strictEqual(result, str);
             assert.ok(result === str);
+        });
+    });
+    describe('.flattenObject()', () => {
+        it('should flatten nested objects', () => {
+            assert.deepStrictEqual(
+                flattenObject({ a: { b: 1 }, c: 2 }),
+                { 'a.b': 1, c: 2 }
+            );
+        });
+        it('should keep keys with null values', () => {
+            assert.deepStrictEqual(
+                flattenObject({ a: null, b: 1 }),
+                { a: null, b: 1 }
+            );
+            assert.deepStrictEqual(
+                flattenObject({ a: { b: null } }),
+                { 'a.b': null }
+            );
+        });
+    });
+    describe('.getFromObjectOrThrow()', () => {
+        it('should return falsy values that exist in the object', () => {
+            assert.strictEqual(getFromObjectOrThrow({ a: 0 }, 'a'), 0);
+            assert.strictEqual(getFromObjectOrThrow({ a: '' }, 'a'), '');
+            assert.strictEqual(getFromObjectOrThrow({ a: false }, 'a'), false);
+        });
+        it('should throw for missing keys', () => {
+            assert.throws(() => getFromObjectOrThrow({ a: 1 }, 'b'));
+        });
+    });
+    describe('.deepEqual()', () => {
+        it('should compare plain objects that have fields named toString or valueOf', () => {
+            assert.strictEqual(deepEqual({ toString: 'a' }, { toString: 'a' }), true);
+            assert.strictEqual(deepEqual({ toString: 'a' }, { toString: 'b' }), false);
+            assert.strictEqual(deepEqual({ valueOf: 1 }, { valueOf: 1 }), true);
+            assert.strictEqual(deepEqual({ valueOf: 1 }, { valueOf: 2 }), false);
+            assert.strictEqual(deepEqual({ valueOf: 1, foo: 'a' }, { valueOf: 1, foo: 'b' }), false);
+        });
+        it('should still compare by valueOf() when it is a function', () => {
+            assert.strictEqual(deepEqual(new Date(5), new Date(5)), true);
+            assert.strictEqual(deepEqual(new Date(5), new Date(6)), false);
         });
     });
     describe('.recursiveDeepCopy()', () => {
@@ -558,6 +626,32 @@ describe('util.test.js', () => {
             it(`should throw error for #${i} argument`, () => {
                 assert.throws(() => ensureInteger(value));
             });
+        });
+    });
+    describe('.createPromiseWithResolvers()', () => {
+        it('should resolve the promise from the outside', async () => {
+            const { promise, resolve } = createPromiseWithResolvers<string>();
+            resolve('foobar');
+            assert.strictEqual(await promise, 'foobar');
+        });
+        it('should reject the promise from the outside', async () => {
+            const { promise, reject } = createPromiseWithResolvers<string>();
+            reject(new Error('foobar'));
+            await assert.rejects(promise, /foobar/);
+        });
+    });
+    describe('.promiseWaitSkippable()', () => {
+        it('should resolve after the time', async () => {
+            const startTime = Date.now();
+            await promiseWaitSkippable(50).promise;
+            assert.ok(Date.now() - startTime >= 40);
+        });
+        it('should resolve directly when skipped', async () => {
+            const startTime = Date.now();
+            const { promise, skip } = promiseWaitSkippable(10000);
+            skip();
+            await promise;
+            assert.ok(Date.now() - startTime < 5000);
         });
     });
     describe('.batchArray()', () => {

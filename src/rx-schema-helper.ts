@@ -10,6 +10,7 @@ import type {
     StringKeys
 } from './types/index.d.ts';
 import {
+    clone,
     ensureNotFalsy,
     flatClone,
     getProperty,
@@ -291,7 +292,7 @@ export function fillWithDefaultSettings<T = any>(
 
     // make indexes unique
     const hasIndex = new Set<string>();
-    useIndexes.filter(index => {
+    schemaObj.indexes = useIndexes.filter(index => {
         const indexStr = index.join(',');
         if (hasIndex.has(indexStr)) {
             return false;
@@ -300,8 +301,6 @@ export function fillWithDefaultSettings<T = any>(
             return true;
         }
     });
-
-    schemaObj.indexes = useIndexes;
 
     return schemaObj as any;
 }
@@ -367,7 +366,17 @@ export function fillObjectWithDefaults(rxSchema: RxSchema<any>, obj: any): any {
     for (let i = 0; i < defaultKeys.length; ++i) {
         const key = defaultKeys[i];
         if (obj[key] === undefined) {
-            obj[key] = rxSchema.defaultValues[key];
+            const val = rxSchema.defaultValues[key];
+            if (typeof val === 'object' && val !== null) {
+                /**
+                 * Deep clone so that nested objects and arrays
+                 * of the default value are not shared with the schema
+                 * or with other filled objects.
+                 */
+                obj[key] = clone(val);
+            } else {
+                obj[key] = val;
+            }
         }
     }
     return obj;

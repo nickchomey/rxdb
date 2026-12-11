@@ -13,7 +13,9 @@ import type {
 import {
     createRevision,
     flatClone,
-    now
+    now,
+    hasOwnProperty,
+    setOwnProperty
 } from './plugins/utils/index.ts';
 import {
     fillObjectWithDefaults,
@@ -21,7 +23,11 @@ import {
 } from './rx-schema-helper.ts';
 import type { RxSchema } from './rx-schema.ts';
 import { runAsyncPluginHooks } from './hooks.ts';
-import { getAllCollectionDocuments } from './rx-database-internal-store.ts';
+import {
+    INTERNAL_CONTEXT_MIGRATION_STATUS,
+    getAllCollectionDocuments
+} from './rx-database-internal-store.ts';
+import { prepareQuery } from './rx-query-helper.ts';
 import { flatCloneDocWithMeta } from './rx-storage-helper.ts';
 import { overwritable } from './overwritable.ts';
 import type { RxCollectionBase } from './rx-collection.ts';
@@ -30,14 +36,21 @@ import { newRxError } from './rx-error.ts';
 /**
  * fills in the default data.
  * This also clones the data.
+ * When an RxDocument instance is given, its current document data
+ * is used without the internal fields and without the attachments.
  */
 export function fillObjectDataBeforeInsert<RxDocType>(
     schema: RxSchema<RxDocType>,
-    data: Partial<RxDocumentData<RxDocType>> | any
+    data: Partial<RxDocumentData<RxDocType>> | any,
+    skipPrimaryKeyFill: boolean = false
 ): RxDocumentData<RxDocType> {
-    data = flatClone(data);
+    /**
+     * An RxDocument instance is detected by its property and not with isRxDocument(),
+     * because importing rx-document.ts here would be a circular dependency.
+     */
+    data = data && data.isInstanceOfRxDocument ? data.toMutableJSON() : flatClone(data);
     data = fillObjectWithDefaults(schema, data);
-    if (typeof schema.jsonSchema.primaryKey !== 'string') {
+    if (!skipPrimaryKeyFill && typeof schema.jsonSchema.primaryKey !== 'string') {
         data = fillPrimaryKey(
             schema.primaryPath,
             schema.jsonSchema,
@@ -95,13 +108,13 @@ export async function normalizeInlineAttachments(
             ) {
                 throw newRxError('AT2', { obj: att });
             }
-            if (Object.prototype.hasOwnProperty.call(attachmentMap, att.id)) {
+            if (hasOwnProperty(attachmentMap, att.id)) {
                 throw newRxError('AT3', { obj: att });
             }
-            attachmentMap[att.id] = {
+            setOwnProperty(attachmentMap, att.id, {
                 type: att.type,
                 data: att.data
-            };
+            });
         }
         entries = Object.entries(attachmentMap);
         await Promise.all(
@@ -156,7 +169,7 @@ export async function removeCollectionStorages(
     databaseName: string,
     collectionName: string,
     multiInstance: boolean,
-    password?: string,
+    password?: string | any,
     /**
      * If no hash function is provided,
      * we assume that the whole internal store is removed anyway
@@ -199,6 +212,13 @@ export async function removeCollectionStorages(
         }
     });
 
+    /**
+     * A collection can have multiple meta documents, one per schema version.
+     * The postRemoveRxCollection hooks work on the collection name,
+     * so they must run only once.
+     */
+    const hookRow = removeStorages.find(row => row.isCollection);
+
     // remove all the storages
     await Promise.all(
         removeStorages
@@ -220,7 +240,7 @@ export async function removeCollectionStorages(
                     devMode: overwritable.isDevMode()
                 });
                 await storageInstance.remove();
-                if (row.isCollection) {
+                if (row === hookRow) {
                     await runAsyncPluginHooks('postRemoveRxCollection', {
                         storage,
                         databaseName: databaseName,
@@ -232,7 +252,26 @@ export async function removeCollectionStorages(
 
     // remove the meta documents
     if (hashFunction) {
-        const writeRows = relevantCollectionMetaDocs.map(doc => {
+        const migrationStatusDocs = await databaseInternalStorage.query(
+            prepareQuery<InternalStoreDocType<any>>(
+                databaseInternalStorage.schema,
+                {
+                    selector: {
+                        context: INTERNAL_CONTEXT_MIGRATION_STATUS,
+                        'data.collectionName': collectionName,
+                        _deleted: {
+                            $eq: false
+                        }
+                    },
+                    sort: [{ id: 'asc' }],
+                    skip: 0
+                }
+            )
+        );
+        const writeRows = [
+            ...relevantCollectionMetaDocs,
+            ...migrationStatusDocs.documents
+        ].map(doc => {
             const writeDoc = flatCloneDocWithMeta(doc);
             writeDoc._deleted = true;
             writeDoc._meta.lwt = now();
@@ -259,6 +298,35 @@ export function ensureRxCollectionIsNotClosed(
     if (collection.closed) {
         throw newRxError(
             'COL21',
+            {
+                collection: collection.name,
+                version: collection.schema.version
+            }
+        );
+    }
+}
+
+/**
+ * Asserts that a write to the given collection is currently allowed.
+ * Throws if the collection is closed or if a schema migration is
+ * pending or running, in which cases external writes would either
+ * fail or conflict with the migration replication.
+ */
+export function isWriteAllowed(
+    collection: RxCollection | RxCollectionBase<any, any, any, any, any>
+) {
+    if (collection.closed) {
+        throw newRxError(
+            'COL21',
+            {
+                collection: collection.name,
+                version: collection.schema.version
+            }
+        );
+    }
+    if (collection.migrationInProgress) {
+        throw newRxError(
+            'COL25',
             {
                 collection: collection.name,
                 version: collection.schema.version

@@ -15,19 +15,24 @@ import {
 } from './check-schema.ts';
 import {
     checkOrmDocumentMethods,
-    checkOrmMethods
+    checkOrmMethods,
+    RX_ATTACHMENT_RESERVED_NAMES
 } from './check-orm.ts';
 import { checkMigrationStrategies } from './check-migration-strategies.ts';
 import {
     ensureCollectionNameValid,
     ensureDatabaseNameIsValid
 } from './unallowed-properties.ts';
-import { checkMangoQuery, checkQuery, isQueryAllowed } from './check-query.ts';
+import { checkMangoQuery, checkQuery, ensureCountQueryWriteMethodsThrow, isQueryAllowed } from './check-query.ts';
 import { newRxError } from '../../rx-error.ts';
 import { DeepReadonly } from '../../types/util.ts';
 import { deepFreeze } from '../../plugins/utils/index.ts';
-import { checkWriteRows, ensurePrimaryKeyValid } from './check-document.ts';
+import { checkWriteRows, ensurePathCanBeObserved, ensurePrimaryKeyValid } from './check-document.ts';
 import { addDevModeTrackingIframe } from './dev-mode-tracking.ts';
+import {
+    rememberResetCollectionOnSchemaChange,
+    resetCollectionsWithChangedSchema
+} from './reset-on-schema-change.ts';
 
 export * from './check-schema.ts';
 export * from './unallowed-properties.ts';
@@ -81,12 +86,24 @@ export const RxDBDevModePlugin: RxPlugin = {
                     '🤗 Hint: To get the most out of RxDB, check out the Premium Plugins',
                     'to get access to faster storages and more professional features: https://rxdb.info/premium/?console=dev-mode ',
                     '',
+                    '💬 Need help? The RxDB Discord is the fastest place to reach maintainers: https://rxdb.info/chat/?console=dev-mode ',
+                    '',
                     'You can disable this warning by calling disableWarnings() from the dev-mode plugin.',
                     // '',
                     // 'Also take part in the RxDB User Survey: https://rxdb.info/survey.html',
                     '---------------------------------------------------------------------'
                 ].join('\n')
             );
+        }
+    },
+    prototypes: {
+        RxDocument: (proto: any) => {
+            const getObservable = proto.get$;
+            proto.get$ = function (this: RxDocument, path: string) {
+                const ret = getObservable.call(this, path);
+                ensurePathCanBeObserved(this.collection.schema.jsonSchema, path);
+                return ret;
+            };
         }
     },
     overwritable: {
@@ -138,8 +155,10 @@ Docs: ${err.docs}`;
             }
         },
         createRxDatabase: {
-            after: async function (args) {
-            }
+            after: rememberResetCollectionOnSchemaChange
+        },
+        preAddRxCollections: {
+            before: resetCollectionsWithChangedSchema
         },
         preCreateRxCollection: {
             after: function (args: RxCollectionCreator<any> & { name: string; }) {
@@ -171,6 +190,7 @@ Docs: ${err.docs}`;
         preCreateRxQuery: {
             after: function (args) {
                 checkQuery(args);
+                ensureCountQueryWriteMethodsThrow();
             }
         },
         prePrepareQuery: {
@@ -180,7 +200,7 @@ Docs: ${err.docs}`;
         },
         preStorageWrite: {
             before: (args) => {
-                checkWriteRows(args.storageInstance, args.rows);
+                checkWriteRows(args.storageInstance, args.rows, args.context);
             }
         },
         createRxCollection: {
@@ -188,7 +208,7 @@ Docs: ${err.docs}`;
                 // check ORM-methods
                 checkOrmMethods(args.creator.statics);
                 checkOrmMethods(args.creator.methods);
-                checkOrmMethods(args.creator.attachments);
+                checkOrmMethods(args.creator.attachments, RX_ATTACHMENT_RESERVED_NAMES);
 
                 // check migration strategies
                 if (args.creator.schema && args.creator.migrationStrategies) {

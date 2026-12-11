@@ -5,6 +5,7 @@ import {
 } from '../../plugins/storage-dexie/index.mjs';
 import { getRxStorageRemoteWebsocket } from '../../plugins/storage-remote-websocket/index.mjs';
 import { getRxStorageMemory } from '../../plugins/storage-memory/index.mjs';
+import { getRxStorageIpcRenderer } from '../../plugins/electron/index.mjs';
 import { getRxStorageDenoKV } from '../../plugins/storage-denokv/index.mjs';
 import { getRxStorageLocalstorage, getLocalStorageMock } from '../../plugins/storage-localstorage/index.mjs';
 import { getRxStorageSQLiteTrial, getSQLiteBasicsNodeNative } from '../../plugins/storage-sqlite/index.mjs';
@@ -23,12 +24,10 @@ import {
     indexedDB as fakeIndexedDB,
     IDBKeyRange as fakeIDBKeyRange
 } from 'fake-indexeddb';
-import parallel from 'mocha.parallel';
 
 import { createRequire } from 'node:module';
 import {
     DEFAULT_STORAGE,
-    ENV_VARIABLES,
     getConfig,
     isDeno,
     isFastMode,
@@ -48,9 +47,6 @@ export function getRootPath() {
     const rootPath = path.join(__dirname, '../../');
     return rootPath;
 }
-
-
-export const describeParallel: typeof describe = ENV_VARIABLES.NODE_ENV === 'fast' ? parallel : describe;
 
 const localStorageMock = getLocalStorageMock();
 
@@ -277,10 +273,36 @@ export function getStorage(storageKey: string): RxTestStorage {
                 hasReplication: true
             };
             break;
+        /**
+         * Runs inside of the renderer process of an electron app
+         * where the main process exposes the storage,
+         * see test/electron/main.mjs
+         */
+        case 'electron-ipc':
+            const getElectronIpcStorage = () => getRxStorageIpcRenderer({
+                key: 'rxdb-unit-test-storage',
+                ipcRenderer: (window as any).ipcRenderer,
+                mode: 'storage'
+            });
+            return {
+                name: storageKey,
+                getStorage: () => wrappedValidateAjvStorage({ storage: getElectronIpcStorage() }),
+                getPerformanceStorage() {
+                    return {
+                        storage: getElectronIpcStorage(),
+                        description: 'electron-ipc+memory'
+                    };
+                },
+                hasPersistence: true,
+                hasMultiInstance: true,
+                hasAttachments: true,
+                hasReplication: true
+            };
+            break;
         case 'denokv':
             return {
                 name: storageKey,
-                getStorage: () => wrappedValidateAjvStorage({ storage: getRxStorageDenoKV() as any }),
+                getStorage: () => wrappedValidateAjvStorage({ storage: getRxStorageDenoKV() }),
                 getPerformanceStorage() {
                     return {
                         description: 'denokv',

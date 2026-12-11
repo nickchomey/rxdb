@@ -1,9 +1,9 @@
 import type { RxCleanupPolicy, RxState } from '../../types/index.d.ts';
 import { PROMISE_RESOLVE_TRUE } from '../../plugins/utils/index.ts';
 import { REPLICATION_STATE_BY_COLLECTION } from '../replication/index.ts';
-import { DEFAULT_CLEANUP_POLICY } from './cleanup-helper.ts';
+import { DEFAULT_CLEANUP_POLICY, awaitReplicationInSyncOrCanceled } from './cleanup-helper.ts';
 import { initialCleanupWait } from './cleanup.ts';
-import { firstValueFrom } from 'rxjs';
+import { Subscription, firstValueFrom } from 'rxjs';
 
 let RXSTATE_CLEANUP_QUEUE: Promise<any> = PROMISE_RESOLVE_TRUE;
 
@@ -50,7 +50,7 @@ export async function cleanupRxState(
                 await Promise.all(
                     replicationStates.map(replicationState => {
                         if (!replicationState.isStopped()) {
-                            return replicationState.awaitInSync();
+                            return awaitReplicationInSyncOrCanceled(replicationState);
                         }
                     })
                 );
@@ -65,7 +65,33 @@ export async function cleanupRxState(
                     return true;
                 }
                 await rxDatabase.requestIdlePromise();
-                return state._cleanup();
+                if (rxCollection.closed) {
+                    return true;
+                }
+                /**
+                 * The collection can be closed while the cleanup is running.
+                 * Then the cleanup run ends without an error.
+                 * A step of the cleanup that runs on the closed collection
+                 * might never settle, and this queue is shared by all
+                 * databases, so it must not wait for that step.
+                 */
+                const closedSub = new Subscription();
+                const closedPromise = new Promise<boolean>(res => {
+                    closedSub.add(rxCollection.closed$.subscribe(() => res(true)));
+                });
+                try {
+                    return await Promise.race([
+                        state._cleanup(),
+                        closedPromise
+                    ]);
+                } catch (err) {
+                    if (rxCollection.closed) {
+                        return true;
+                    }
+                    throw err;
+                } finally {
+                    closedSub.unsubscribe();
+                }
             });
         isDone = await RXSTATE_CLEANUP_QUEUE;
     }

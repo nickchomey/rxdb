@@ -40,11 +40,14 @@ import type {
 } from './couchdb-types.ts';
 import {
     couchDBDocToRxDocData,
+    couchDBChangesDocsToRxDocData,
     mergeUrlQueryParams,
     couchSwapPrimaryToId,
-    getDefaultFetch
+    getDefaultFetch,
+    getCouchDBResponseJson,
+    removeCredentialsFromUrl
 } from './couchdb-helper.ts';
-import { awaitRetry } from '../replication/replication-helper.ts';
+import { awaitRetry, openStreamWhileStarted } from '../replication/replication-helper.ts';
 
 export * from './couchdb-helper.ts';
 export * from './couchdb-types.ts';
@@ -124,13 +127,36 @@ export function replicateCouchDB<RxDocType>(
                         args: { jsonResponse }
                     });
                 }
-                const documents: WithDeleted<RxDocType>[] = jsonResponse.results
-                    .map(row => couchDBDocToRxDocData(collection.schema.primaryPath, ensureNotFalsy(row.doc)));
+                const documents: WithDeleted<RxDocType>[] = await couchDBChangesDocsToRxDocData(
+                    collection,
+                    jsonResponse.results.map(row => ensureNotFalsy(row.doc))
+                );
+                const checkpoint = {
+                    sequence: jsonResponse.last_seq
+                };
+                /**
+                 * Tombstones of documents that are not stored locally
+                 * are not returned. So a full page of changes can result
+                 * in fewer documents than the batchSize, which the replication
+                 * would see as the end of the data.
+                 * In that case the next page is fetched and added to the result.
+                 */
+                if (
+                    documents.length < batchSize &&
+                    jsonResponse.results.length === batchSize
+                ) {
+                    const next = await ensureNotFalsy(replicationPrimitivesPull).handler(
+                        checkpoint,
+                        batchSize
+                    );
+                    return {
+                        documents: documents.concat(next.documents),
+                        checkpoint: next.checkpoint
+                    };
+                }
                 return {
                     documents,
-                    checkpoint: {
-                        sequence: jsonResponse.last_seq
-                    }
+                    checkpoint
                 };
             },
             batchSize: ensureNotFalsy(options.pull).batchSize,
@@ -157,8 +183,9 @@ export function replicateCouchDB<RxDocType>(
                  * First get the current master state from the remote
                  * to check for conflicts
                  */
+                const docsByIdUrl = options.url + '_all_docs?' + mergeUrlQueryParams({});
                 const docsByIdResponse = await replicationState.fetch(
-                    options.url + '_all_docs?' + mergeUrlQueryParams({}),
+                    docsByIdUrl,
                     {
                         method: 'POST',
                         headers: {
@@ -171,7 +198,11 @@ export function replicateCouchDB<RxDocType>(
                         })
                     }
                 );
-                const docsByIdRows: CouchAllDocsResponse = await docsByIdResponse.json();
+                const docsByIdRows = await getCouchDBResponseJson<CouchAllDocsResponse>(
+                    docsByIdResponse,
+                    docsByIdUrl,
+                    json => !!json && Array.isArray(json.rows)
+                );
                 const nonConflictRows: typeof rows = [];
                 const remoteRevById = new Map<string, string>();
                 await Promise.all(
@@ -220,14 +251,22 @@ export function replicateCouchDB<RxDocType>(
                         body: JSON.stringify(body)
                     }
                 );
-                const responseJson: CouchBulkDocResultRow[] = await response.json();
+                const responseJson = await getCouchDBResponseJson<CouchBulkDocResultRow[]>(
+                    response,
+                    url,
+                    json => Array.isArray(json)
+                );
 
                 // get conflicting writes
                 const conflictAgainIds: string[] = [];
                 responseJson.forEach(writeResultRow => {
                     const isConflict = writeResultRow.error === 'conflict';
                     if (!writeResultRow.ok && !isConflict) {
-                        throw newRxError('SNH', { args: { writeResultRow } });
+                        throw newRxError('RC_COUCHDB_3', {
+                            url: removeCredentialsFromUrl(url),
+                            status: response.status,
+                            body: writeResultRow
+                        });
                     }
                     if (isConflict) {
                         conflictAgainIds.push(writeResultRow.id);
@@ -243,7 +282,11 @@ export function replicateCouchDB<RxDocType>(
                     keys: JSON.stringify(conflictAgainIds)
                 });
                 const conflictResponse = await replicationState.fetch(getConflictDocsUrl);
-                const conflictResponseJson: CouchAllDocsResponse = await conflictResponse.json();
+                const conflictResponseJson = await getCouchDBResponseJson<CouchAllDocsResponse>(
+                    conflictResponse,
+                    getConflictDocsUrl,
+                    json => !!json && Array.isArray(json.rows)
+                );
                 conflictResponseJson.rows.forEach(conflictAgainRow => {
                     conflicts.push(couchDBDocToRxDocData(collection.schema.primaryPath, conflictAgainRow.doc));
                 });
@@ -272,14 +315,14 @@ export function replicateCouchDB<RxDocType>(
      * Use long polling to get live changes for the pull.stream$
      */
     if (options.live && options.pull) {
-        const startBefore = replicationState.start.bind(replicationState);
-        replicationState.start = () => {
+        openStreamWhileStarted(replicationState, () => {
+            const abortController = new AbortController();
             let since: string | number = 'now';
             const batchSize = options.pull && options.pull.batchSize ? options.pull.batchSize : 20;
 
             (async () => {
                 let lastRequestStartTime = now();
-                while (!replicationState.isStopped()) {
+                while (!abortController.signal.aborted) {
                     const url = options.url + '_changes?' + mergeUrlQueryParams({
                         style: 'all_docs',
                         feed: 'longpoll',
@@ -293,8 +336,15 @@ export function replicateCouchDB<RxDocType>(
                     let jsonResponse: CouchdbChangesResult;
                     try {
                         lastRequestStartTime = now();
-                        jsonResponse = await (await replicationState.fetch(url)).json();
+                        jsonResponse = await getCouchDBResponseJson<CouchdbChangesResult>(
+                            await replicationState.fetch(url, { signal: abortController.signal }),
+                            url,
+                            json => !!json && Array.isArray(json.results)
+                        );
                     } catch (err: any) {
+                        if (abortController.signal.aborted) {
+                            return;
+                        }
                         replicationState.subjects.error.next(
                             newRxError('RC_STREAM', {
                                 args: { url },
@@ -317,11 +367,33 @@ export function replicateCouchDB<RxDocType>(
                                 replicationState.retryTime
                             );
                         }
+                        /**
+                         * When since is still 'now', the next longpoll request
+                         * would miss the changes that happened on the server
+                         * while the requests failed. A RESYNC runs the
+                         * checkpoint based pull which fetches them.
+                         */
+                        pullStream$.next('RESYNC');
                         continue;
                     }
-                    const documents: WithDeleted<RxDocType>[] = jsonResponse.results
-                        .map(row => couchDBDocToRxDocData(collection.schema.primaryPath, ensureNotFalsy(row.doc)));
+                    const documents: WithDeleted<RxDocType>[] = await couchDBChangesDocsToRxDocData(
+                        collection,
+                        jsonResponse.results.map(row => ensureNotFalsy(row.doc))
+                    );
+                    const requestedSince = since;
                     since = jsonResponse.last_seq;
+
+                    if (requestedSince === 'now') {
+                        /**
+                         * The server resolves 'now' when the request arrives,
+                         * so changes between the last pulled checkpoint and
+                         * that moment are not part of this response.
+                         * Emitting its last_seq as checkpoint would skip them,
+                         * so a RESYNC runs the checkpoint based pull instead.
+                         */
+                        pullStream$.next('RESYNC');
+                        continue;
+                    }
 
                     pullStream$.next({
                         documents,
@@ -331,8 +403,8 @@ export function replicateCouchDB<RxDocType>(
                     });
                 }
             })();
-            return startBefore();
-        };
+            return () => abortController.abort();
+        });
     }
 
     startReplicationOnLeaderShip(options.waitForLeadership, replicationState);

@@ -32,9 +32,8 @@ export default [
             '.transpile_state.json',
             'examples/angular',
             'examples/electron',
-            'examples/electron-remote',
             'examples/graphql',
-            'examples/ionic2',
+            'examples/ionic',
             'examples/flutter',
             'examples/node',
             'examples/react-native',
@@ -468,7 +467,7 @@ export default [
         }
     },
     {
-        files: ['**/*.js'],
+        files: ['**/*.js', '**/*.cjs'],
         rules: {
             'no-var': 'off',
             '@typescript-eslint/no-require-imports': 'off'

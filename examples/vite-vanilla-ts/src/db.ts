@@ -6,10 +6,12 @@ import { wrappedKeyEncryptionCryptoJsStorage } from 'rxdb/plugins/encryption-cry
 import { HeroSchema, MyDatabaseCollections } from './schema';
 
 import { RxDBDevModePlugin } from 'rxdb/plugins/dev-mode';
+import { RxDBCleanupPlugin } from 'rxdb/plugins/cleanup';
 import { wrappedValidateAjvStorage } from 'rxdb/plugins/validate-ajv';
 
 addRxPlugin(RxDBQueryBuilderPlugin);
 addRxPlugin(RxDBDevModePlugin);
+addRxPlugin(RxDBCleanupPlugin);
 
 const _create = async () => {
   const database = await createRxDatabase<MyDatabaseCollections>({
@@ -21,7 +23,6 @@ const _create = async () => {
         }),
       })
     }),
-    ignoreDuplicate: true,
     password: 'foooooobaaaaar',
     multiInstance: true
   });
@@ -29,4 +30,5 @@ const _create = async () => {
   return database;
 };
 
-export const db = () => _create();
+let dbPromise: ReturnType<typeof _create> | undefined;
+export const db = () => dbPromise ? dbPromise : (dbPromise = _create());

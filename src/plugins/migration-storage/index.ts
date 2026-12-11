@@ -9,7 +9,9 @@ import {
     RxStorage,
     prepareQuery,
     PreparedQuery,
-    FilledMangoQuery
+    FilledMangoQuery,
+    createBlobFromBase64,
+    flatClone
 } from '../../index.ts';
 
 export type RxStorageOld<A, B> = RxStorage<A, B> | any;
@@ -104,7 +106,8 @@ export async function migrateCollection<RxDocType>(
         options: {},
         schema: schema,
         databaseInstanceToken: oldDatabaseInstanceToken,
-        devMode: false
+        devMode: false,
+        password: collection.database.password
     });
 
 
@@ -130,7 +133,13 @@ export async function migrateCollection<RxDocType>(
          * Get a batch of documents
          */
         const queryResult = await oldStorageInstance.query(preparedQuery);
-        const docs = queryResult.documents;
+        const docs = queryResult.documents.map((doc: any) => {
+            const docClone = flatClone(doc);
+            if (doc._attachments) {
+                docClone._attachments = flatClone(doc._attachments);
+            }
+            return docClone;
+        });
         if (docs.length === 0) {
             /**
              * No more documents to migrate
@@ -152,14 +161,17 @@ export async function migrateCollection<RxDocType>(
                     const docId: string = (doc as any)[primaryPath];
                     await Promise.all(
                         Object.entries(doc._attachments).map(async ([attachmentId, attachmentMeta]) => {
-                            const attachmentBlob = await oldStorageInstance.getAttachmentData(
+                            const attachmentData: Blob | string = await oldStorageInstance.getAttachmentData(
                                 docId,
                                 attachmentId,
                                 (attachmentMeta as any).digest
                             );
+                            const attachmentBlob = typeof attachmentData === 'string' ?
+                                await createBlobFromBase64(attachmentData, (attachmentMeta as any).type) :
+                                attachmentData;
                             (doc as any)._attachments[attachmentId] = {
                                 data: attachmentBlob,
-                                digest: (attachmentMeta as any).digest,
+                                digest: await collection.database.hashFunction(attachmentBlob),
                                 length: attachmentBlob.size,
                                 type: (attachmentMeta as any).type
                             }

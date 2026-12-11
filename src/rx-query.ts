@@ -1,15 +1,18 @@
 import {
     BehaviorSubject,
     Observable,
-    merge
+    merge,
+    of
 } from 'rxjs';
 import {
+    auditTime,
     mergeMap,
     filter,
     map,
     startWith,
     distinctUntilChanged,
-    shareReplay
+    shareReplay,
+    takeUntil
 } from 'rxjs/operators';
 import {
     sortObject,
@@ -17,15 +20,18 @@ import {
     overwriteGetterForCaching,
     clone,
     PROMISE_RESOLVE_FALSE,
+    PROMISE_RESOLVE_VOID,
     RXJS_SHARE_REPLAY_DEFAULTS,
     ensureNotFalsy,
     areRxDocumentArraysEqual,
-    promiseWait
+    promiseWait,
+    now
 } from './plugins/utils/index.ts';
 import {
     newRxError,
     rxStorageWriteErrorToRxError
 } from './rx-error.ts';
+import { throwIfIsStorageWriteError } from './rx-storage-helper.ts';
 import {
     runPluginHooks
 } from './hooks.ts';
@@ -44,9 +50,17 @@ import type {
     QueryMatcher,
     ModifyFunction,
     RxStorageChangeEvent,
+    RxStorageWriteError,
     Reactified
 } from './types/index.d.ts';
-import { calculateNewResults } from './event-reduce.ts';
+import {
+    calculateNewResults,
+    calculateNewResultsWithResultWindowBuffer,
+    getResultWindowBuffer,
+    getResultWindowBufferPreparedQuery
+} from './event-reduce.ts';
+import { getResultWindowBufferResults, resetResultWindowBuffer } from 'event-reduce-js';
+import type { EventReduceResultPos } from './event-reduce.ts';
 import { triggerCacheReplacement } from './query-cache.ts';
 import {
     getQueryMatcher,
@@ -69,6 +83,12 @@ const newQueryID = function (): number {
  * so a counter is cheaper than Date.now().
  */
 let _ensureEqualCount = 0;
+
+/**
+ * How often RxQuery._execOverDatabase() runs the query again
+ * when writes happened while the query was running.
+ */
+const MAX_EXEC_OVER_DATABASE_RERUNS = 3;
 
 export class RxQueryBase<
     RxDocType,
@@ -95,6 +115,13 @@ export class RxQueryBase<
     // used in the query-cache to determine if the RxQuery can be cleaned up.
     // 0 means never executed. Updated to an incrementing counter on each _ensureEqual call.
     public _lastEnsureEqual = 0;
+
+    /**
+     * Time when the last execution over the database has finished.
+     * A write with a _meta.lwt that is not newer than this time
+     * can already be contained in the result of that execution.
+     */
+    public _lastExecEnd = 0;
 
     public uncached = false;
 
@@ -140,36 +167,56 @@ export class RxQueryBase<
         } else {
             this.isFindOneByIdQuery = isFindOneByIdQuery(
                 this.collection.schema.primaryPath as string,
-                mangoQuery
+                getDetachedQuery(this)
             );
         }
     }
     get $(): Observable<RxQueryResult> {
         if (!this._$) {
-            const results$ = this.collection.eventBulks$.pipe(
+            const changeEventBulks$ = this.collection.eventBulks$.pipe(
                 /**
                  * Performance shortcut.
                  * Changes to local documents are not relevant for the query.
                  */
-                filter((bulk: any) => !bulk.isLocal),
+                filter((bulk: any) => !bulk.isLocal)
+            );
+            const liveQueryUpdateThrottleTime = getLiveQueryUpdateThrottleTime(this.collection);
+            const updateTrigger$ = liveQueryUpdateThrottleTime > 0 ?
+                merge(
+                    of(null),
+                    changeEventBulks$.pipe(auditTime(liveQueryUpdateThrottleTime))
+                ) :
+                changeEventBulks$.pipe(
+                    /**
+                     * Start once to ensure the querying also starts
+                     * when there where no changes.
+                     */
+                    startWith(null)
+                );
+            const results$ = updateTrigger$.pipe(
                 /**
-                 * Start once to ensure the querying also starts
-                 * when there where no changes.
+                 * Ensure query results are up to date.
+                 * When enabled, liveQueryUpdateThrottleTime groups change-triggered
+                 * reruns before this point so downstream throttling is not too late.
                  */
-                startWith(null),
-                // ensure query results are up to date.
-                mergeMap(() => _ensureEqual(this as any)),
+                mergeMap((changeEventBulk) => changeEventBulk && this.collection.awaitBeforeReads.size > 0 ?
+                    PROMISE_RESOLVE_VOID.then(() => _ensureEqual(this as any)) :
+                    _ensureEqual(this as any)
+                ),
                 // use the current result set, written by _ensureEqual().
                 map(() => this._result),
                 // do not run stuff above for each new subscriber, only once.
                 shareReplay(RXJS_SHARE_REPLAY_DEFAULTS),
                 // do not proceed if result set has not changed.
                 distinctUntilChanged((prev: RxQuerySingleResult<RxDocType> | null, curr: RxQuerySingleResult<RxDocType> | null) => {
-                    if (prev && prev.time === ensureNotFalsy(curr).time) {
-                        return true;
-                    } else {
+                    if (!prev) {
                         return false;
                     }
+                    const current = ensureNotFalsy(curr);
+                    return prev.time === current.time || (
+                        prev.count === current.count &&
+                        prev.documents.every((doc, index) => doc === current.documents[index])
+                    );
                 }),
                 filter((result: RxQuerySingleResult<RxDocType> | null) => !!result),
                 /**
@@ -190,6 +237,14 @@ export class RxQueryBase<
                 this.refCount$.pipe(
                     filter(() => false)
                 )
+            ).pipe(
+                /**
+                 * Complete when the collection gets closed.
+                 * closed$ emits before the storage instance is closed,
+                 * so a query that still runs at that time
+                 * cannot emit its result or an error to the subscribers.
+                 */
+                takeUntil(this.collection.closed$)
             );
         }
         return this._$ as any;
@@ -261,25 +316,34 @@ export class RxQueryBase<
         counter: number;
     }> {
         this._execOverDatabaseCount = this._execOverDatabaseCount + 1;
-        let result: {
-            result: RxDocumentData<RxDocType>[] | number;
-            counter: number;
-        };
 
         /**
-         * @performance
-         * Instead of subscribing to eventBulks$ to detect concurrent writes,
-         * we snapshot the change event counter before and after the query.
-         * If the counter changed, a write happened during execution and
-         * we must re-run the query to ensure correct results.
-         * This avoids the overhead of RxJS Subject subscribe/unsubscribe per query.
-         *
-         * @link https://github.com/pubkey/rxdb/issues/7067
+         * Snapshot the counter before running the query.
+         * If a write commits during the query, the counter will be higher
+         * when we check it below, and we need to signal re-evaluation.
          */
         const counterBefore = this.collection._changeEventBuffer.getCounter();
 
+        /**
+         * Starts as the empty result of a query with limit 0,
+         * which never returns documents so that the storage is not asked.
+         */
+        let result: {
+            result: RxDocumentData<RxDocType>[] | number;
+            counter: number;
+        } = {
+            result: [],
+            counter: counterBefore
+        };
+
         if (this.op === 'findByIds') {
-            const ids: string[] = ensureNotFalsy(this.mangoQuery.selector as any)[this.collection.schema.primaryPath].$in;
+            /**
+             * Each document must be in the result only once,
+             * so an id that is given multiple times is only fetched once.
+             */
+            const ids: string[] = Array.from(
+                new Set<string>(ensureNotFalsy(this.mangoQuery.selector as any)[this.collection.schema.primaryPath].$in)
+            );
             const docsData: RxDocumentData<RxDocType>[] = [];
             const mustBeQueried: string[] = [];
             // first try to fill from docCache
@@ -319,16 +383,70 @@ export class RxQueryBase<
                     counter: this.collection._changeEventBuffer.getCounter()
                 };
             }
-        } else {
-            const queryResult = await queryCollection<RxDocType>(this as any);
-            result = {
-                result: queryResult.docs,
-                counter: queryResult.counter
-            };
+        } else if (this.normalizedQuery.limit !== 0) {
+            const resultWindowBuffer = getResultWindowBuffer<RxDocType>(this as any);
+            if (resultWindowBuffer) {
+                /**
+                 * Query the documents of the buffer, before and after the result window,
+                 * and take the result window out of them.
+                 */
+                const queryResult = await queryCollection<RxDocType>(
+                    this as any,
+                    getResultWindowBufferPreparedQuery<RxDocType>(this as any, resultWindowBuffer)
+                );
+                resetResultWindowBuffer(resultWindowBuffer, queryResult.docs);
+                result = {
+                    result: getResultWindowBufferResults(resultWindowBuffer),
+                    counter: queryResult.counter
+                };
+            } else {
+                const queryResult = await queryCollection<RxDocType>(this as any);
+                result = {
+                    result: queryResult.docs,
+                    counter: queryResult.counter
+                };
+            }
         }
 
+        /**
+         * If a write committed concurrently during our query, our result may be
+         * stale: the write's change event was already buffered so getCounter()
+         * inside queryCollection() advanced _latestChangeEvent past the event,
+         * which would cause subsequent _ensureEqual() calls to see
+         * _isResultsInSync()=true and skip re-evaluation entirely.
+         *
+         * Re-run the query when a write commits concurrently. We still yield
+         * with a fixed wait so non-async storages do not monopolize the event
+         * loop, but we avoid the old growing backoff that could delay
+         * convergence more and more under write pressure.
+         *
+         * @link https://github.com/pubkey/rxdb/issues/7067
+         *
+         * A write that ran concurrently can already be visible in our result
+         * while its change event is not emitted yet. Its event would then be applied
+         * again on top of a result that already contains it, which the result window
+         * buffer does not tolerate. The storage emits the events before bulkWrite()
+         * resolves, so we wait for the pending writes before comparing the counter.
+         */
+        const pendingWrites = this.collection.storageInstance.pendingWrites;
+        if (pendingWrites && pendingWrites.size > 0) {
+            await Promise.allSettled(Array.from(pendingWrites));
+        }
         if (this.collection._changeEventBuffer.getCounter() !== counterBefore) {
-            await promiseWait(rerunCount * 20);
+            /**
+             * With a steady stream of writes, the counter moves during each run
+             * and the query would be re-run forever. So the amount of re-runs is limited.
+             * The result of the last run is not known to match any counter value,
+             * because some of the concurrent writes can be contained in it and others not.
+             * Returning the counter -1 marks the result as such, which
+             * makes the next _ensureEqual() run the full query again instead
+             * of applying change events on top of this result.
+             */
+            if (rerunCount >= MAX_EXEC_OVER_DATABASE_RERUNS) {
+                result.counter = -1;
+                return result;
+            }
+            await promiseWait(20);
             return this._execOverDatabase(rerunCount + 1);
         }
 
@@ -408,17 +526,21 @@ export class RxQueryBase<
          * to avoid the expensive normalizeMangoQuery + sortObject + JSON.stringify.
          * The selector structure is guaranteed by findByIds() which always creates
          * { [primaryPath]: { $in: ids } }
+         *
+         * @performance The ids are not sorted because sorting
+         * is expensive for many ids. Also the order of the ids
+         * defines the iteration order of the result Map, so queries
+         * with a different id order must not share the same cache key.
          */
         let value: string;
         if (this.op === 'findByIds') {
             const ids: string[] = (this.mangoQuery.selector as any)[this.collection.schema.primaryPath].$in;
-            // slice() is needed because sort() mutates the array in-place
-            const sortedIds = ids.slice().sort();
-            value = '|findByIds|' + JSON.stringify(sortedIds);
+            value = '|findByIds|' + JSON.stringify(ids);
         } else {
             const stringObj = sortObject({
                 op: this.op,
                 query: this.normalizedQuery,
+                sort: this.mangoQuery.sort,
                 other: this.other
             }, true);
             value = JSON.stringify(stringObj);
@@ -470,16 +592,43 @@ export class RxQueryBase<
      * deletes all found documents
      * @return promise with deleted documents
      */
-    async remove(): Promise<RxQueryResult> {
+    async remove(throwIfMissing?: boolean): Promise<RxQueryResult> {
+        if (throwIfMissing && this.op !== 'findOne') {
+            throw newRxError('QU9', {
+                collection: this.collection.name,
+                query: this.mangoQuery,
+                op: this.op
+            });
+        }
         const docs = await this.exec();
         if (Array.isArray(docs)) {
             const result = await this.collection.bulkRemove(docs);
             if (result.error.length > 0) {
-                throw rxStorageWriteErrorToRxError(result.error[0]);
+                throwQueryRemoveError(this.collection, result.error[0]);
             } else {
                 return result.success as any;
             }
+        } else if (docs instanceof Map) {
+            const docsArray = [...docs.values()];
+            const result = await this.collection.bulkRemove(docsArray as any);
+            if (result.error.length > 0) {
+                throwQueryRemoveError(this.collection, result.error[0]);
+            }
+            const resultMap = new Map();
+            result.success.forEach((doc: any) => resultMap.set(doc.primary, doc));
+            return resultMap as any;
         } else {
+            // findOne() can return null when no document matches
+            if (!docs) {
+                if (throwIfMissing) {
+                    throw newRxError('QU10', {
+                        collection: this.collection.name,
+                        query: this.mangoQuery,
+                        op: this.op
+                    });
+                }
+                return null as any;
+            }
             return (docs as any).remove();
         }
     }
@@ -494,7 +643,7 @@ export class RxQueryBase<
     /**
      * helper function to transform RxQueryBase to RxQuery type
      */
-    get asRxQuery(): RxQuery<RxDocType, RxQueryResult> {
+    get asRxQuery(): RxQuery<RxDocType, RxQueryResult, OrmMethods, Reactivity> {
         return this as any;
     }
 
@@ -534,20 +683,39 @@ export class RxQueryBase<
 
     // we only set some methods of query-builder here
     // because the others depend on these ones
-    where(_queryObj: MangoQuerySelector<RxDocType> | keyof RxDocType | string): RxQuery<RxDocType, RxQueryResult> {
+    where(_queryObj: MangoQuerySelector<RxDocType> | keyof RxDocType | string): RxQuery<RxDocType, RxQueryResult, OrmMethods, Reactivity> {
         throw pluginMissing('query-builder');
     }
-    sort(_params: string | MangoQuerySortPart<RxDocType>): RxQuery<RxDocType, RxQueryResult> {
+    sort(_params: string | MangoQuerySortPart<RxDocType>): RxQuery<RxDocType, RxQueryResult, OrmMethods, Reactivity> {
         throw pluginMissing('query-builder');
     }
-    skip(_amount: number | null): RxQuery<RxDocType, RxQueryResult> {
+    skip(_amount: number | null): RxQuery<RxDocType, RxQueryResult, OrmMethods, Reactivity> {
         throw pluginMissing('query-builder');
     }
-    limit(_amount: number | null): RxQuery<RxDocType, RxQueryResult> {
+    limit(_amount: number | null): RxQuery<RxDocType, RxQueryResult, OrmMethods, Reactivity> {
         throw pluginMissing('query-builder');
     }
 }
 
+
+/**
+ * Conflict and validation errors of a query remove
+ * must have the same error codes as the errors of RxDocument.remove().
+ */
+function throwQueryRemoveError<RxDocType>(
+    collection: RxCollection<RxDocType>,
+    error: RxStorageWriteError<RxDocType>
+): never {
+    if (error.status === 409 || error.status === 422) {
+        throwIfIsStorageWriteError(
+            collection,
+            error.documentId,
+            error.writeRow.document,
+            error
+        );
+    }
+    throw rxStorageWriteErrorToRxError(error);
+}
 
 export function _getDefaultQuery<RxDocType>(): MangoQuery<RxDocType> {
     return {
@@ -555,13 +723,20 @@ export function _getDefaultQuery<RxDocType>(): MangoQuery<RxDocType> {
     };
 }
 
+function getLiveQueryUpdateThrottleTime(collection: RxCollection<any>): number {
+    if (typeof collection.liveQueryUpdateThrottleTime === 'number') {
+        return collection.liveQueryUpdateThrottleTime;
+    }
+    return collection.database.liveQueryUpdateThrottleTime;
+}
+
 /**
  * run this query through the QueryCache
  */
-export function tunnelQueryCache<RxDocumentType, RxQueryResult>(
-    rxQuery: RxQueryBase<RxDocumentType, RxQueryResult>
-): RxQuery<RxDocumentType, RxQueryResult> {
-    return rxQuery.collection._queryCache.getByQuery(rxQuery as any);
+export function tunnelQueryCache<RxDocumentType, RxQueryResult, OrmMethods = {}, Reactivity = unknown>(
+    rxQuery: RxQueryBase<RxDocumentType, RxQueryResult, OrmMethods, Reactivity>
+): RxQuery<RxDocumentType, RxQueryResult, OrmMethods, Reactivity> {
+    return rxQuery.collection._queryCache.getByQuery(rxQuery as any) as any;
 }
 
 export function createRxQuery<RxDocType>(
@@ -576,6 +751,13 @@ export function createRxQuery<RxDocType>(
         collection,
         other
     });
+
+    if ((queryObj.limit as number) < 0) {
+        throw newRxError('QU23', {
+            collection: collection.name,
+            query: queryObj
+        });
+    }
 
     let ret = new RxQueryBase<RxDocType, any>(op, queryObj, collection, other);
 
@@ -613,23 +795,27 @@ function _isResultsInSync(rxQuery: RxQueryBase<any, any>): boolean {
 function _ensureEqual(rxQuery: RxQueryBase<any, any>): Promise<boolean> {
     if (rxQuery.collection.awaitBeforeReads.size > 0) {
         return Promise.all(Array.from(rxQuery.collection.awaitBeforeReads).map(fn => fn()))
-            .then(() => {
-                rxQuery._ensureEqualQueue = rxQuery._ensureEqualQueue
-                    .then(() => __ensureEqual(rxQuery));
-                return rxQuery._ensureEqualQueue;
-            });
+            .then(() => _enqueueEnsureEqual(rxQuery));
     }
+    return _enqueueEnsureEqual(rxQuery);
+}
 
+function _enqueueEnsureEqual(rxQuery: RxQueryBase<any, any>): Promise<boolean> {
+    const execCountWhenQueued = rxQuery._execOverDatabaseCount;
     rxQuery._ensureEqualQueue = rxQuery._ensureEqualQueue
-        .then(() => __ensureEqual(rxQuery));
+        .then(() => __ensureEqual(rxQuery, execCountWhenQueued));
     return rxQuery._ensureEqualQueue;
 }
 
 /**
  * ensures that the results of this query is equal to the results which a query over the database would give
+ * @param execCountWhenQueued the value of RxQuery._execOverDatabaseCount at the time when this call was added to the queue
  * @return true if results have changed
  */
-function __ensureEqual<RxDocType>(rxQuery: RxQueryBase<RxDocType, any>): Promise<boolean> {
+function __ensureEqual<RxDocType>(
+    rxQuery: RxQueryBase<RxDocType, any>,
+    execCountWhenQueued: number
+): Promise<boolean> {
     /**
      * @performance
      * Use a counter instead of Date.now() since _lastEnsureEqual
@@ -645,7 +831,17 @@ function __ensureEqual<RxDocType>(rxQuery: RxQueryBase<RxDocType, any>): Promise
         // db is closed
         rxQuery.collection.database.closed ||
         // nothing happened since last run
-        _isResultsInSync(rxQuery)
+        _isResultsInSync(rxQuery) ||
+        /**
+         * While writes keep running, each run over the database ends with the counter -1
+         * and each change event adds one more call to the queue. Running the query
+         * for each of these calls takes longer than it takes for the next event to arrive,
+         * so the queue would grow and an exec() at its end would not resolve.
+         * A run over the database that was started after this call was queued
+         * already contains all writes that were finished when this call was made.
+         * So its result is used instead of running the query again.
+         */
+        rxQuery._execOverDatabaseCount > execCountWhenQueued
     ) {
         return PROMISE_RESOLVE_FALSE;
     }
@@ -664,6 +860,14 @@ function __ensureEqual<RxDocType>(rxQuery: RxQueryBase<RxDocType, any>): Promise
         const missedChangeEvents = rxQuery.asRxQuery.collection._changeEventBuffer.getFrom(rxQuery._latestChangeEvent + 1);
         if (missedChangeEvents === null) {
             // changeEventBuffer is of bounds -> we must re-execute over the database
+            mustReExec = true;
+        } else if (missedChangeEvents.some(cE => cE.documentData._meta.lwt <= rxQuery._lastExecEnd)) {
+            /**
+             * Events of other instances arrive asynchronously, so the last execution
+             * over the database can have read a write before its event arrived here.
+             * Applying such an event to the result would apply the write twice,
+             * so we have to re-execute over the database.
+             */
             mustReExec = true;
         } else {
             rxQuery._latestChangeEvent = rxQuery.asRxQuery.collection._changeEventBuffer.getCounter();
@@ -687,22 +891,33 @@ function __ensureEqual<RxDocType>(rxQuery: RxQueryBase<RxDocType, any>): Promise
                     }
                 });
                 if (newCount !== previousCount) {
-                    ret = true; // true because results changed
-                    rxQuery._setResultData(newCount as any);
+                    if (rxQuery.normalizedQuery.skip || typeof rxQuery.normalizedQuery.limit === 'number') {
+                        mustReExec = true;
+                    } else {
+                        ret = true; // true because results changed
+                        rxQuery._setResultData(newCount as any);
+                    }
                 }
-            } else {
-                // 'find' or 'findOne' query
-                const eventReduceResult = calculateNewResults(
+            } else if (rxQuery.normalizedQuery.limit !== 0) {
+                // 'find' or 'findOne' query, with limit 0 no event can change the empty result
+                const resultWindowBuffer = getResultWindowBuffer<RxDocType>(rxQuery as any);
+                const eventReduceResult = resultWindowBuffer ? calculateNewResultsWithResultWindowBuffer(
+                    resultWindowBuffer,
+                    runChangeEvents
+                ) : calculateNewResults(
                     rxQuery as any,
                     runChangeEvents
                 );
                 if (eventReduceResult.runFullQueryAgain) {
                     // could not calculate the new results, execute must be done
                     mustReExec = true;
-                } else if (eventReduceResult.changed) {
-                    // we got the new results, we do not have to re-execute, mustReExec stays false
-                    ret = true; // true because results changed
-                    rxQuery._setResultData(eventReduceResult.newResults as any);
+                } else {
+                    const positiveResult = eventReduceResult as EventReduceResultPos<any>;
+                    if (positiveResult.changed) {
+                        // we got the new results, we do not have to re-execute, mustReExec stays false
+                        ret = true; // true because results changed
+                        rxQuery._setResultData(positiveResult.newResults as any);
+                    }
                 }
             }
         }
@@ -718,8 +933,11 @@ function __ensureEqual<RxDocType>(rxQuery: RxQueryBase<RxDocType, any>): Promise
                  * The RxStorage is defined to always first emit events and then return
                  * on bulkWrite() calls. So here we have to use the counter AFTER the execOverDatabase()
                  * has been run, not the one from before.
+                 * The counter is -1 when writes kept running during the execution,
+                 * so that the next run executes over the database again.
                  */
                 rxQuery._latestChangeEvent = result.counter;
+                rxQuery._lastExecEnd = now();
 
                 // A count query needs a different has-changed check.
                 if (typeof newResultData === 'number') {
@@ -732,16 +950,37 @@ function __ensureEqual<RxDocType>(rxQuery: RxQueryBase<RxDocType, any>): Promise
                     }
                     return ret;
                 }
+                const primaryPath = rxQuery.collection.schema.primaryPath;
+                const previousResult = rxQuery._result;
                 if (
-                    !rxQuery._result ||
-                    !areRxDocumentArraysEqual(
-                        rxQuery.collection.schema.primaryPath,
-                        newResultData,
-                        rxQuery._result.docsData
+                    !previousResult ||
+                    (
+                        !areRxDocumentArraysEqual(
+                            primaryPath,
+                            newResultData,
+                            previousResult.docsData
+                        ) &&
+                        /**
+                         * The result of a findByIds() query is a Map and its documents
+                         * are not always read in the same order. So the result is also unchanged
+                         * when it contains the same documents in a different order.
+                         */
+                        !(
+                            rxQuery.op === 'findByIds' &&
+                            newResultData.length === previousResult.docsData.length &&
+                            areRxDocumentArraysEqual(
+                                primaryPath,
+                                newResultData,
+                                newResultData.map(docData => previousResult.docsDataMap.get(docData[primaryPath] as any) || {} as any)
+                            )
+                        )
                     )
                 ) {
                     ret = true; // true because results changed
                     rxQuery._setResultData(newResultData as any);
+                }
+                if (result.counter === -1) {
+                    rxQuery.collection._docCache.onChangeEvents(rxQuery.collection._changeEventBuffer.getBuffer());
                 }
                 return ret;
             });
@@ -757,7 +996,12 @@ function __ensureEqual<RxDocType>(rxQuery: RxQueryBase<RxDocType, any>): Promise
  * when specific queries are used.
  */
 export async function queryCollection<RxDocType>(
-    rxQuery: RxQuery<RxDocType> | RxQueryBase<RxDocType, any>
+    rxQuery: RxQuery<RxDocType> | RxQueryBase<RxDocType, any>,
+    /**
+     * Overwrites the prepared query of the RxQuery,
+     * used to query with the skip and limit of the result window buffer.
+     */
+    overwritePreparedQuery?: PreparedQuery<RxDocType>
 ): Promise<{
     docs: RxDocumentData<RxDocType>[];
     /**
@@ -777,7 +1021,8 @@ export async function queryCollection<RxDocType>(
      * but instead can use findDocumentsById()
      */
     if (rxQuery.isFindOneByIdQuery) {
-        const selector = rxQuery.mangoQuery.selector;
+        const mangoQuery = getDetachedQuery(rxQuery);
+        const selector = mangoQuery.selector;
         const primaryPath = collection.schema.primaryPath as string;
         // isFindOneByIdQuery guarantees the primary key is in the selector
         const primarySelectorValue = selector ? (selector as any)[primaryPath] : undefined;
@@ -833,23 +1078,24 @@ export async function queryCollection<RxDocType>(
         }
 
         // Apply skip for both find and findOne
-        const skip = typeof rxQuery.mangoQuery.skip === 'number' && rxQuery.mangoQuery.skip > 0
-            ? rxQuery.mangoQuery.skip
+        const skip = typeof mangoQuery.skip === 'number' && mangoQuery.skip > 0
+            ? mangoQuery.skip
             : 0;
         if (skip > 0) {
             docs = docs.slice(skip);
         }
 
         // Apply limit for both find and findOne
-        const limitIsNumber = typeof rxQuery.mangoQuery.limit === 'number' && rxQuery.mangoQuery.limit > 0;
+        const limitIsNumber = typeof mangoQuery.limit === 'number' && mangoQuery.limit > 0;
         if (limitIsNumber) {
-            const limit = rxQuery.mangoQuery.limit as number;
+            const limit = mangoQuery.limit as number;
             docs = docs.slice(0, limit);
         }
 
     } else {
-        const preparedQuery = rxQuery.getPreparedQuery();
-        const queryResult = await collection.storageInstance.query(preparedQuery);
+        const queryResult = await collection.storageInstance.query(
+            overwritePreparedQuery ? overwritePreparedQuery : rxQuery.getPreparedQuery()
+        );
         docs = queryResult.documents;
     }
 
@@ -858,6 +1104,19 @@ export async function queryCollection<RxDocType>(
         counter: collection._changeEventBuffer.getCounter()
     };
 
+}
+
+/**
+ * Returns a query object that is not shared with the caller of find().
+ * RxQuery.mangoQuery is the object that was passed in and can be
+ * mutated by the caller at any time, so the query must be read from
+ * the normalized clone, which also defines the key in the QueryCache.
+ * The query of findByIds() is created internally and never normalized.
+ */
+function getDetachedQuery(
+    rxQuery: RxQueryBase<any, any>
+): MangoQuery<any> {
+    return rxQuery.op === 'findByIds' ? rxQuery.mangoQuery : rxQuery.normalizedQuery;
 }
 
 /**
@@ -884,9 +1143,11 @@ export function isFindOneByIdQuery(
         const value: any = (query.selector as any)[primaryPath];
         if (typeof value === 'string') {
             return value;
-        } else if (
-            typeof value.$eq === 'string'
-        ) {
+        }
+        if (typeof value !== 'object' || value === null) {
+            return false;
+        }
+        if (typeof value.$eq === 'string') {
             return value.$eq;
         }
 

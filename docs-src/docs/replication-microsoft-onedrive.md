@@ -7,16 +7,12 @@ image: /headers/replication-microsoft-onedrive.jpg
 
 import {Steps} from '@site/src/components/steps';
 import {BetaBlock} from '@site/src/components/beta-block';
+import {HeadlineWithIcon} from '@site/src/components/headline-with-icon';
 
-# Replication with Microsoft OneDrive
+# <HeadlineWithIcon h1 icon={<img src="/files/icons/onedrive.svg" alt="Microsoft OneDrive" />}>Replication with Microsoft OneDrive</HeadlineWithIcon>
 
 The `replication-microsoft-onedrive` plugin allows you to replicate your client-side [RxDB](./) database to a folder in the user's Microsoft OneDrive. This enables cross-device [sync](./replication.md) for single users without requiring any backend server.
 
-<br />
-<p align="center">
-  <img src="./files/icons/onedrive.svg" alt="Microsoft OneDrive Sync" 
-  height="60" />
-</p>
 
 ## Overview
 
@@ -46,11 +42,13 @@ Your application must handle the OAuth flow to get an `accessToken` from Microso
 Once you have the `accessToken`, you can start the replication.
 
 ```ts
-import { replicateMicrosoftOneDrive } from 'rxdb/plugins/replication-microsoft-onedrive';
+import {
+    replicateMicrosoftOneDrive
+} from 'rxdb/plugins/replication-microsoft-onedrive';
 
 const replicationState = await replicateMicrosoftOneDrive({
     replicationIdentifier: 'my-app-onedrive-sync',
-    collection: myRxCollection, // RxCollection
+    collection: myDatabase.todos, // RxCollection
     oneDrive: {
         authToken: 'USER_ACCESS_TOKEN',
         folderPath: 'my-app-data/user-1'
@@ -87,17 +85,20 @@ To achieve real-time updates, this plugin uses **WebRTC** to signal changes betw
 2.  Other devices detect these files, read the WebRTC connection data, and establish a direct P2P connection with each other.
 3.  When a device makes a write, it sends a "RESYNC" signal via WebRTC to all connected peers to notify them about the change.
 
+The signaling and the WebRTC connections are closed on [`pause()`](./rx-replication-state.md#pause) and on `cancel()`. When `start()` is called after a pause, the device announces itself again and builds new connections to the other devices.
+
 ### Polyfill for Node.js
 
-WebRTC is native in browsers but requires a polyfill in Node.js.
+WebRTC is native in browsers but requires a polyfill in Node.js. Use `createSimplePeerWrtc()` to wrap the polyfill for compatibility with `simple-peer`:
 
 ```ts
-import wrtc from 'node-datachannel/polyfill'; // or 'wrtc' package
+import nodeDatachannelPolyfill from 'node-datachannel/polyfill';
+import { createSimplePeerWrtc } from 'rxdb/plugins/replication-webrtc';
 // ...
 const replicationState = await replicateMicrosoftOneDrive({
     // ...
     signalingOptions: {
-        wrtc // Pass the polyfill here
+        wrtc: createSimplePeerWrtc(nodeDatachannelPolyfill)
     }
 });
 ```
@@ -116,7 +117,7 @@ const replicationState = await replicateMicrosoftOneDrive({
 
 ### pull & push
 
-Standard RxDB [Replication Options](./replication.md) for batch size, modifiers, etc.
+Standard RxDB [replication options](./replicate-rx-collection.md#options) for batch size, modifiers, etc.
 
 ## Technical Details
 
@@ -129,7 +130,7 @@ Standard RxDB [Replication Options](./replication.md) for batch size, modifiers,
 - The replication relies on the `lastModifiedDateTime` of files in Microsoft OneDrive.
 
 ### Conflict Resolution
-- Conflicts are handled using the standard RxDB [conflict handling](./replication.md#conflict-handling) strategies.
+- Conflicts are handled using the standard RxDB [conflict handling](./transactions-conflicts-revisions.md#replication-conflicts) strategies.
 - The plugin assumes a master-slave replication pattern where the client (RxDB) merges changes.
 - If the `transaction.json` file is locked by another device, the write retries until the lock is released or times out.
 

@@ -101,13 +101,34 @@ export async function startReplicationDownstream<RxDocType, CheckpointType = any
                         continue;
                     }
 
+                    /**
+                     * When the checkpoint iteration was interrupted by a pause,
+                     * the documents between the stored checkpoint and the checkpoint
+                     * of a stream event are not pulled yet. Processing the event
+                     * would store its checkpoint and these documents would be skipped.
+                     * The event can be dropped because the next RESYNC
+                     * continues from the stored checkpoint.
+                     */
+                    if (
+                        resyncInterrupted &&
+                        innerTaskWithTime.task !== 'RESYNC'
+                    ) {
+                        continue;
+                    }
+
                     if (innerTaskWithTime.task === 'RESYNC') {
                         if (useTasks.length === 0) {
                             useTasks.push(innerTaskWithTime.task);
-                            break;
                         } else {
-                            break;
+                            /**
+                             * A RESYNC cannot be processed together with the
+                             * stream events that came in before it.
+                             * It stays in the openTasks so that the next
+                             * run of the queue processes it.
+                             */
+                            openTasks.unshift(innerTaskWithTime);
                         }
+                        break;
                     }
 
                     useTasks.push(innerTaskWithTime.task);
@@ -171,11 +192,13 @@ export async function startReplicationDownstream<RxDocType, CheckpointType = any
      * and then await all writes at the end.
      */
     let lastTimeMasterChangesRequested: number = -1;
+    let resyncInterrupted = false;
     async function downstreamResyncOnce() {
         state.stats.down.downstreamResyncOnce = state.stats.down.downstreamResyncOnce + 1;
         if (state.events.canceled.getValue()) {
             return;
         }
+        resyncInterrupted = false;
 
         state.checkpointQueue = state.checkpointQueue.then(() => getLastCheckpointDoc(state, 'down'));
         let lastCheckpoint: CheckpointType = await state.checkpointQueue;
@@ -188,6 +211,10 @@ export async function startReplicationDownstream<RxDocType, CheckpointType = any
                 lastCheckpoint,
                 state.input.pullBatchSize
             );
+
+            if (state.events.paused.getValue()) {
+                resyncInterrupted = true;
+            }
 
             if (downResult.documents.length === 0) {
                 break;
@@ -248,7 +275,7 @@ export async function startReplicationDownstream<RxDocType, CheckpointType = any
         checkpoint?: CheckpointType;
         docs: ById<WithDeleted<RxDocType>>;
     } = {
-        docs: {}
+        docs: Object.create(null)
     };
 
     function persistFromMaster(
@@ -273,7 +300,7 @@ export async function startReplicationDownstream<RxDocType, CheckpointType = any
          */
         persistenceQueue = persistenceQueue.then(() => {
             const downDocsById: ById<WithDeletedAndAttachments<RxDocType>> = nonPersistedFromMaster.docs;
-            nonPersistedFromMaster.docs = {};
+            nonPersistedFromMaster.docs = Object.create(null);
             const useCheckpoint = nonPersistedFromMaster.checkpoint;
             const docIds = Object.keys(downDocsById);
 
@@ -285,8 +312,8 @@ export async function startReplicationDownstream<RxDocType, CheckpointType = any
             }
 
             const writeRowsToFork: BulkWriteRow<RxDocType>[] = [];
-            const writeRowsToForkById: ById<BulkWriteRow<RxDocType>> = {};
-            const writeRowsToMeta: BulkWriteRowById<RxStorageReplicationMeta<RxDocType, CheckpointType>> = {};
+            const writeRowsToForkById: ById<BulkWriteRow<RxDocType>> = Object.create(null);
+            const writeRowsToMeta: BulkWriteRowById<RxStorageReplicationMeta<RxDocType, CheckpointType>> = Object.create(null);
             const useMetaWriteRows: BulkWriteRow<RxStorageReplicationMeta<RxDocType, CheckpointType>>[] = [];
 
             return Promise.all([

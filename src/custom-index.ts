@@ -25,7 +25,7 @@ import {
 import {
     INDEX_MAX,
     INDEX_MIN
-} from './query-planner.ts';
+} from './query-planner-bounds.ts';
 import {
     newRxError
 } from './rx-error.ts';
@@ -126,9 +126,13 @@ export function getIndexMeta<RxDocType>(
                     if (fieldValue > pMax) {
                         fieldValue = pMax;
                     }
-                    const str = (Math.floor(fieldValue) - pRoundedMin).toString().padStart(pNonDecimals, '0');
-                    const shifted = Math.round(Math.abs(fieldValue) * pMultiplier);
-                    return str + (shifted % pMultiplier).toString().padStart(pDecimals, '0');
+                    const flooredValue = Math.floor(fieldValue);
+                    const shifted = Math.min(
+                        Math.round((fieldValue - flooredValue) * pMultiplier),
+                        pMultiplier - 1
+                    );
+                    const str = (flooredValue - pRoundedMin).toString().padStart(pNonDecimals, '0');
+                    return str + shifted.toString().padStart(pDecimals, '0');
                 };
             }
         }
@@ -217,10 +221,20 @@ export function getStringLengthOfIndexNumber(
     const valueSpan = maximum - minimum;
     const nonDecimals = valueSpan.toString().length;
 
-    const multipleOfParts = multipleOf.toString().split('.');
+    /**
+     * JavaScript prints small numbers in exponent notation,
+     * like 0.00000001 as '1e-8' or 0.00000025 as '2.5e-7'.
+     * So the amount of decimals is the amount of decimals
+     * of the mantissa minus the exponent.
+     */
+    const multipleOfParts = multipleOf.toString().split('e');
+    const mantissaParts = multipleOfParts[0].split('.');
     let decimals = 0;
+    if (mantissaParts.length > 1) {
+        decimals = mantissaParts[1].length;
+    }
     if (multipleOfParts.length > 1) {
-        decimals = multipleOfParts[1].length;
+        decimals = Math.max(0, decimals - parseInt(multipleOfParts[1], 10));
     }
     return {
         minimum,
@@ -301,8 +315,11 @@ export function getNumberIndexString(
          * multiplier is pre-computed in ParsedLengths to avoid Math.pow() per call.
          */
         const multiplier = parsedLengths.multiplier;
-        const shifted = Math.round(Math.abs(fieldValue) * multiplier);
-        const decimalPart = (shifted % multiplier).toString();
+        const shifted = Math.min(
+            Math.round((fieldValue - Math.floor(fieldValue)) * multiplier),
+            multiplier - 1
+        );
+        const decimalPart = shifted.toString();
         str += decimalPart.padStart(parsedLengths.decimals, '0');
     }
     return str;
@@ -326,10 +343,20 @@ export function getStartIndexStringFromLowerBound(
             case 'string':
                 const maxLength = ensureNotFalsy(schemaPart.maxLength, 'maxLength not set');
                 if (typeof bound === 'string') {
-                    str += (bound as string).padEnd(maxLength, ' ');
+                    if (bound === INDEX_MAX) {
+                        str += ''.padEnd(maxLength, INDEX_MAX);
+                    } else {
+                        str += (bound as string).padEnd(maxLength, ' ');
+                    }
                 } else {
-                    // str += ''.padStart(maxLength, inclusiveStart ? ' ' : INDEX_MAX);
-                    str += ''.padEnd(maxLength, ' ');
+                    /**
+                     * Use the null character (\x00) as the absolute minimum
+                     * instead of space (\x20). Strings can contain characters
+                     * with codepoints below space (e.g. \t = 9, \n = 10)
+                     * which would sort before space-padded bounds and be
+                     * silently excluded from query results.
+                     */
+                    str += ''.padEnd(maxLength, '\x00');
                 }
                 break;
             case 'boolean':
@@ -393,14 +420,23 @@ export function getStartIndexStringFromUpperBound(
                 if (typeof bound === 'string' && bound !== INDEX_MAX) {
                     str += (bound as string).padEnd(maxLength, ' ');
                 } else if (bound === INDEX_MIN) {
-                    str += ''.padEnd(maxLength, ' ');
+                    /**
+                     * Use the null character (\x00) as the absolute minimum
+                     * to match the lower bound fix. This ensures that compound
+                     * index queries with exclusive bounds on earlier fields
+                     * correctly exclude documents whose later string fields
+                     * contain characters with codepoints below space.
+                     */
+                    str += ''.padEnd(maxLength, '\x00');
                 } else {
                     str += ''.padEnd(maxLength, INDEX_MAX);
                 }
                 break;
             case 'boolean':
-                if (bound === null) {
+                if (bound === null || bound === INDEX_MAX) {
                     str += '1';
+                } else if (bound === INDEX_MIN) {
+                    str += '0';
                 } else {
                     const boolToStr = bound ? '1' : '0';
                     str += boolToStr;

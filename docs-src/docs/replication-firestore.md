@@ -6,23 +6,20 @@ image: /headers/replication-firestore.jpg
 ---
 
 import {Steps} from '@site/src/components/steps';
+import {HeadlineWithIcon} from '@site/src/components/headline-with-icon';
 
-# Replication with Firestore from Firebase
+# <HeadlineWithIcon h1 icon={<img src="/files/icons/firebase.svg" alt="Firebase" />}>Replication with Firestore from Firebase</HeadlineWithIcon>
 
 With the `replication-firestore` plugin you can do a two-way realtime replication
-between your client side [RxDB](./) Database and a [Cloud Firestore](https://firebase.google.com/docs/firestore) database that is hosted on the Firebase platform. It will use the [RxDB Sync Engine](./replication.md) to manage the replication streams, error- and conflict handling.
-
-<p align="center">
-  <img src="./files/alternatives/firebase.svg" alt="Firebase" height="40" />
-</p>
+between your client side [RxDB](./) Database and a [Cloud Firestore](https://firebase.google.com/docs/firestore) database that is hosted on the Firebase platform. It will use the [RxDB Sync Engine](./replication.md) to manage the replication streams, error- and [conflict handling](./transactions-conflicts-revisions.md).
 
 
 Replicating your Firestore state to RxDB can bring multiple benefits compared to using the Firestore directly:
 - It can reduce your cloud fees because your queries run against the local state of the documents without touching a server and writes can be batched up locally and send to the backend in bulks. This is mostly the case for read heavy applications.
-- You can run complex [NoSQL queries](./why-nosql.md) on your documents because you are not bound to the [Firestore Query](https://firebase.google.com/docs/firestore/query-data/queries) handling. You can also use local indexes, [compression](./key-compression.md) and [encryption](./encryption.md) and do things like fulltext search, fully locally.
+- You can run complex [NoSQL queries](./why-nosql.md) on your documents because you are not bound to the [Firestore Query](https://firebase.google.com/docs/firestore/query-data/queries) handling. You can also use local indexes, [compression](./key-compression.md) and [encryption](./encryption.md) and do things like [fulltext search](./fulltext-search.md), fully locally.
 - Your application can be truly [Offline-First](./offline-first.md) because your data is stored in a client side database. In contrast Firestore by itself only provides options to support [offline also](https://cloud.google.com/firestore/docs/manage-data/enable-offline) which more works like a cache and requires the user to be online at application start to run authentication.
 - It reduces the vendor lock in because you can switch out the backend server afterwards without having to rebuild big parts of the application. RxDB supports replication plugins with multiple technologies and it is even easy to set up with your [custom backend](./replication.md).
-- You can use sophisticated [conflict resolution strategies](./replication.md#conflict-handling) so you are not bound to the Firestore [last-write-wins](https://stackoverflow.com/a/47781502/3443137) strategy which is not suitable for many applications.
+- You can use sophisticated [conflict resolution strategies](./transactions-conflicts-revisions.md#replication-conflicts) so you are not bound to the Firestore [last-write-wins](https://stackoverflow.com/a/47781502/3443137) strategy which is not suitable for many applications.
 - The initial load time of your application can be decreased because it will do an incremental replication on restarts.
 
 
@@ -99,7 +96,7 @@ const replicationState = replicateFirestore({
 });
 ```
 
-To observe and cancel the replication, you can use any other methods from the [ReplicationState](./replication.md) like `error$`, `cancel()` and `awaitInitialReplication()`.
+To observe and cancel the replication, you can use any other methods from the [RxReplicationState](./rx-replication-state.md) like `error$`, `cancel()` and `awaitInitialReplication()`.
 
 
 </Steps>
@@ -122,11 +119,12 @@ import {
     getDocs,
     query,
     where,
-    serverTimestamp
+    serverTimestamp,
+    updateDoc
 } from 'firebase/firestore';
 const allDocsResult = await getDocs(query(firestoreCollection));
 allDocsResult.forEach(doc => {
-    doc.update({
+    updateDoc(doc.ref, {
         _deleted: false,
         serverTimestamp: serverTimestamp()
     })
@@ -142,6 +140,7 @@ You might need to replicate only a subset of your collection, either to or from 
 ```ts
 const replicationState = replicateFirestore(
     {
+        replicationIdentifier: `https://firestore.googleapis.com/${projectId}`,
         collection: myRxCollection,
         firestore: {
             projectId,

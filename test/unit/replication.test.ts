@@ -11,7 +11,7 @@ import {
     waitUntil
 } from 'async-test-util';
 
-import config, { describeParallel } from './config.ts';
+import config from './config.ts';
 import {
     schemaObjects,
     schemas,
@@ -45,6 +45,7 @@ import {
     lastOfArray,
     RxJsonSchema,
     createBlob,
+    blobToString,
     RxAttachmentCreator,
     requestIdlePromise,
     prepareQuery,
@@ -55,21 +56,27 @@ import {
 
 import {
     RxReplicationState,
-    replicateRxCollection
+    replicateRxCollection,
+    REPLICATION_STATE_BY_COLLECTION,
+    startReplicationOnLeaderShip
 } from '../../plugins/replication/index.mjs';
 
 import type {
+    ReplicationAwaitOnCancel,
     ReplicationPullHandlerResult,
+    RxConflictHandler,
+    RxReplicationConflict,
     RxReplicationWriteToMasterRow,
     RxStorage,
     RxStorageDefaultCheckpoint,
     WithDeleted
 } from '../../plugins/core/index.mjs';
-import { firstValueFrom, map, Subject, timer } from 'rxjs';
+import { filter, firstValueFrom, map, Subject, timer } from 'rxjs';
 import type { HumanWithCompositePrimary, HumanWithTimestampDocumentType } from '../../src/plugins/test-utils/schema-objects.ts';
 import { RxDBAttachmentsPlugin } from '../../plugins/attachments/index.mjs';
 import { RxDBMigrationSchemaPlugin } from '../../plugins/migration-schema/index.mjs';
 import { RxDBCleanupPlugin } from '../../plugins/cleanup/index.mjs';
+import { replicateAppwrite } from '../../plugins/replication-appwrite/index.mjs';
 
 type CheckpointType = any;
 type TestDocType = HumanWithTimestampDocumentType;
@@ -125,7 +132,7 @@ describe('replication.test.ts', () => {
             });
         });
     });
-    describeParallel('non-live replication', () => {
+    describe('non-live replication', () => {
         it('should replicate both sides', async () => {
             const docsPerSide = isFastMode() ? 5 : 15;
             const { localCollection, remoteCollection } = await getTestCollections({
@@ -174,6 +181,66 @@ describe('replication.test.ts', () => {
                 docsLocal.length,
                 docsPerSide * 2
             );
+
+            await localCollection.database.close();
+            await remoteCollection.database.close();
+        });
+        it('pause() must resolve while the handlers keep failing and start() must finish the run', async () => {
+            const { localCollection, remoteCollection } = await getTestCollections({
+                local: 2,
+                remote: 3
+            });
+            const pullHandler = getPullHandler(remoteCollection);
+            const pushHandler = getPushHandler(remoteCollection);
+            let handlersFail = true;
+            const replicationState = replicateRxCollection({
+                collection: localCollection,
+                replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                live: false,
+                retryTime: 20,
+                pull: {
+                    handler: (lastPulledCheckpoint: CheckpointType, pullBatchSize: number) => {
+                        if (handlersFail) {
+                            throw new Error('pull handler failed');
+                        }
+                        return pullHandler(lastPulledCheckpoint, pullBatchSize);
+                    }
+                },
+                push: {
+                    handler: (rows) => {
+                        if (handlersFail) {
+                            throw new Error('push handler failed');
+                        }
+                        return pushHandler(rows);
+                    }
+                }
+            });
+            const errors: unknown[] = [];
+            replicationState.error$.subscribe(err => errors.push(err));
+            await waitUntil(() => errors.length > 0);
+
+            const pauseResult = await Promise.race([
+                replicationState.pause().then(() => 'paused'),
+                wait(1000).then(() => 'timeout')
+            ]);
+            assert.strictEqual(pauseResult, 'paused');
+            assert.strictEqual(replicationState.isPaused(), true);
+            assert.strictEqual(replicationState.isStopped(), false);
+
+            // the retries must stop while paused
+            await wait(50);
+            const errorsWhilePaused = errors.length;
+            await wait(100);
+            assert.strictEqual(errors.length, errorsWhilePaused);
+            assert.strictEqual((await localCollection.find().exec()).length, 2);
+            assert.strictEqual((await remoteCollection.find().exec()).length, 3);
+
+            // start() continues the run and the non-live replication cancels itself afterwards
+            handlersFail = false;
+            await replicationState.start();
+            assert.strictEqual(replicationState.isStopped(), true);
+            assert.strictEqual((await localCollection.find().exec()).length, 5);
+            assert.strictEqual((await remoteCollection.find().exec()).length, 5);
 
             await localCollection.database.close();
             await remoteCollection.database.close();
@@ -230,6 +297,193 @@ describe('replication.test.ts', () => {
             localCollection.database.close();
             remoteCollection.database.close();
         });
+        it('should still pull newer master states when the push-modifier mutates its input document', async () => {
+            const { localCollection, remoteCollection } = await getTestCollections({
+                local: 0,
+                remote: 0
+            });
+            const replicationState = replicateRxCollection<HumanWithTimestampDocumentType, any>({
+                collection: localCollection,
+                replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                live: true,
+                pull: {
+                    handler: getPullHandler(remoteCollection)
+                },
+                push: {
+                    handler: getPushHandler(remoteCollection),
+                    modifier: (doc) => {
+                        doc.name = 'push-modified';
+                        return doc;
+                    }
+                }
+            });
+            ensureReplicationHasNoErrors(replicationState);
+            await replicationState.awaitInitialReplication();
+
+            const docData = schemaObjects.humanWithTimestampData({
+                name: 'from-local',
+                age: 1
+            });
+            await localCollection.insert(docData);
+            await replicationState.awaitInSync();
+
+            const remoteDoc = await remoteCollection.findOne(docData.id).exec(true);
+            assert.strictEqual(remoteDoc.name, 'push-modified');
+
+            // another client changes the document on the master
+            await remoteDoc.incrementalPatch({ age: 2 });
+            replicationState.reSync();
+            await replicationState.awaitInSync();
+
+            const localDoc = await localCollection.findOne(docData.id).exec(true);
+            assert.strictEqual(localDoc.age, 2);
+
+            // a second push also runs the modifier on the assumed master state
+            await localDoc.incrementalPatch({ age: 3 });
+            await replicationState.awaitInSync();
+            const remoteDocAfter = await remoteCollection.findOne(docData.id).exec(true);
+            assert.strictEqual(remoteDocAfter.age, 3);
+            await remoteDocAfter.incrementalPatch({ age: 4 });
+            replicationState.reSync();
+            await replicationState.awaitInSync();
+            const localDocAfter = await localCollection.findOne(docData.id).exec(true);
+            assert.strictEqual(localDocAfter.age, 4);
+
+            await localCollection.database.close();
+            await remoteCollection.database.close();
+        });
+        it('should run the pull modifier on the conflict documents that are returned by the push handler', async () => {
+            const localCollection = await humansCollection.createHumanWithTimestamp(0, randomToken(10), false);
+            await localCollection.insert(schemaObjects.humanWithTimestampData({
+                id: 'conflict-doc',
+                name: 'local'
+            }));
+
+            /**
+             * The server stores the name with a prefix.
+             * The push modifier transforms into the server format,
+             * the pull modifier transforms back into the local format.
+             */
+            const SERVER_PREFIX = 'server:';
+            let pushCalls = 0;
+            const replicationState = replicateRxCollection<HumanWithTimestampDocumentType, any>({
+                collection: localCollection,
+                replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                live: false,
+                pull: {
+                    handler: (lastPulledCheckpoint: CheckpointType) => Promise.resolve({
+                        documents: [],
+                        checkpoint: lastPulledCheckpoint
+                    }),
+                    modifier: (doc) => {
+                        doc = clone(doc);
+                        assert.ok(doc.name.startsWith(SERVER_PREFIX));
+                        doc.name = doc.name.slice(SERVER_PREFIX.length);
+                        return doc;
+                    }
+                },
+                push: {
+                    handler: (rows) => {
+                        pushCalls++;
+                        if (pushCalls > 1) {
+                            return Promise.resolve([]);
+                        }
+                        // the first push conflicts with the document state of the server
+                        return Promise.resolve(
+                            rows.map(row => ({
+                                ...row.newDocumentState,
+                                name: SERVER_PREFIX + 'master'
+                            }))
+                        );
+                    },
+                    modifier: (doc) => {
+                        doc = clone(doc);
+                        doc.name = SERVER_PREFIX + doc.name;
+                        return doc;
+                    }
+                }
+            });
+            ensureReplicationHasNoErrors(replicationState);
+            await replicationState.awaitInitialReplication();
+
+            const localDoc = await localCollection.findOne('conflict-doc').exec(true);
+            assert.strictEqual(localDoc.name, 'master');
+
+            await localCollection.database.close();
+        });
+        it('should give the conflict handler the local document states and not the ones of the push modifier', async () => {
+            const conflictInputs: { newName: string; assumedName?: string; }[] = [];
+            const forkWinsConflictHandler: RxConflictHandler<HumanWithTimestampDocumentType> = {
+                isEqual: defaultConflictHandler.isEqual,
+                resolve(i) {
+                    conflictInputs.push({
+                        newName: i.newDocumentState.name,
+                        assumedName: i.assumedMasterState ? i.assumedMasterState.name : undefined
+                    });
+                    return Promise.resolve(i.newDocumentState);
+                }
+            };
+            const localCollection = await humansCollection.createHumanWithTimestamp(
+                0,
+                randomToken(10),
+                false,
+                config.storage.getStorage(),
+                forkWinsConflictHandler
+            );
+            await localCollection.insert(schemaObjects.humanWithTimestampData({
+                id: 'conflict-doc',
+                name: 'local'
+            }));
+
+            const SERVER_PREFIX = 'server:';
+            let pushCalls = 0;
+            const replicationState = replicateRxCollection<HumanWithTimestampDocumentType, any>({
+                collection: localCollection,
+                replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                live: false,
+                pull: {
+                    handler: (lastPulledCheckpoint: CheckpointType) => Promise.resolve({
+                        documents: [],
+                        checkpoint: lastPulledCheckpoint
+                    }),
+                    modifier: (doc) => {
+                        doc = clone(doc);
+                        doc.name = doc.name.slice(SERVER_PREFIX.length);
+                        return doc;
+                    }
+                },
+                push: {
+                    handler: (rows) => {
+                        pushCalls++;
+                        if (pushCalls > 1) {
+                            return Promise.resolve([]);
+                        }
+                        return Promise.resolve(
+                            rows.map(row => ({
+                                ...row.newDocumentState,
+                                name: SERVER_PREFIX + 'master'
+                            }))
+                        );
+                    },
+                    modifier: (doc) => {
+                        doc = clone(doc);
+                        doc.name = SERVER_PREFIX + doc.name;
+                        return doc;
+                    }
+                }
+            });
+            ensureReplicationHasNoErrors(replicationState);
+            await replicationState.awaitInitialReplication();
+
+            assert.deepStrictEqual(conflictInputs, [{
+                newName: 'local',
+                assumedName: undefined
+            }]);
+            const localDoc = await localCollection.findOne('conflict-doc').exec(true);
+            assert.strictEqual(localDoc.name, 'local');
+
+            await localCollection.database.close();
+        });
         it('should skip the document when the push-modifier returns null', async () => {
             const { localCollection, remoteCollection } = await getTestCollections({
                 local: 0,
@@ -269,6 +523,171 @@ describe('replication.test.ts', () => {
 
             localCollection.database.close();
             remoteCollection.database.close();
+        });
+        it('sent$ must not emit null when the push-modifier returns null', async () => {
+            const totalDocs = 10;
+            const { localCollection, remoteCollection } = await getTestCollections({
+                local: 0,
+                remote: 0
+            });
+            await localCollection.bulkInsert(
+                new Array(totalDocs).fill(0).map((_v, idx) => {
+                    return schemaObjects.humanWithTimestampData({
+                        name: 'from-local',
+                        age: idx + 1
+                    });
+                })
+            );
+            const replicationState = replicateRxCollection<HumanWithTimestampDocumentType, any>({
+                collection: localCollection,
+                replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                live: false,
+                pull: {
+                    handler: getPullHandler(remoteCollection)
+                },
+                push: {
+                    handler: getPushHandler(remoteCollection),
+                    modifier: (doc) => {
+                        // drop every second document
+                        if (doc.age % 2 === 0) {
+                            return null;
+                        }
+                        return doc;
+                    }
+                }
+            });
+
+            const sentDocs: WithDeleted<HumanWithTimestampDocumentType>[] = [];
+            replicationState.sent$.subscribe(d => sentDocs.push(d));
+
+            ensureReplicationHasNoErrors(replicationState);
+            await replicationState.awaitInitialReplication();
+
+            /**
+             * sent$ is typed as Observable<WithDeleted<RxDocType>>,
+             * so it must never emit null or undefined values,
+             * not even for documents that were filtered out
+             * by the push modifier.
+             */
+            sentDocs.forEach((doc, idx) => {
+                assert.ok(
+                    doc !== null && doc !== undefined,
+                    'sent$ emitted ' + JSON.stringify(doc) + ' at index ' + idx
+                );
+                assert.strictEqual(typeof (doc as any).id, 'string');
+            });
+
+            // Only the 5 non-filtered documents were actually sent to the endpoint
+            assert.strictEqual(
+                sentDocs.length,
+                5,
+                'sent$ must only emit for actually pushed docs, got ' + sentDocs.length
+            );
+
+            localCollection.database.close();
+            remoteCollection.database.close();
+        });
+        it('sent$ must emit documents in WithDeleted format with _deleted field when deletedField is custom', async () => {
+            const localCollection = await humansCollection.createHumanWithTimestamp(0, randomToken(10), false);
+
+            // Prepare states before starting replication to avoid storage-specific
+            // intermediate emissions for insert-then-remove in a single run.
+            await localCollection.insert(schemaObjects.humanWithTimestampData({ id: 'alive' }));
+            const removeDoc = await localCollection.insert(schemaObjects.humanWithTimestampData({ id: 'to-remove' }));
+            await removeDoc.remove();
+
+            const pushedToMaster: any[] = [];
+            const replicationState = replicateRxCollection<HumanWithTimestampDocumentType, any>({
+                collection: localCollection,
+                replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                deletedField: 'is_deleted',
+                live: false,
+                push: {
+                    handler: (rows) => {
+                        rows.forEach(row => pushedToMaster.push(row.newDocumentState));
+                        return Promise.resolve([]);
+                    }
+                }
+            });
+            ensureReplicationHasNoErrors(replicationState);
+
+            const sentDocs: WithDeleted<HumanWithTimestampDocumentType>[] = [];
+            replicationState.sent$.subscribe(d => sentDocs.push(d));
+
+            await replicationState.awaitInitialReplication();
+
+            // The push handler must receive the master format with `is_deleted` (not `_deleted`)
+            assert.ok(pushedToMaster.length >= 2, 'push handler must receive at least both docs');
+            pushedToMaster.forEach((doc) => {
+                assert.strictEqual(typeof doc.is_deleted, 'boolean', 'push handler must see is_deleted, got ' + JSON.stringify(doc));
+                assert.strictEqual((doc as any)._deleted, undefined, 'push handler must NOT see _deleted, got ' + JSON.stringify(doc));
+            });
+
+            // sent$ is typed as Observable<WithDeleted<RxDocType>>.
+            // It must always emit documents with `_deleted: boolean`,
+            // never the master-format `is_deleted` field.
+            assert.ok(sentDocs.length >= 2, 'sent$ must emit at least both docs, got ' + sentDocs.length);
+            sentDocs.forEach((doc, idx) => {
+                assert.strictEqual(
+                    typeof doc._deleted,
+                    'boolean',
+                    'sent$ doc at index ' + idx + ' must have _deleted: boolean, got ' + JSON.stringify(doc)
+                );
+                assert.strictEqual(
+                    (doc as any).is_deleted,
+                    undefined,
+                    'sent$ doc at index ' + idx + ' must NOT have is_deleted (master format), got ' + JSON.stringify(doc)
+                );
+            });
+
+            const aliveSent = ensureNotFalsy(sentDocs.find(d => (d as any).id === 'alive'));
+            const removedSent = sentDocs.filter(d => (d as any).id === 'to-remove');
+            assert.strictEqual(aliveSent._deleted, false, 'alive doc must have _deleted=false on sent$');
+            assert.ok(removedSent.length > 0, 'removed doc must be emitted on sent$');
+            assert.ok(
+                removedSent.some(doc => doc._deleted === true),
+                'removed doc must have _deleted=true on sent$'
+            );
+
+            await localCollection.database.close();
+        });
+        it('sent$ must not emit anything when the replication has no push handler', async () => {
+            const { localCollection, remoteCollection } = await getTestCollections({
+                local: 2,
+                remote: 2
+            });
+            const replicationState = replicateRxCollection<HumanWithTimestampDocumentType, any>({
+                collection: localCollection,
+                replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                live: true,
+                pull: {
+                    handler: getPullHandler(remoteCollection)
+                }
+            });
+            ensureReplicationHasNoErrors(replicationState);
+
+            const sentDocs: WithDeleted<HumanWithTimestampDocumentType>[] = [];
+            replicationState.sent$.subscribe(d => sentDocs.push(d));
+
+            await replicationState.awaitInitialReplication();
+            await localCollection.insert(schemaObjects.humanWithTimestampData({ id: 'local-only' }));
+            await replicationState.awaitInSync();
+
+            // the pull direction still works
+            const docsLocal = await localCollection.find().exec();
+            assert.strictEqual(docsLocal.length, 5);
+
+            // nothing was sent to the remote
+            const docsRemote = await remoteCollection.find().exec();
+            assert.strictEqual(docsRemote.length, 2);
+            assert.deepStrictEqual(
+                sentDocs.map(d => d.id),
+                [],
+                'sent$ must not emit without a push handler'
+            );
+
+            await localCollection.database.close();
+            await remoteCollection.database.close();
         });
         it('should not save pulled documents that do not match the schema', async () => {
             const amount = 5;
@@ -383,6 +802,65 @@ describe('replication.test.ts', () => {
             localCollection.database.close();
             remoteCollection.database.close();
         });
+        it('should push and resolve a conflicting document again when the conflict handler has thrown once', async () => {
+            let mustThrow = true;
+            const localCollection = await humansCollection.createHumanWithTimestamp(0, randomToken(10), false, undefined, {
+                isEqual: defaultConflictHandler.isEqual,
+                resolve(i) {
+                    if (mustThrow) {
+                        mustThrow = false;
+                        throw new Error('temporary failure in conflict handler');
+                    }
+                    return i.realMasterState;
+                }
+            });
+            const remoteCollection = await humansCollection.createHumanWithTimestamp(0, randomToken(10), false);
+
+            // the conflicting document must be in the first push batch
+            await Promise.all([localCollection, remoteCollection].map((c, i) => c.insert({
+                id: 'a-conflicting-doc',
+                name: 'myname',
+                updatedAt: 1001,
+                age: i
+            })));
+            await localCollection.insert({
+                id: 'b-other-doc',
+                name: 'myname',
+                updatedAt: 1002,
+                age: 5
+            });
+
+            const replicationState = replicateRxCollection({
+                collection: localCollection,
+                replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                live: true,
+                push: {
+                    handler: getPushHandler(remoteCollection),
+                    batchSize: 1
+                },
+                retryTime: 100
+            });
+            const errors: (RxError | RxTypeError)[] = [];
+            replicationState.error$.subscribe(err => errors.push(err));
+            await replicationState.awaitInitialReplication();
+            await replicationState.awaitInSync();
+
+            assert.strictEqual(errors.length, 1);
+            assert.strictEqual(mustThrow, false);
+
+            // the other document must be pushed
+            const remoteOther = await remoteCollection.findOne('b-other-doc').exec(true);
+            assert.strictEqual(remoteOther.age, 5);
+
+            // the conflict must be resolved to the master state
+            const localDoc = await localCollection.findOne('a-conflicting-doc').exec(true);
+            const remoteDoc = await remoteCollection.findOne('a-conflicting-doc').exec(true);
+            assert.strictEqual(remoteDoc.age, 1);
+            assert.strictEqual(localDoc.age, 1);
+
+            localCollection.database.close();
+            remoteCollection.database.close();
+        });
         it('should never resolve awaitInitialReplication() on erroring replication', async () => {
             const { localCollection, remoteCollection } = await getTestCollections({ local: isFastMode() ? 3 : 10, remote: isFastMode() ? 3 : 10 });
             const replicationState = replicateRxCollection({
@@ -449,8 +927,53 @@ describe('replication.test.ts', () => {
             localCollection.database.close();
             remoteCollection.database.close();
         });
+        it('cancel() and database.close() must resolve while the handler of a non-live replication keeps failing', async () => {
+            const startFailingReplication = async () => {
+                const collection = await humansCollection.createHumanWithTimestamp(0, randomToken(10), false);
+                let handlerCalls = 0;
+                const replicationState = replicateRxCollection<HumanWithTimestampDocumentType, any>({
+                    collection,
+                    replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                    live: false,
+                    retryTime: 20,
+                    pull: {
+                        handler: async () => {
+                            handlerCalls++;
+                            await wait(0);
+                            throw new Error('server is offline');
+                        }
+                    }
+                });
+                await waitUntil(() => handlerCalls >= 2);
+                return {
+                    collection,
+                    replicationState,
+                    getHandlerCalls: () => handlerCalls
+                };
+            };
+            const resolvesInTime = (promise: Promise<any>) => Promise.race([
+                promise.then(() => true),
+                wait(2000).then(() => false)
+            ]);
+
+            // cancel()
+            const first = await startFailingReplication();
+            const cancelResolved = await resolvesInTime(first.replicationState.cancel());
+            assert.strictEqual(cancelResolved, true, 'cancel() must resolve');
+            assert.strictEqual(first.replicationState.isStopped(), true);
+            const callsAfterCancel = first.getHandlerCalls();
+            await wait(100);
+            assert.strictEqual(first.getHandlerCalls(), callsAfterCancel, 'handler must not be retried after cancel()');
+            await first.collection.database.close();
+
+            // database.close()
+            const second = await startFailingReplication();
+            const closeResolved = await resolvesInTime(second.collection.database.close());
+            assert.strictEqual(closeResolved, true, 'database.close() must resolve');
+            assert.strictEqual(second.replicationState.isStopped(), true);
+        });
     });
-    describeParallel('live replication', () => {
+    describe('live replication', () => {
         it('should replicate all writes', async () => {
             const { localCollection, remoteCollection } = await getTestCollections({ local: 0, remote: 0 });
 
@@ -583,9 +1106,166 @@ describe('replication.test.ts', () => {
             localCollection.database.close();
             remoteCollection.database.close();
         });
+        it('should not drop a RESYNC that comes in after a stream event while a pull is still running', async () => {
+            const localCollection = await humansCollection.createHumanWithTimestamp(0, randomToken(10), false);
+            type ServerCheckpoint = { updatedAt: number; };
+            const serverDocs: WithDeleted<TestDocType>[] = [];
+            const pullStream$ = new Subject<RxReplicationPullStreamItem<TestDocType, ServerCheckpoint>>();
+
+            let pullCount = 0;
+            let pendingResponse: Promise<void> = Promise.resolve();
+            const replicationState = replicateRxCollection<TestDocType, ServerCheckpoint>({
+                collection: localCollection,
+                replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                live: true,
+                pull: {
+                    handler: async (lastCheckpoint, batchSize) => {
+                        pullCount++;
+                        const since = lastCheckpoint ? lastCheckpoint.updatedAt : 0;
+                        const documents = serverDocs
+                            .filter(d => d.updatedAt > since)
+                            .slice(0, batchSize);
+                        const lastDoc = lastOfArray(documents);
+                        const result: ReplicationPullHandlerResult<TestDocType, ServerCheckpoint> = {
+                            documents,
+                            checkpoint: lastDoc ? { updatedAt: lastDoc.updatedAt } : lastCheckpoint
+                        };
+                        // the server has answered, but the response is still on its way to the client
+                        await pendingResponse;
+                        return result;
+                    },
+                    stream$: pullStream$.asObservable()
+                }
+            });
+            ensureReplicationHasNoErrors(replicationState);
+            await replicationState.awaitInitialReplication();
+            await replicationState.awaitInSync();
+
+            // a pull is running and its response is slow
+            let resolvePendingResponse: () => void = () => { };
+            pendingResponse = new Promise<void>(res => resolvePendingResponse = res);
+            const pullCountBefore = pullCount;
+            pullStream$.next('RESYNC');
+            await waitUntil(() => pullCount === pullCountBefore + 1);
+
+            // the stream emits an event for the 'seen' document
+            const seenDoc: WithDeleted<TestDocType> = {
+                id: 'seen',
+                name: 'seen',
+                age: 1,
+                updatedAt: 1001,
+                _deleted: false
+            };
+            serverDocs.push(seenDoc);
+            pullStream$.next({
+                documents: [seenDoc],
+                checkpoint: { updatedAt: seenDoc.updatedAt }
+            });
+            await wait(isFastMode() ? 20 : 100);
+
+            // 'missed' is written while the stream is down, so the client never gets an event for it
+            const missedDoc: WithDeleted<TestDocType> = {
+                id: 'missed',
+                name: 'missed',
+                age: 2,
+                updatedAt: 1002,
+                _deleted: false
+            };
+            serverDocs.push(missedDoc);
+
+            // the stream is back and emits a RESYNC because of the reconnect
+            pullStream$.next('RESYNC');
+            await wait(isFastMode() ? 20 : 100);
+
+            resolvePendingResponse();
+            await replicationState.awaitInSync();
+
+            const localDocs = await localCollection.find().exec();
+            assert.deepStrictEqual(
+                localDocs.map(d => d.id).sort(),
+                ['missed', 'seen']
+            );
+
+            await localCollection.database.close();
+        });
+        it('should emit conflicts reported by the remote on conflict$ together with the conflictHandler output', async () => {
+            const localCollection = await humansCollection.createHumanWithTimestamp(0, randomToken(10), false);
+            const remoteCollection = await humansCollection.createHumanWithTimestamp(0, randomToken(10), false);
+
+            // insert a document with the same id on both sides so that the push creates a conflict
+            await Promise.all([localCollection, remoteCollection].map((c, i) => c.insert({
+                id: 'conflicting-doc',
+                name: 'name-' + i,
+                updatedAt: 1001,
+                age: i
+            })));
+
+            const replicationState = replicateRxCollection({
+                collection: localCollection,
+                replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                live: true,
+                pull: {
+                    handler: getPullHandler(remoteCollection)
+                },
+                push: {
+                    handler: getPushHandler(remoteCollection)
+                }
+            });
+            ensureReplicationHasNoErrors(replicationState);
+
+            const emitted: RxReplicationConflict<TestDocType>[] = [];
+            replicationState.conflict$.subscribe(c => emitted.push(c));
+
+            await replicationState.awaitInitialReplication();
+            await waitUntil(() => emitted.length > 0);
+
+            const conflict = emitted[0];
+            // the input contains the conflicting document states
+            assert.strictEqual(conflict.input.newDocumentState.age, 0, 'newDocumentState must be the local state that was pushed');
+            assert.strictEqual(conflict.input.realMasterState.age, 1, 'realMasterState must be the remote state that was reported as conflict');
+            // the default conflict handler resolves conflicts by using the realMasterState
+            assert.strictEqual(conflict.output.age, 1, 'output must be the resolved document state from the conflictHandler');
+
+            localCollection.database.close();
+            remoteCollection.database.close();
+        });
     });
-    describeParallel('other', () => {
+    describe('other', () => {
         describe('autoStart', () => {
+            it('should handle and recover from a failed start', async () => {
+                const { localCollection, remoteCollection } = await getTestCollections({ local: 0, remote: 0 });
+                const replicationState = replicateRxCollection({
+                    collection: localCollection,
+                    replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                    live: false,
+                    autoStart: false,
+                    pull: {
+                        handler: getPullHandler(remoteCollection)
+                    }
+                });
+                const originalStart = replicationState._start.bind(replicationState);
+                let firstStart = true;
+                replicationState._start = () => {
+                    if (firstStart) {
+                        firstStart = false;
+                        return Promise.reject(new Error('start failed'));
+                    }
+                    return originalStart();
+                };
+                replicationState.autoStart = true;
+
+                const errorPromise = firstValueFrom(replicationState.error$);
+                await startReplicationOnLeaderShip(false, replicationState);
+                const emittedError = await errorPromise;
+                assert.strictEqual(emittedError.code, 'RC_START');
+
+                await replicationState.start();
+                await replicationState.awaitInitialReplication();
+                assert.ok(replicationState.internalReplicationState);
+
+                await localCollection.database.close();
+                await remoteCollection.database.close();
+            });
             it('should run first replication by default', async () => {
                 const { localCollection, remoteCollection } = await getTestCollections({ local: 0, remote: 0 });
                 const replicationState = replicateRxCollection({
@@ -627,6 +1307,63 @@ describe('replication.test.ts', () => {
 
                 localCollection.database.close();
                 remoteCollection.database.close();
+            });
+        });
+        describe('waitForLeadership', () => {
+            it('should release canceled replications of an instance that is not the leader', async function () {
+                const gc = global.gc;
+                if (
+                    !gc ||
+                    !config.storage.hasMultiInstance ||
+                    config.storage.name.includes('random-delay')
+                ) {
+                    return;
+                }
+                this.timeout(60 * 1000);
+                const name = randomToken(10);
+                const leaderCollection = await humansCollection.createMultiInstance(name);
+                await leaderCollection.database.waitForLeadership();
+                const otherCollection = await humansCollection.createMultiInstance(name);
+                assert.strictEqual(otherCollection.database.isLeader(), false);
+
+                /**
+                 * The replication state is created and canceled in its own function scope
+                 * so that only the WeakRef points to it afterwards.
+                 */
+                async function startAndCancelReplication(): Promise<WeakRef<object>> {
+                    const replicationState = replicateRxCollection({
+                        collection: otherCollection,
+                        replicationIdentifier: randomToken(10),
+                        live: true,
+                        waitForLeadership: true,
+                        pull: {
+                            handler() {
+                                return Promise.resolve({ checkpoint: null, documents: [] });
+                            }
+                        }
+                    });
+                    const ref = new WeakRef(replicationState);
+                    await replicationState.cancel();
+                    return ref;
+                }
+                const weakRefs: WeakRef<object>[] = [];
+                for (let i = 0; i < 3; i++) {
+                    weakRefs.push(await startAndCancelReplication());
+                }
+
+                const intervalId = setInterval(() => gc(), 100);
+                try {
+                    await waitUntil(
+                        () => weakRefs.every(ref => !ref.deref()),
+                        10 * 1000,
+                        100
+                    );
+                } finally {
+                    clearInterval(intervalId);
+                }
+
+                await leaderCollection.database.close();
+                await otherCollection.database.close();
             });
         });
         describe('.awaitInSync()', () => {
@@ -675,6 +1412,579 @@ describe('replication.test.ts', () => {
 
                 localCollection.database.close();
                 remoteCollection.database.close();
+            });
+        });
+        describe('.awaitInSync() and .awaitInitialReplication() with onCancel', () => {
+            type Settled = 'resolved' | 'pending' | string;
+            function trackSettled(promise: Promise<any>): () => Settled {
+                let settled: Settled = 'pending';
+                promise.then(
+                    () => settled = 'resolved',
+                    (err: any) => settled = 'rejected:' + err.code
+                );
+                return () => settled;
+            }
+            /**
+             * Calls awaitFn() once per onCancel value, then runs beforeWait()
+             * and only afterwards waits for the promises to settle,
+             * so that a slow beforeWait() (like remove() on a slow storage)
+             * does not use up the time in which the promises can settle.
+             */
+            async function getSettledByOnCancel(
+                awaitFn: (onCancel?: ReplicationAwaitOnCancel) => Promise<any>,
+                beforeWait?: () => Promise<any>
+            ) {
+                const getters = [
+                    trackSettled(awaitFn()),
+                    trackSettled(awaitFn('resolve')),
+                    trackSettled(awaitFn('reject')),
+                    trackSettled(awaitFn('pending'))
+                ];
+                if (beforeWait) {
+                    await beforeWait();
+                }
+                await wait(isFastMode() ? 200 : 500);
+                const [defaultResult, resolveResult, rejectResult, pendingResult] = getters.map(getSettled => getSettled());
+                return {
+                    default: defaultResult,
+                    resolve: resolveResult,
+                    reject: rejectResult,
+                    pending: pendingResult
+                };
+            }
+            /**
+             * Without onCancel, awaitInSync() resolves when the initial
+             * replication was done before the cancel, otherwise it stays pending.
+             */
+            const CANCELED_AFTER_INITIAL = {
+                default: 'resolved',
+                resolve: 'resolved',
+                reject: 'rejected:RC_CANCELED',
+                pending: 'pending'
+            };
+            const CANCELED_BEFORE_INITIAL = {
+                default: 'pending',
+                resolve: 'resolved',
+                reject: 'rejected:RC_CANCELED',
+                pending: 'pending'
+            };
+            const ALL_RESOLVED = {
+                default: 'resolved',
+                resolve: 'resolved',
+                reject: 'resolved',
+                pending: 'resolved'
+            };
+            const stopMethods: ('cancel' | 'remove')[] = ['cancel', 'remove'];
+            stopMethods.forEach(stopMethod => {
+                it('should follow onCancel after ' + stopMethod + '() when the replication was in sync before', async () => {
+                    const { localCollection, remoteCollection } = await getTestCollections({ local: 1, remote: 1 });
+                    const replicationState = replicateRxCollection({
+                        collection: localCollection,
+                        replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                        live: true,
+                        pull: { handler: getPullHandler(remoteCollection) },
+                        push: { handler: getPushHandler(remoteCollection) }
+                    });
+                    await replicationState.awaitInSync();
+                    await replicationState[stopMethod]();
+
+                    assert.deepStrictEqual(
+                        await getSettledByOnCancel(onCancel => replicationState.awaitInSync(onCancel)),
+                        CANCELED_AFTER_INITIAL
+                    );
+                    assert.deepStrictEqual(
+                        await getSettledByOnCancel(onCancel => replicationState.awaitInitialReplication(onCancel)),
+                        ALL_RESOLVED
+                    );
+
+                    await localCollection.database.close();
+                    await remoteCollection.database.close();
+                });
+                it('should follow onCancel after ' + stopMethod + '() while a push is retried', async () => {
+                    const { localCollection, remoteCollection } = await getTestCollections({ local: 0, remote: 0 });
+                    let pushFails = false;
+                    const pushHandler = getPushHandler(remoteCollection);
+                    const replicationState = replicateRxCollection<TestDocType, any>({
+                        collection: localCollection,
+                        replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                        live: true,
+                        retryTime: 50,
+                        pull: { handler: getPullHandler(remoteCollection) },
+                        push: {
+                            handler: (rows) => {
+                                if (pushFails) {
+                                    return Promise.reject(new Error('push failed'));
+                                }
+                                return pushHandler(rows);
+                            }
+                        }
+                    });
+                    await replicationState.awaitInSync();
+                    pushFails = true;
+                    await localCollection.insert(schemaObjects.humanWithTimestampData());
+                    await firstValueFrom(replicationState.error$);
+
+                    assert.deepStrictEqual(
+                        await getSettledByOnCancel(
+                            onCancel => replicationState.awaitInSync(onCancel),
+                            () => replicationState[stopMethod]()
+                        ),
+                        CANCELED_AFTER_INITIAL
+                    );
+                    assert.deepStrictEqual(
+                        await getSettledByOnCancel(onCancel => replicationState.awaitInSync(onCancel)),
+                        CANCELED_AFTER_INITIAL
+                    );
+
+                    await localCollection.database.close();
+                    await remoteCollection.database.close();
+                });
+                it('should follow onCancel after ' + stopMethod + '() when the first push never finished', async () => {
+                    const { localCollection, remoteCollection } = await getTestCollections({ local: 1, remote: 0 });
+                    const replicationState = replicateRxCollection({
+                        collection: localCollection,
+                        replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                        live: true,
+                        retryTime: 50,
+                        pull: { handler: getPullHandler(remoteCollection) },
+                        push: { handler: () => new Promise<any>(() => { }) }
+                    });
+                    assert.deepStrictEqual(
+                        await getSettledByOnCancel(
+                            onCancel => replicationState.awaitInitialReplication(onCancel),
+                            async () => {
+                                await wait(50);
+                                await replicationState[stopMethod]();
+                            }
+                        ),
+                        CANCELED_BEFORE_INITIAL
+                    );
+                    assert.deepStrictEqual(
+                        await getSettledByOnCancel(onCancel => replicationState.awaitInitialReplication(onCancel)),
+                        CANCELED_BEFORE_INITIAL
+                    );
+                    assert.deepStrictEqual(
+                        await getSettledByOnCancel(onCancel => replicationState.awaitInSync(onCancel)),
+                        CANCELED_BEFORE_INITIAL
+                    );
+
+                    await localCollection.database.close();
+                    await remoteCollection.database.close();
+                });
+                it('should follow onCancel after ' + stopMethod + '() when the first pull always fails', async () => {
+                    const { localCollection, remoteCollection } = await getTestCollections({ local: 0, remote: 1 });
+                    const replicationState = replicateRxCollection({
+                        collection: localCollection,
+                        replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                        live: true,
+                        retryTime: 50,
+                        pull: { handler: () => Promise.reject(new Error('pull failed')) },
+                        push: { handler: getPushHandler(remoteCollection) }
+                    });
+                    await firstValueFrom(replicationState.error$);
+                    await replicationState[stopMethod]();
+
+                    assert.deepStrictEqual(
+                        await getSettledByOnCancel(onCancel => replicationState.awaitInitialReplication(onCancel)),
+                        CANCELED_BEFORE_INITIAL
+                    );
+                    assert.deepStrictEqual(
+                        await getSettledByOnCancel(onCancel => replicationState.awaitInSync(onCancel)),
+                        CANCELED_BEFORE_INITIAL
+                    );
+
+                    await localCollection.database.close();
+                    await remoteCollection.database.close();
+                });
+                it('should follow onCancel after ' + stopMethod + '() when the replication was never started', async () => {
+                    const { localCollection, remoteCollection } = await getTestCollections({ local: 0, remote: 0 });
+                    const replicationState = replicateRxCollection({
+                        collection: localCollection,
+                        replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                        live: true,
+                        autoStart: false,
+                        pull: { handler: getPullHandler(remoteCollection) },
+                        push: { handler: getPushHandler(remoteCollection) }
+                    });
+                    await replicationState[stopMethod]();
+
+                    assert.deepStrictEqual(
+                        await getSettledByOnCancel(onCancel => replicationState.awaitInitialReplication(onCancel)),
+                        CANCELED_BEFORE_INITIAL
+                    );
+                    assert.deepStrictEqual(
+                        await getSettledByOnCancel(onCancel => replicationState.awaitInSync(onCancel)),
+                        CANCELED_BEFORE_INITIAL
+                    );
+
+                    await localCollection.database.close();
+                    await remoteCollection.database.close();
+                });
+            });
+            (['cancel', 'remove'] as const).forEach(stopMethod => {
+                it('should resolve awaitInSync() with every onCancel on a non-live replication that has finished its run, also after ' + stopMethod + '()', async () => {
+                    const { localCollection, remoteCollection } = await getTestCollections({ local: 1, remote: 1 });
+                    const replicationState = replicateRxCollection({
+                        collection: localCollection,
+                        replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                        live: false,
+                        pull: { handler: getPullHandler(remoteCollection) },
+                        push: { handler: getPushHandler(remoteCollection) }
+                    });
+                    await replicationState.awaitInitialReplication();
+                    await waitUntil(() => replicationState.isStopped());
+
+                    assert.deepStrictEqual(
+                        await getSettledByOnCancel(onCancel => replicationState.awaitInSync(onCancel)),
+                        ALL_RESOLVED
+                    );
+                    await replicationState[stopMethod]();
+                    assert.deepStrictEqual(
+                        await getSettledByOnCancel(onCancel => replicationState.awaitInSync(onCancel)),
+                        ALL_RESOLVED
+                    );
+
+                    await localCollection.database.close();
+                    await remoteCollection.database.close();
+                });
+            });
+        });
+        describe('.awaitDocumentPushed()', () => {
+            it('should resolve after the document was pushed to the master', async () => {
+                const { localCollection, remoteCollection } = await getTestCollections({ local: 0, remote: 0 });
+
+                const replicationState = replicateRxCollection({
+                    collection: localCollection,
+                    replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                    live: true,
+                    pull: {
+                        handler: getPullHandler(remoteCollection)
+                    },
+                    push: {
+                        handler: getPushHandler(remoteCollection)
+                    }
+                });
+                ensureReplicationHasNoErrors(replicationState);
+
+                const doc = await localCollection.insert(schemaObjects.humanWithTimestampData({
+                    id: 'foobar-local'
+                }));
+
+                await replicationState.awaitDocumentPushed(doc);
+
+                const remoteDoc = await remoteCollection.findOne('foobar-local').exec();
+                assert.ok(remoteDoc, 'document must exist on the remote after awaitDocumentPushed()');
+
+                await localCollection.database.close();
+                await remoteCollection.database.close();
+            });
+            it('should resolve when the insert happened before the replication state was created', async () => {
+                const { localCollection, remoteCollection } = await getTestCollections({ local: 0, remote: 0 });
+
+                // insert BEFORE the replication state exists
+                const doc = await localCollection.insert(schemaObjects.humanWithTimestampData({
+                    id: 'foobar-local'
+                }));
+
+                const replicationState = replicateRxCollection({
+                    collection: localCollection,
+                    replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                    live: true,
+                    pull: {
+                        handler: getPullHandler(remoteCollection)
+                    },
+                    push: {
+                        handler: getPushHandler(remoteCollection)
+                    }
+                });
+                ensureReplicationHasNoErrors(replicationState);
+
+                await replicationState.awaitDocumentPushed(doc);
+
+                const remoteDoc = await remoteCollection.findOne('foobar-local').exec();
+                assert.ok(remoteDoc, 'document must exist on the remote after awaitDocumentPushed()');
+
+                await localCollection.database.close();
+                await remoteCollection.database.close();
+            });
+            it('should resolve immediately if the document was already pushed', async () => {
+                const { localCollection, remoteCollection } = await getTestCollections({ local: 0, remote: 0 });
+
+                const replicationState = replicateRxCollection({
+                    collection: localCollection,
+                    replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                    live: true,
+                    pull: {
+                        handler: getPullHandler(remoteCollection)
+                    },
+                    push: {
+                        handler: getPushHandler(remoteCollection)
+                    }
+                });
+                ensureReplicationHasNoErrors(replicationState);
+
+                const doc = await localCollection.insert(schemaObjects.humanWithTimestampData({
+                    id: 'foobar-local'
+                }));
+                await replicationState.awaitInSync();
+
+                // must resolve even though the push already happened before.
+                await replicationState.awaitDocumentPushed(doc);
+
+                await localCollection.database.close();
+                await remoteCollection.database.close();
+            });
+            it('should not resolve before the document was pushed', async () => {
+                const { localCollection, remoteCollection } = await getTestCollections({ local: 0, remote: 0 });
+
+                let continuePush: Function = () => { };
+                const pushBlock = new Promise<void>(res => {
+                    continuePush = res;
+                });
+
+                const replicationState = replicateRxCollection<TestDocType, CheckpointType>({
+                    collection: localCollection,
+                    replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                    live: true,
+                    push: {
+                        handler: async (docs) => {
+                            await pushBlock;
+                            return getPushHandler(remoteCollection)(docs);
+                        }
+                    }
+                });
+                ensureReplicationHasNoErrors(replicationState);
+
+                const doc = await localCollection.insert(schemaObjects.humanWithTimestampData({
+                    id: 'foobar-local'
+                }));
+
+                let resolved = false;
+                const pushedPromise = replicationState.awaitDocumentPushed(doc).then(() => {
+                    resolved = true;
+                });
+                await wait(isFastMode() ? 100 : 400);
+                assert.strictEqual(resolved, false);
+
+                /**
+                 * Each call reads the assumed master state on its own,
+                 * so the order in which two calls resolve is not defined.
+                 * Both calls must resolve after the push.
+                 */
+                continuePush();
+                await replicationState.awaitDocumentPushed(doc);
+                await pushedPromise;
+                assert.strictEqual(resolved, true);
+
+                await localCollection.database.close();
+                await remoteCollection.database.close();
+            });
+            it('should resolve when the push modifier renames the primary key', async () => {
+                const localCollection = await humansCollection.createHumanWithTimestamp(0, randomToken(10), false);
+                const masterDocs = new Map<string, unknown>();
+                const replicationState = replicateRxCollection<TestDocType, CheckpointType>({
+                    collection: localCollection,
+                    replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                    live: true,
+                    push: {
+                        modifier: (docData) => {
+                            const { id, ...rest } = docData;
+                            return { _id: id, ...rest };
+                        },
+                        handler: (rows) => {
+                            rows.forEach(row => {
+                                masterDocs.set(Reflect.get(row.newDocumentState, '_id'), row.newDocumentState);
+                            });
+                            return Promise.resolve([]);
+                        }
+                    }
+                });
+                ensureReplicationHasNoErrors(replicationState);
+                const sentDocs: WithDeleted<TestDocType>[] = [];
+                replicationState.sent$.subscribe(d => sentDocs.push(d));
+                await replicationState.awaitInitialReplication();
+
+                await replicationState.pause();
+                const doc = await localCollection.insert(schemaObjects.humanWithTimestampData({
+                    id: 'foobar-local'
+                }));
+                const pushedPromise = replicationState.awaitDocumentPushed(doc);
+                await replicationState.start();
+
+                await pushedPromise;
+                assert.ok(masterDocs.has('foobar-local'));
+                assert.deepStrictEqual(sentDocs.map(d => d.id), ['foobar-local']);
+
+                await localCollection.database.close();
+            });
+            it('should resolve after a push conflict was resolved', async () => {
+                /**
+                 * Use a conflict handler that keeps the local state
+                 * so that the resolved document gets pushed to the master
+                 * after the conflict was resolved.
+                 */
+                const conflictHandler: RxConflictHandler<TestDocType> = {
+                    isEqual: defaultConflictHandler.isEqual,
+                    resolve: (i) => Promise.resolve(i.newDocumentState)
+                };
+                const localCollection = await humansCollection.createHumanWithTimestamp(
+                    0,
+                    randomToken(10),
+                    false,
+                    undefined,
+                    conflictHandler
+                );
+
+                // the master already has a different state -> the first push must conflict
+                const masterDocs = new Map<string, WithDeleted<TestDocType>>();
+                masterDocs.set('conflict-doc', Object.assign(
+                    schemaObjects.humanWithTimestampData({
+                        id: 'conflict-doc',
+                        name: 'remote-name'
+                    }),
+                    { _deleted: false }
+                ));
+
+                let hadConflict = false;
+                const replicationState = replicateRxCollection<TestDocType, CheckpointType>({
+                    collection: localCollection,
+                    replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                    live: true,
+                    push: {
+                        handler: async (rows) => {
+                            // short sleep to simulate network latency
+                            await wait(10);
+                            const conflicts: WithDeleted<TestDocType>[] = [];
+                            rows.forEach(row => {
+                                const currentMasterDoc = masterDocs.get(row.newDocumentState.id);
+                                if (
+                                    currentMasterDoc &&
+                                    (
+                                        !row.assumedMasterState ||
+                                        !conflictHandler.isEqual(currentMasterDoc, row.assumedMasterState, 'push-handler')
+                                    )
+                                ) {
+                                    hadConflict = true;
+                                    conflicts.push(currentMasterDoc);
+                                } else {
+                                    masterDocs.set(row.newDocumentState.id, row.newDocumentState);
+                                }
+                            });
+                            return conflicts;
+                        }
+                    }
+                });
+                ensureReplicationHasNoErrors(replicationState);
+
+                const doc = await localCollection.insert(schemaObjects.humanWithTimestampData({
+                    id: 'conflict-doc',
+                    name: 'local-name'
+                }));
+
+                await replicationState.awaitDocumentPushed(doc);
+
+                assert.strictEqual(hadConflict, true, 'the first push must have returned a conflict');
+                const masterDoc = ensureNotFalsy(masterDocs.get('conflict-doc'));
+                assert.strictEqual(masterDoc.name, 'local-name', 'the resolved state must exist on the master');
+
+                await localCollection.database.close();
+            });
+            it('should not resolve when only an older state of the document was pushed', async () => {
+                const localCollection = await humansCollection.createHumanWithTimestamp(0, randomToken(10), false);
+                const masterDocs = new Map<string, WithDeleted<TestDocType>>();
+
+                let firstPushStarted: Function = () => { };
+                const firstPushStartedPromise = new Promise<void>(res => {
+                    firstPushStarted = res;
+                });
+                let continueFirstPush: Function = () => { };
+                const firstPushBlock = new Promise<void>(res => {
+                    continueFirstPush = res;
+                });
+
+                let pushCalls = 0;
+                let failedPushCalls = 0;
+                let masterIsOffline = false;
+                const replicationState = replicateRxCollection<TestDocType, CheckpointType>({
+                    collection: localCollection,
+                    replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                    live: true,
+                    retryTime: 20,
+                    push: {
+                        handler: async (rows) => {
+                            pushCalls = pushCalls + 1;
+                            if (pushCalls === 1) {
+                                // the first push is in flight until the test continues it
+                                firstPushStarted();
+                                await firstPushBlock;
+                            } else if (masterIsOffline) {
+                                failedPushCalls = failedPushCalls + 1;
+                                throw new Error('master is offline');
+                            }
+                            rows.forEach(row => {
+                                masterDocs.set(row.newDocumentState.id, row.newDocumentState);
+                            });
+                            return [];
+                        }
+                    }
+                });
+
+                const firstDocState = await localCollection.insert(schemaObjects.humanWithTimestampData({
+                    id: 'foobar-local',
+                    name: 'v1'
+                }));
+                await firstPushStartedPromise;
+
+                // write a newer state while the push of the first state is in flight
+                const secondDocState = await firstDocState.incrementalPatch({ name: 'v2' });
+                masterIsOffline = true;
+
+                let resolved = false;
+                const pushedPromise = replicationState.awaitDocumentPushed(secondDocState).then(() => {
+                    resolved = true;
+                });
+
+                continueFirstPush();
+                await waitUntil(() => failedPushCalls > 1);
+                await wait(isFastMode() ? 50 : 200);
+
+                assert.strictEqual(ensureNotFalsy(masterDocs.get('foobar-local')).name, 'v1');
+                assert.strictEqual(resolved, false, 'must not resolve while the master only has the older state');
+
+                masterIsOffline = false;
+                await pushedPromise;
+                assert.strictEqual(ensureNotFalsy(masterDocs.get('foobar-local')).name, 'v2');
+
+                await localCollection.database.close();
+            });
+            it('should throw if the replication has no push handler', async () => {
+                const { localCollection, remoteCollection } = await getTestCollections({ local: 0, remote: 0 });
+
+                const replicationState = replicateRxCollection({
+                    collection: localCollection,
+                    replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                    live: true,
+                    pull: {
+                        handler: getPullHandler(remoteCollection)
+                    }
+                });
+                ensureReplicationHasNoErrors(replicationState);
+
+                const doc = await localCollection.insert(schemaObjects.humanWithTimestampData({
+                    id: 'foobar-local'
+                }));
+
+                let thrown = false;
+                try {
+                    await replicationState.awaitDocumentPushed(doc);
+                } catch (err) {
+                    thrown = true;
+                    assert.ok((err as RxError).code === 'RC_PUSH_AWAIT');
+                }
+                assert.ok(thrown, 'awaitDocumentPushed() must throw without a push handler');
+
+                await localCollection.database.close();
+                await remoteCollection.database.close();
             });
         });
         it('should clean up the replication meta storage when the get collection gets removed', async () => {
@@ -827,7 +2137,7 @@ describe('replication.test.ts', () => {
             remoteCollection.database.close();
         });
     });
-    describeParallel('RxReplicationState.remove()', () => {
+    describe('RxReplicationState.remove()', () => {
         it('should remove the replication state and start the replication from scratch', async () => {
             const { localCollection, remoteCollection } = await getTestCollections({ local: 1, remote: 1 });
             const calledCheckpoints: any[] = [];
@@ -916,8 +2226,161 @@ describe('replication.test.ts', () => {
             localCollection.database.close();
             remoteCollection.database.close();
         });
+        it('should not crash when calling remove() without ever calling start()', async () => {
+            const { localCollection, remoteCollection } = await getTestCollections({ local: 0, remote: 0 });
+            const replicationState = replicateRxCollection({
+                collection: localCollection,
+                replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                autoStart: false,
+                live: true,
+                pull: {
+                    handler: getPullHandler(remoteCollection),
+                },
+                push: {
+                    handler: getPushHandler(remoteCollection),
+                }
+            });
+            // remove() without ever calling start() should not throw
+            await replicationState.remove();
+
+            localCollection.database.close();
+            remoteCollection.database.close();
+        });
+        it('remove() on a non-started replication should clear meta data from a previous run', async () => {
+            const { localCollection, remoteCollection } = await getTestCollections({ local: 1, remote: 1 });
+            const calledCheckpoints: any[] = [];
+            const makeReplication = (autoStart: boolean) => {
+                return replicateRxCollection({
+                    collection: localCollection,
+                    replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                    autoStart,
+                    live: true,
+                    pull: {
+                        handler: (checkpoint, batchSize) => {
+                            calledCheckpoints.push(checkpoint);
+                            return getPullHandler(remoteCollection)(checkpoint, batchSize);
+                        },
+                    },
+                    push: {
+                        handler: getPushHandler(remoteCollection),
+                    }
+                });
+            };
+
+            // 1. Start a replication, sync data, then cancel it (leaves meta data behind)
+            const rep1 = makeReplication(true);
+            await rep1.awaitInSync();
+            await rep1.cancel();
+
+            // The first call should have used checkpoint=undefined (fresh start)
+            assert.strictEqual(calledCheckpoints[0], undefined);
+
+            // 2. Create a non-started replication with same identifier and call remove()
+            //    This should delete the leftover meta data
+            const rep2 = makeReplication(false);
+            await rep2.remove();
+
+            // 3. Start yet another replication; it should start fresh (checkpoint undefined)
+            calledCheckpoints.length = 0;
+            const rep3 = makeReplication(true);
+            await rep3.awaitInSync();
+
+            assert.strictEqual(calledCheckpoints[0], undefined);
+
+            await rep3.cancel();
+            localCollection.database.close();
+            remoteCollection.database.close();
+        });
+        it('remove() after cancel() should resolve and delete the meta data', async () => {
+            const { localCollection, remoteCollection } = await getTestCollections({ local: 1, remote: 1 });
+            const calledCheckpoints: any[] = [];
+            const startReplication = async () => {
+                const replicationState = replicateRxCollection({
+                    collection: localCollection,
+                    replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                    live: true,
+                    pull: {
+                        handler: (checkpoint, batchSize) => {
+                            calledCheckpoints.push(checkpoint);
+                            return getPullHandler(remoteCollection)(checkpoint, batchSize);
+                        },
+                    },
+                    push: {
+                        handler: getPushHandler(remoteCollection),
+                    }
+                });
+                await replicationState.awaitInSync();
+                return replicationState;
+            };
+            const firstReplicationState = await startReplication();
+            await firstReplicationState.cancel();
+            await firstReplicationState.remove();
+
+            const secondReplicationState = await startReplication();
+
+            // both runs must have started without a checkpoint
+            assert.deepStrictEqual(calledCheckpoints, [undefined, undefined]);
+
+            await secondReplicationState.cancel();
+            localCollection.database.close();
+            remoteCollection.database.close();
+        });
+        it('should remove replication state from REPLICATION_STATE_BY_COLLECTION on cancel()', async () => {
+            const { localCollection, remoteCollection } = await getTestCollections({ local: 0, remote: 0 });
+            const replicationState = replicateRxCollection({
+                collection: localCollection,
+                replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                live: true,
+                pull: {
+                    handler: getPullHandler(remoteCollection),
+                },
+                push: {
+                    handler: getPushHandler(remoteCollection),
+                }
+            });
+            await replicationState.awaitInitialReplication();
+
+            const statesBefore = REPLICATION_STATE_BY_COLLECTION.get(localCollection);
+            assert.ok(statesBefore);
+            assert.ok(statesBefore.includes(replicationState));
+
+            await replicationState.cancel();
+
+            const statesAfter = REPLICATION_STATE_BY_COLLECTION.get(localCollection);
+            assert.ok(!statesAfter || !statesAfter.includes(replicationState));
+
+            localCollection.database.close();
+            remoteCollection.database.close();
+        });
+        it('should remove replication state from REPLICATION_STATE_BY_COLLECTION on remove()', async () => {
+            const { localCollection, remoteCollection } = await getTestCollections({ local: 0, remote: 0 });
+            const replicationState = replicateRxCollection({
+                collection: localCollection,
+                replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                live: true,
+                pull: {
+                    handler: getPullHandler(remoteCollection),
+                },
+                push: {
+                    handler: getPushHandler(remoteCollection),
+                }
+            });
+            await replicationState.awaitInitialReplication();
+
+            const statesBefore = REPLICATION_STATE_BY_COLLECTION.get(localCollection);
+            assert.ok(statesBefore);
+            assert.ok(statesBefore.includes(replicationState));
+
+            await replicationState.remove();
+
+            const statesAfter = REPLICATION_STATE_BY_COLLECTION.get(localCollection);
+            assert.ok(!statesAfter || !statesAfter.includes(replicationState));
+
+            localCollection.database.close();
+            remoteCollection.database.close();
+        });
     });
-    describeParallel('attachment replication', () => {
+    describe('attachment replication', () => {
         if (!config.storage.hasAttachments) {
             return;
         }
@@ -1031,8 +2494,366 @@ describe('replication.test.ts', () => {
             await localCollection.database.close();
             await remoteCollection.database.close();
         });
+        it('should take the master state with its attachments after a push conflict', async () => {
+            const localCollection = await humansCollection.createAttachments(0);
+            const remoteCollection = await humansCollection.createAttachments(0);
+
+            const docData = schemaObjects.humanData('push-conflict-doc');
+            const remoteDoc = await remoteCollection.insert(Object.assign({}, docData, { firstName: 'master' }));
+            await remoteDoc.putAttachment({
+                id: 'master.txt',
+                data: createBlob('master data', 'text/plain'),
+                type: 'text/plain'
+            });
+            await localCollection.insert(Object.assign({}, docData, { firstName: 'fork' }));
+
+            const replicationState = replicateRxCollection({
+                collection: localCollection,
+                replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                live: true,
+                push: {
+                    handler: getPushHandler(remoteCollection),
+                }
+            });
+            const errors: (RxError | RxTypeError)[] = [];
+            replicationState.error$.subscribe(err => errors.push(err));
+            await replicationState.awaitInSync();
+
+            assert.deepStrictEqual(errors.map(err => err.message), []);
+            const localDoc = await localCollection.findOne('push-conflict-doc').exec(true);
+            assert.strictEqual(localDoc.firstName, 'master');
+            const attachment = ensureNotFalsy(localDoc.getAttachment('master.txt'));
+            assert.strictEqual(await attachment.getStringData(), 'master data');
+            await ensureEqualState(localCollection, remoteCollection, 'after push conflict');
+
+            await localCollection.database.close();
+            await remoteCollection.database.close();
+        });
+        it('should take the deleted master state after a push conflict on a document with attachments', async () => {
+            const localCollection = await humansCollection.createAttachments(0);
+            const remoteCollection = await humansCollection.createAttachments(0);
+
+            const localDoc = await localCollection.insert(schemaObjects.humanData('push-conflict-deleted-doc'));
+            await localDoc.putAttachment({
+                id: 'fork.txt',
+                data: createBlob('fork data', 'text/plain'),
+                type: 'text/plain'
+            });
+
+            const replicationState = replicateRxCollection({
+                collection: localCollection,
+                replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                live: true,
+                retryTime: 50,
+                push: {
+                    handler: getPushHandler(remoteCollection),
+                }
+            });
+            const errors: (RxError | RxTypeError)[] = [];
+            replicationState.error$.subscribe(err => errors.push(err));
+            await replicationState.awaitInSync();
+
+            const remoteDoc = await remoteCollection.findOne('push-conflict-deleted-doc').exec(true);
+            assert.strictEqual(await ensureNotFalsy(remoteDoc.getAttachment('fork.txt')).getStringData(), 'fork data');
+            await remoteDoc.remove();
+
+            await localDoc.getLatest().incrementalPatch({ firstName: 'fork change' });
+            await Promise.race([
+                replicationState.awaitInSync(),
+                firstValueFrom(replicationState.error$)
+            ]);
+
+            assert.deepStrictEqual(errors.map(err => err.code), []);
+            const localDocAfter = await localCollection.findOne('push-conflict-deleted-doc').exec();
+            assert.strictEqual(localDocAfter, null);
+
+            await localCollection.database.close();
+            await remoteCollection.database.close();
+        });
+        it('should pull the deletion of a document with attachments', async () => {
+            const localCollection = await humansCollection.createAttachments(0);
+            const remoteCollection = await humansCollection.createAttachments(0);
+
+            const remoteDoc = await remoteCollection.insert(schemaObjects.humanData('pull-deleted-doc'));
+            await remoteDoc.putAttachment({
+                id: 'master.txt',
+                data: createBlob('master data', 'text/plain'),
+                type: 'text/plain'
+            });
+
+            const replicationState = replicateRxCollection({
+                collection: localCollection,
+                replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                live: true,
+                pull: {
+                    handler: getPullHandler(remoteCollection),
+                    stream$: getPullStream(remoteCollection)
+                }
+            });
+            const errors: (RxError | RxTypeError)[] = [];
+            replicationState.error$.subscribe(err => errors.push(err));
+            await replicationState.awaitInSync();
+            const localDoc = await localCollection.findOne('pull-deleted-doc').exec(true);
+            assert.strictEqual(await ensureNotFalsy(localDoc.getAttachment('master.txt')).getStringData(), 'master data');
+
+            await remoteDoc.getLatest().remove();
+            await waitUntil(async () => {
+                const doc = await localCollection.findOne('pull-deleted-doc').exec();
+                return !doc || errors.length > 0;
+            });
+            assert.deepStrictEqual(errors.map(err => err.message), []);
+
+            await replicationState.cancel();
+            const replicationState2 = replicateRxCollection({
+                collection: await humansCollection.createAttachments(0),
+                replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                live: false,
+                pull: {
+                    handler: getPullHandler(remoteCollection)
+                }
+            });
+            const errors2: (RxError | RxTypeError)[] = [];
+            replicationState2.error$.subscribe(err => errors2.push(err));
+            await replicationState2.awaitInitialReplication();
+            assert.deepStrictEqual(errors2.map(err => err.message), []);
+
+            await replicationState2.collection.database.close();
+            await localCollection.database.close();
+            await remoteCollection.database.close();
+        });
+        it('should push a local change of a pulled document that had no _attachments', async () => {
+            const collection = await humansCollection.createAttachments(0);
+            const masterDoc = Object.assign(schemaObjects.humanData('alice'), { _deleted: false });
+            const pushed: any[] = [];
+            const errors: (RxError | RxTypeError)[] = [];
+            const replicationState = replicateRxCollection<any, any>({
+                collection,
+                replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                live: true,
+                pull: {
+                    handler: (checkpoint: any) => Promise.resolve(
+                        checkpoint ?
+                            { documents: [], checkpoint } :
+                            { documents: [masterDoc], checkpoint: { done: true } }
+                    )
+                },
+                push: {
+                    handler: rows => {
+                        pushed.push(...rows);
+                        return Promise.resolve([]);
+                    }
+                }
+            });
+            replicationState.error$.subscribe(err => errors.push(err));
+            await replicationState.awaitInitialReplication();
+
+            const doc = await collection.findOne('alice').exec(true);
+            await doc.incrementalPatch({ age: 99 });
+            await waitUntil(() => pushed.length > 0 || errors.length > 0);
+
+            assert.deepStrictEqual(errors.map(err => err.code), []);
+            assert.strictEqual(pushed[0].newDocumentState.age, 99);
+            assert.strictEqual(pushed[0].assumedMasterState.passportId, 'alice');
+
+            await collection.database.close();
+        });
+        it('should push the attachment data of a pulled document that had no _attachments', async () => {
+            const collection = await humansCollection.createAttachments(0);
+            const masterDoc = Object.assign(schemaObjects.humanData('alice'), { _deleted: false });
+            const pushed: any[] = [];
+            const errors: (RxError | RxTypeError)[] = [];
+            const replicationState = replicateRxCollection<any, any>({
+                collection,
+                replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                live: true,
+                pull: {
+                    handler: (checkpoint: any) => Promise.resolve(
+                        checkpoint ?
+                            { documents: [], checkpoint } :
+                            { documents: [masterDoc], checkpoint: { done: true } }
+                    )
+                },
+                push: {
+                    handler: rows => {
+                        pushed.push(...rows);
+                        return Promise.resolve([]);
+                    }
+                }
+            });
+            replicationState.error$.subscribe(err => errors.push(err));
+            await replicationState.awaitInitialReplication();
+
+            const doc = await collection.findOne('alice').exec(true);
+            await doc.putAttachment({
+                id: 'a.txt',
+                data: createBlob('foobar', 'text/plain'),
+                type: 'text/plain'
+            });
+            await waitUntil(() => pushed.length > 0 || errors.length > 0);
+
+            assert.deepStrictEqual(errors.map(err => err.code), []);
+            const pushedAttachment = pushed[0].newDocumentState._attachments['a.txt'];
+            assert.ok(pushedAttachment.data);
+            assert.strictEqual(await blobToString(pushedAttachment.data), 'foobar');
+
+            await collection.database.close();
+        });
+        it('should push the attachment data of a document that was deleted and inserted again', async () => {
+            const localCollection = await humansCollection.createAttachments(0);
+            const remoteCollection = await humansCollection.createAttachments(0);
+
+            const replicationState = replicateRxCollection({
+                collection: localCollection,
+                replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                live: true,
+                push: {
+                    handler: getPushHandler(remoteCollection),
+                }
+            });
+            const errors: (RxError | RxTypeError)[] = [];
+            replicationState.error$.subscribe(err => errors.push(err));
+
+            const docData = schemaObjects.humanData('push-reinsert-doc');
+            const attachment = () => ({
+                id: 'fork.txt',
+                data: createBlob('fork data', 'text/plain'),
+                type: 'text/plain'
+            });
+            const localDoc = await localCollection.insert(docData);
+            await localDoc.putAttachment(attachment());
+            await replicationState.awaitInSync();
+            await localDoc.getLatest().remove();
+            await replicationState.awaitInSync();
+
+            await replicationState.pause();
+            const localDoc2 = await localCollection.insert(docData);
+            await localDoc2.putAttachment(attachment());
+            await replicationState.start();
+            await replicationState.awaitInSync();
+
+            assert.deepStrictEqual(errors.map(err => err.message), []);
+            const remoteDoc = await remoteCollection.findOne('push-reinsert-doc').exec(true);
+            assert.strictEqual(await ensureNotFalsy(remoteDoc.getAttachment('fork.txt')).getStringData(), 'fork data');
+
+            await localCollection.database.close();
+            await remoteCollection.database.close();
+        });
     });
-    describeParallel('start/pause/restart', () => {
+    describe('start/pause/restart', () => {
+        it('should reject start() with the error from _start()', async () => {
+            const { localCollection, remoteCollection } = await getTestCollections({ local: 0, remote: 0 });
+            const replicationState = replicateRxCollection({
+                collection: localCollection,
+                replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                live: false,
+                autoStart: false,
+                pull: {
+                    handler: getPullHandler(remoteCollection)
+                }
+            });
+            const originalStart = replicationState._start.bind(replicationState);
+            const startError = new Error('start failed');
+            replicationState._start = () => Promise.reject(startError);
+
+            await assert.rejects(replicationState.start(), err => err === startError);
+
+            replicationState._start = originalStart;
+            await replicationState.start();
+            await replicationState.awaitInitialReplication();
+
+            await localCollection.database.close();
+            await remoteCollection.database.close();
+        });
+        it('should throw when start() is called after cancel()', async () => {
+            const { localCollection, remoteCollection } = await getTestCollections({ local: 0, remote: 0 });
+            const replicationState = replicateRxCollection({
+                collection: localCollection,
+                replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                live: true,
+                pull: {
+                    handler: getPullHandler(remoteCollection)
+                },
+                push: {
+                    handler: getPushHandler(remoteCollection)
+                }
+            });
+            ensureReplicationHasNoErrors(replicationState);
+            await replicationState.awaitInitialReplication();
+
+            await replicationState.cancel();
+            assert.ok(replicationState.isStopped());
+
+            await assert.rejects(
+                replicationState.start(),
+                (err: RxError) => err.code === 'RC_START_CANCELED'
+            );
+            assert.ok(replicationState.isStopped());
+
+            await localCollection.database.close();
+            await remoteCollection.database.close();
+        });
+        it('should throw when start() is called after cancel() on a replication that was never started', async () => {
+            const { localCollection, remoteCollection } = await getTestCollections({ local: 0, remote: 0 });
+            const replicationState = replicateRxCollection({
+                collection: localCollection,
+                replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                live: true,
+                autoStart: false,
+                pull: {
+                    handler: getPullHandler(remoteCollection)
+                }
+            });
+            ensureReplicationHasNoErrors(replicationState);
+
+            await replicationState.cancel();
+            await assert.rejects(
+                replicationState.start(),
+                (err: RxError) => err.code === 'RC_START_CANCELED'
+            );
+
+            await localCollection.database.close();
+            await remoteCollection.database.close();
+        });
+        it('should throw when start() is called after remove()', async () => {
+            const { localCollection, remoteCollection } = await getTestCollections({ local: 0, remote: 0 });
+            const replicationState = replicateRxCollection({
+                collection: localCollection,
+                replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                live: true,
+                pull: {
+                    handler: getPullHandler(remoteCollection)
+                }
+            });
+            ensureReplicationHasNoErrors(replicationState);
+            await replicationState.awaitInitialReplication();
+
+            await replicationState.remove();
+            await assert.rejects(
+                replicationState.start(),
+                (err: RxError) => err.code === 'RC_START_CANCELED'
+            );
+
+            await localCollection.database.close();
+            await remoteCollection.database.close();
+        });
+        it('should not throw when the collection is closed while waiting for leadership', async () => {
+            const { localCollection, remoteCollection } = await getTestCollections({ local: 0, remote: 0 });
+            const replicationState = replicateRxCollection({
+                collection: localCollection,
+                replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                live: true,
+                pull: {
+                    handler: getPullHandler(remoteCollection)
+                }
+            });
+            const errors: any[] = [];
+            replicationState.error$.subscribe(err => errors.push(err));
+            await localCollection.database.close();
+            await wait(isFastMode() ? 10 : 50);
+            assert.ok(replicationState.isStopped());
+            assert.deepStrictEqual(errors, []);
+            await remoteCollection.database.close();
+        });
         it('should sync again after pause->restart', async () => {
             const startDocsAmount = 2;
             const { localCollection, remoteCollection } = await getTestCollections({ local: startDocsAmount, remote: startDocsAmount });
@@ -1081,8 +2902,499 @@ describe('replication.test.ts', () => {
             localCollection.database.close();
             remoteCollection.database.close();
         });
+        it('should not skip documents when paused during the initial pull while a pull.stream$ event came in', async () => {
+            const { localCollection, remoteCollection } = await getTestCollections({ local: 0, remote: 0 });
+            type ServerDoc = {
+                seq: number;
+                doc: WithDeleted<TestDocType>;
+            };
+            const server: ServerDoc[] = new Array(8).fill(0).map((_v, idx) => ({
+                seq: idx + 1,
+                doc: Object.assign(
+                    schemaObjects.humanWithTimestampData({ id: 'server-doc-' + idx }),
+                    { _deleted: false }
+                )
+            }));
+            const stream$ = new Subject<RxReplicationPullStreamItem<TestDocType, { seq: number; }>>();
+
+            let pullCalls = 0;
+            let releaseFirstPull: () => void = () => { };
+            const firstPullGate = new Promise<void>(res => releaseFirstPull = res);
+            const replicationState = replicateRxCollection<TestDocType, { seq: number; }>({
+                collection: localCollection,
+                replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                live: true,
+                pull: {
+                    batchSize: 3,
+                    handler: async (checkpoint, batchSize) => {
+                        pullCalls = pullCalls + 1;
+                        if (pullCalls === 1) {
+                            await firstPullGate;
+                        }
+                        const lastSeq = checkpoint ? checkpoint.seq : 0;
+                        const rows = server
+                            .filter(row => row.seq > lastSeq)
+                            .sort((a, b) => a.seq - b.seq)
+                            .slice(0, batchSize);
+                        const lastRow = lastOfArray(rows);
+                        return {
+                            documents: rows.map(row => row.doc),
+                            checkpoint: lastRow ? { seq: lastRow.seq } : { seq: lastSeq }
+                        };
+                    },
+                    stream$: stream$.asObservable()
+                }
+            });
+            ensureReplicationHasNoErrors(replicationState);
+
+            // the first pull handler call of the initial sync is in flight
+            await waitUntil(() => pullCalls === 1);
+
+            // the server changes a document and emits it on the stream
+            const changedDoc = Object.assign({}, server[1].doc, { name: 'changed-on-server' });
+            server[1] = { seq: 9, doc: changedDoc };
+            stream$.next({
+                documents: [changedDoc],
+                checkpoint: { seq: 9 }
+            });
+
+            await replicationState.pause();
+            releaseFirstPull();
+            await replicationState.awaitInSync();
+
+            await replicationState.start();
+            await replicationState.awaitInSync();
+
+            const localDocs = await localCollection.find({ sort: [{ id: 'asc' }] }).exec();
+            assert.deepStrictEqual(
+                localDocs.map(d => d.primary),
+                server.map(row => row.doc.id).sort()
+            );
+            assert.strictEqual(
+                ensureNotFalsy(localDocs.find(d => d.primary === changedDoc.id)).name,
+                'changed-on-server'
+            );
+
+            await localCollection.database.close();
+            await remoteCollection.database.close();
+        });
+        it('should push all batches when paused and restarted while a multi-batch push is in flight', async () => {
+            const { localCollection, remoteCollection } = await getTestCollections({ local: 0, remote: 0 });
+            const realPushHandler = getPushHandler(remoteCollection);
+
+            /**
+             * The first push call fails once so that its batch waits in the retry.
+             * The second push call is held open until the test releases it.
+             */
+            let pushCalls = 0;
+            let secondCallStarted: () => void = () => { };
+            const secondCallStartedPromise = new Promise<void>(res => secondCallStarted = res);
+            let releaseSecondCall: () => void = () => { };
+            const releaseSecondCallPromise = new Promise<void>(res => releaseSecondCall = res);
+            const pushHandler: typeof realPushHandler = async (rows) => {
+                pushCalls = pushCalls + 1;
+                if (pushCalls === 1) {
+                    throw new Error('simulated network error');
+                }
+                if (pushCalls === 2) {
+                    secondCallStarted();
+                    await releaseSecondCallPromise;
+                }
+                return realPushHandler(rows);
+            };
+
+            const retryTime = 50;
+            const replicationState = replicateRxCollection({
+                collection: localCollection,
+                replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                live: true,
+                retryTime,
+                push: {
+                    batchSize: 2,
+                    handler: pushHandler
+                }
+            });
+            await replicationState.awaitInitialReplication();
+            await replicationState.awaitInSync();
+
+            const firstError = firstValueFrom(replicationState.error$);
+            await localCollection.bulkInsert(
+                new Array(4)
+                    .fill(0)
+                    .map((_v, idx) => schemaObjects.humanWithTimestampData({ id: 'multi-batch-' + idx }))
+            );
+            await firstError;
+            await secondCallStartedPromise;
+
+            // pause while one batch waits in the retry and the other batch is in flight
+            await replicationState.pause();
+            await wait(retryTime * 4);
+
+            // restart before the in-flight batch has finished
+            await replicationState.start();
+            releaseSecondCall();
+            await replicationState.awaitInSync();
+
+            const remoteDocs = await remoteCollection.find().exec();
+            assert.deepStrictEqual(
+                remoteDocs.map(d => d.primary).sort(),
+                ['multi-batch-0', 'multi-batch-1', 'multi-batch-2', 'multi-batch-3']
+            );
+
+            await localCollection.database.close();
+            await remoteCollection.database.close();
+        });
+        it('should apply the pull.stream$ event of a document that was pushed by the restart', async () => {
+            type ServerCheckpoint = { id: string; updatedAt: number; };
+            const collection = await humansCollection.createHumanWithTimestamp(0, undefined, false);
+            const server = new Map<string, WithDeleted<TestDocType>>();
+            let serverClock = 1000;
+            const pullStream$ = new Subject<RxReplicationPullStreamItem<TestDocType, ServerCheckpoint>>();
+            const otherClientDoc: WithDeleted<TestDocType> = Object.assign(
+                schemaObjects.humanWithTimestampData({ id: 'other-client-doc' }),
+                { _deleted: false }
+            );
+            const otherClientDocIsLocal = firstValueFrom(
+                collection.findOne(otherClientDoc.id).$.pipe(filter(doc => !!doc))
+            );
+
+            const replicationState = replicateRxCollection<TestDocType, ServerCheckpoint>({
+                collection,
+                replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                live: true,
+                pull: {
+                    stream$: pullStream$.asObservable(),
+                    handler: (checkpoint, batchSize) => {
+                        const minUpdatedAt = checkpoint ? checkpoint.updatedAt : 0;
+                        const documents = Array.from(server.values())
+                            .filter(doc => doc.updatedAt > minUpdatedAt)
+                            .sort((a, b) => a.updatedAt - b.updatedAt)
+                            .slice(0, batchSize);
+                        const last = lastOfArray(documents);
+                        return Promise.resolve({
+                            documents,
+                            checkpoint: last ? { id: last.id, updatedAt: last.updatedAt } : checkpoint
+                        });
+                    }
+                },
+                push: {
+                    handler: async (rows) => {
+                        const conflicts: WithDeleted<TestDocType>[] = [];
+                        const written: WithDeleted<TestDocType>[] = [];
+                        rows.forEach(row => {
+                            const masterState = server.get(row.newDocumentState.id);
+                            if (
+                                masterState &&
+                                (
+                                    !row.assumedMasterState ||
+                                    row.assumedMasterState.updatedAt !== masterState.updatedAt
+                                )
+                            ) {
+                                conflicts.push(masterState);
+                            } else {
+                                // the server sets the updatedAt field
+                                const doc = Object.assign({}, row.newDocumentState, { updatedAt: ++serverClock });
+                                server.set(doc.id, doc);
+                                written.push(doc);
+                            }
+                        });
+                        if (written.length > 0) {
+                            /**
+                             * The server emits the pushed documents on the stream
+                             * together with a write of another client,
+                             * before it answers the push request.
+                             */
+                            const otherDoc = Object.assign({}, otherClientDoc, { updatedAt: ++serverClock });
+                            server.set(otherDoc.id, otherDoc);
+                            pullStream$.next({
+                                documents: written.concat([otherDoc]),
+                                checkpoint: { id: otherDoc.id, updatedAt: otherDoc.updatedAt }
+                            });
+                            /**
+                             * The push response arrives after the client
+                             * had the chance to process the stream event.
+                             */
+                            await Promise.race([
+                                otherClientDocIsLocal,
+                                wait(100)
+                            ]);
+                        }
+                        return conflicts;
+                    }
+                }
+            });
+            ensureReplicationHasNoErrors(replicationState);
+            await replicationState.awaitInSync();
+
+            await replicationState.pause();
+            await collection.insert(schemaObjects.humanWithTimestampData({ id: 'pushed-by-restart', updatedAt: 1 }));
+            await replicationState.start();
+
+            await otherClientDocIsLocal;
+            await replicationState.awaitInSync();
+
+            const serverDoc = ensureNotFalsy(server.get('pushed-by-restart'));
+            assert.strictEqual(serverDoc.updatedAt, 1001);
+            const localDoc = await collection.findOne('pushed-by-restart').exec(true);
+            assert.strictEqual(localDoc.updatedAt, serverDoc.updatedAt);
+
+            await collection.database.close();
+        });
+        it('should not report a conflict for its own write when the replication was paused while the push handler was running', async () => {
+            type ServerCheckpoint = { id: string; updatedAt: number; };
+            const collection = await humansCollection.createHumanWithTimestamp(0, undefined, false);
+            const server = new Map<string, WithDeleted<TestDocType>>();
+            let serverClock = 0;
+            const serverWrite = (doc: WithDeleted<TestDocType>) => {
+                server.set(doc.id, Object.assign({}, doc, { updatedAt: ++serverClock }));
+            };
+            serverWrite(Object.assign(schemaObjects.humanWithTimestampData({ id: 'aaa', name: 'initial' }), { _deleted: false }));
+
+            let holdPush = false;
+            let pushStarted = false;
+            let releasePush: () => void = () => { };
+            const pushedNames: string[] = [];
+            const replicationState = replicateRxCollection<TestDocType, ServerCheckpoint>({
+                collection,
+                replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                live: true,
+                retryTime: 50,
+                pull: {
+                    handler: (checkpoint, batchSize) => {
+                        const minUpdatedAt = checkpoint ? checkpoint.updatedAt : 0;
+                        const documents = Array.from(server.values())
+                            .filter(doc => doc.updatedAt > minUpdatedAt)
+                            .sort((a, b) => a.updatedAt - b.updatedAt)
+                            .slice(0, batchSize);
+                        const last = lastOfArray(documents);
+                        return Promise.resolve({
+                            documents,
+                            checkpoint: last ? { id: last.id, updatedAt: last.updatedAt } : checkpoint
+                        });
+                    }
+                },
+                push: {
+                    handler: async (rows) => {
+                        if (holdPush) {
+                            pushStarted = true;
+                            await new Promise<void>(res => releasePush = res);
+                        }
+                        const conflicts: WithDeleted<TestDocType>[] = [];
+                        rows.forEach(row => {
+                            pushedNames.push(row.newDocumentState.name);
+                            const masterState = server.get(row.newDocumentState.id);
+                            if (
+                                masterState &&
+                                (
+                                    !row.assumedMasterState ||
+                                    row.assumedMasterState.updatedAt !== masterState.updatedAt
+                                )
+                            ) {
+                                conflicts.push(masterState);
+                            } else {
+                                serverWrite(row.newDocumentState);
+                            }
+                        });
+                        return conflicts;
+                    }
+                }
+            });
+            ensureReplicationHasNoErrors(replicationState);
+            await replicationState.awaitInSync();
+
+            const conflictInputs: string[] = [];
+            replicationState.conflict$.subscribe(conflict => conflictInputs.push(conflict.input.newDocumentState.name));
+
+            holdPush = true;
+            const localDocBefore = await collection.findOne('aaa').exec(true);
+            await localDocBefore.incrementalPatch({ name: 'local' });
+            await waitUntil(() => pushStarted);
+            holdPush = false;
+
+            await replicationState.pause();
+            releasePush();
+            await wait(isFastMode() ? 50 : 200);
+
+            await replicationState.start();
+            await replicationState.awaitInSync();
+            await wait(isFastMode() ? 100 : 300);
+            await replicationState.awaitInSync();
+
+            assert.deepStrictEqual(conflictInputs, []);
+            assert.deepStrictEqual(pushedNames, ['local']);
+            assert.strictEqual(ensureNotFalsy(server.get('aaa')).name, 'local');
+            const localDoc = await collection.findOne('aaa').exec(true);
+            assert.strictEqual(localDoc.name, 'local');
+
+            await collection.database.close();
+        });
+        it('should not report a conflict for its own write when the replication was paused while another push batch was retried', async () => {
+            const collection = await humansCollection.createHumanWithTimestamp(0, undefined, false);
+            const server = new Map<string, WithDeleted<TestDocType>>();
+
+            let failPushOf: string | undefined;
+            const pushedIds: string[] = [];
+            const replicationState = replicateRxCollection<TestDocType, any>({
+                collection,
+                replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                live: true,
+                retryTime: 20,
+                push: {
+                    batchSize: 1,
+                    handler: (rows) => {
+                        if (rows.some(row => row.newDocumentState.id === failPushOf)) {
+                            return Promise.reject(new Error('push failed'));
+                        }
+                        const conflicts: WithDeleted<TestDocType>[] = [];
+                        rows.forEach(row => {
+                            pushedIds.push(row.newDocumentState.id);
+                            const masterState = server.get(row.newDocumentState.id);
+                            if (
+                                masterState &&
+                                (
+                                    !row.assumedMasterState ||
+                                    masterState.updatedAt !== row.assumedMasterState.updatedAt
+                                )
+                            ) {
+                                conflicts.push(masterState);
+                            } else {
+                                server.set(row.newDocumentState.id, row.newDocumentState);
+                            }
+                        });
+                        return Promise.resolve(conflicts);
+                    }
+                }
+            });
+            await replicationState.awaitInSync();
+
+            const conflictIds: string[] = [];
+            replicationState.conflict$.subscribe(conflict => conflictIds.push(conflict.input.newDocumentState.id));
+            let pushErrors = 0;
+            replicationState.error$.subscribe(() => pushErrors++);
+
+            failPushOf = 'bbb';
+            await collection.bulkInsert([
+                schemaObjects.humanWithTimestampData({ id: 'aaa' }),
+                schemaObjects.humanWithTimestampData({ id: 'bbb' })
+            ]);
+            await waitUntil(() => pushErrors > 0 && pushedIds.includes('aaa'));
+
+            await replicationState.pause();
+            await wait(100);
+            failPushOf = undefined;
+            await replicationState.start();
+            await replicationState.awaitInSync();
+            await wait(isFastMode() ? 100 : 300);
+            await replicationState.awaitInSync();
+
+            assert.deepStrictEqual(conflictIds, []);
+            assert.deepStrictEqual(pushedIds.sort(), ['aaa', 'bbb']);
+            assert.deepStrictEqual(Array.from(server.keys()).sort(), ['aaa', 'bbb']);
+
+            await collection.database.close();
+        });
+        it('should not push an outdated state of a document whose push conflict was resolved after a restart', async () => {
+            type ServerCheckpoint = { id: string; updatedAt: number; };
+            const collection = await humansCollection.createHumanWithTimestamp(0, undefined, false);
+            const server = new Map<string, WithDeleted<TestDocType>>();
+            let serverClock = 0;
+            const serverWrite = (doc: WithDeleted<TestDocType>) => {
+                server.set(doc.id, Object.assign({}, doc, { updatedAt: ++serverClock }));
+            };
+            serverWrite(Object.assign(schemaObjects.humanWithTimestampData({ id: 'aaa', name: 'initial' }), { _deleted: false }));
+            serverWrite(Object.assign(schemaObjects.humanWithTimestampData({ id: 'bbb', name: 'initial' }), { _deleted: false }));
+
+            let offline = false;
+            let pausePromise: Promise<any> | undefined;
+            /**
+             * The replication is paused only after both local writes are done,
+             * so that the upstream has got the change events of both documents
+             * before it is paused, on every storage.
+             */
+            let localWritesDone: () => void = () => { };
+            const localWritesDonePromise = new Promise<void>(res => localWritesDone = res);
+            const replicationState = replicateRxCollection<TestDocType, ServerCheckpoint>({
+                collection,
+                replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                live: true,
+                retryTime: 50,
+                pull: {
+                    handler: (checkpoint, batchSize) => {
+                        const minUpdatedAt = checkpoint ? checkpoint.updatedAt : 0;
+                        const documents = Array.from(server.values())
+                            .filter(doc => doc.updatedAt > minUpdatedAt)
+                            .sort((a, b) => a.updatedAt - b.updatedAt)
+                            .slice(0, batchSize);
+                        const last = lastOfArray(documents);
+                        return Promise.resolve({
+                            documents,
+                            checkpoint: last ? { id: last.id, updatedAt: last.updatedAt } : checkpoint
+                        });
+                    }
+                },
+                push: {
+                    batchSize: 1,
+                    handler: (rows) => {
+                        if (offline) {
+                            return localWritesDonePromise.then(() => {
+                                if (!pausePromise) {
+                                    pausePromise = replicationState.pause();
+                                }
+                                return Promise.reject(new Error('offline'));
+                            });
+                        }
+                        const conflicts: WithDeleted<TestDocType>[] = [];
+                        rows.forEach(row => {
+                            const masterState = server.get(row.newDocumentState.id);
+                            if (
+                                masterState &&
+                                (
+                                    !row.assumedMasterState ||
+                                    row.assumedMasterState.updatedAt !== masterState.updatedAt
+                                )
+                            ) {
+                                conflicts.push(masterState);
+                            } else {
+                                serverWrite(row.newDocumentState);
+                            }
+                        });
+                        return Promise.resolve(conflicts);
+                    }
+                }
+            });
+            await replicationState.awaitInSync();
+
+            offline = true;
+            const docA = await collection.findOne('aaa').exec(true);
+            const docB = await collection.findOne('bbb').exec(true);
+            await docB.incrementalPatch({ name: 'local' });
+            await docA.incrementalPatch({ name: 'local' });
+            localWritesDone();
+            await waitUntil(() => !!pausePromise);
+            await pausePromise;
+            await wait(isFastMode() ? 100 : 300);
+
+            // another client changes the document on the server
+            serverWrite(Object.assign({}, ensureNotFalsy(server.get('aaa')), { name: 'other-client' }));
+
+            offline = false;
+            const conflictOutputs: string[] = [];
+            replicationState.conflict$.subscribe(conflict => conflictOutputs.push(conflict.output.name));
+            await replicationState.start();
+            await replicationState.awaitInSync();
+            await wait(isFastMode() ? 100 : 300);
+            await replicationState.awaitInSync();
+
+            // the default conflict handler keeps the master state
+            assert.deepStrictEqual(conflictOutputs, ['other-client']);
+            assert.strictEqual(ensureNotFalsy(server.get('aaa')).name, 'other-client');
+            const localDoc = await collection.findOne('aaa').exec(true);
+            assert.strictEqual(localDoc.name, 'other-client');
+
+            await collection.database.close();
+        });
     });
-    describeParallel('pull-only', () => {
+    describe('pull-only', () => {
         it('should not store document metadata on pull only replications', async () => {
             const startDocsAmount = 2;
             const { localCollection, remoteCollection } = await getTestCollections({ local: startDocsAmount, remote: startDocsAmount });
@@ -1118,8 +3430,181 @@ describe('replication.test.ts', () => {
             localCollection.database.close();
             remoteCollection.database.close();
         });
+        it('should process the pull.stream$ events in order when the pull.modifier is async', async () => {
+            const { localCollection, remoteCollection } = await getTestCollections({ local: 0, remote: 0 });
+            const pullStream$ = new Subject<RxReplicationPullStreamItem<TestDocType, CheckpointType>>();
+            const id = 'foobar';
+
+            const replicationState = replicateRxCollection<TestDocType, CheckpointType>({
+                collection: localCollection,
+                replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                live: true,
+                pull: {
+                    handler: () => Promise.resolve({
+                        documents: [],
+                        checkpoint: null
+                    }),
+                    stream$: pullStream$.asObservable(),
+                    /**
+                     * The modifier takes longer for the
+                     * first event than for the second one.
+                     */
+                    modifier: async (docData: WithDeleted<TestDocType>) => {
+                        await wait(docData.age === 1 ? 200 : 0);
+                        return docData;
+                    }
+                }
+            });
+            ensureReplicationHasNoErrors(replicationState);
+            await replicationState.awaitInitialReplication();
+            await replicationState.awaitInSync();
+
+            const olderState: WithDeleted<TestDocType> = Object.assign(
+                schemaObjects.humanWithTimestampData({ id, age: 1, updatedAt: 1000 }),
+                { _deleted: false }
+            );
+            const newerState: WithDeleted<TestDocType> = Object.assign(
+                {},
+                olderState,
+                { age: 2, updatedAt: 2000 }
+            );
+            pullStream$.next({
+                documents: [olderState],
+                checkpoint: { id, updatedAt: olderState.updatedAt }
+            });
+            pullStream$.next({
+                documents: [newerState],
+                checkpoint: { id, updatedAt: newerState.updatedAt }
+            });
+
+            await wait(isFastMode() ? 400 : 800);
+            await replicationState.awaitInSync();
+
+            const doc = await localCollection.findOne(id).exec(true);
+            assert.strictEqual(doc.age, 2, 'local document must have the newer state');
+
+            localCollection.database.close();
+            remoteCollection.database.close();
+        });
+        it('should stop the replication when the pull modifier throws on a pull handler result', async () => {
+            const { localCollection, remoteCollection } = await getTestCollections({ local: 0, remote: 2 });
+
+            let modifierThrows = true;
+            const pull = {
+                handler: getPullHandler(remoteCollection),
+                stream$: getPullStream(remoteCollection),
+                modifier: (doc: any) => {
+                    if (modifierThrows) {
+                        throw new Error('pull modifier error');
+                    }
+                    return doc;
+                }
+            };
+            const replicationState = replicateRxCollection<TestDocType, CheckpointType>({
+                collection: localCollection,
+                replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                live: true,
+                retryTime: 50,
+                pull
+            });
+            const errors: (RxError | RxTypeError)[] = [];
+            replicationState.error$.subscribe(err => errors.push(err));
+
+            await waitUntil(() => replicationState.isStopped(), 2000);
+            assert.strictEqual(errors.length, 1);
+            assert.strictEqual(errors[0].code, 'RC_PULL');
+            assert.ok(JSON.stringify(errors[0].parameters).includes('pull modifier error'));
+            await replicationState.cancel();
+
+            // nothing is written, also not for later changes on the remote
+            await remoteCollection.insert(schemaObjects.humanWithTimestampData({ id: 'insert-after-stop' }));
+            await wait(300);
+            assert.strictEqual(errors.length, 1);
+            assert.strictEqual((await localCollection.find().exec()).length, 0);
+            await assert.rejects(
+                () => replicationState.start(),
+                (err: RxError) => err.code === 'RC_START_CANCELED'
+            );
+
+            // a new replication with a working modifier pulls everything
+            modifierThrows = false;
+            const replicationState2 = replicateRxCollection<TestDocType, CheckpointType>({
+                collection: localCollection,
+                replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                live: true,
+                pull
+            });
+            ensureReplicationHasNoErrors(replicationState2);
+            await replicationState2.awaitInSync();
+            assert.strictEqual((await localCollection.find().exec()).length, 3);
+
+            await localCollection.database.close();
+            await remoteCollection.database.close();
+        });
+        it('should stop the replication when the pull modifier throws on a pull.stream$ event', async () => {
+            const { localCollection, remoteCollection } = await getTestCollections({ local: 0, remote: 2 });
+
+            let modifierThrows = false;
+            const pull = {
+                handler: getPullHandler(remoteCollection),
+                stream$: getPullStream(remoteCollection),
+                modifier: (doc: any) => {
+                    if (modifierThrows) {
+                        throw new Error('pull modifier error');
+                    }
+                    return doc;
+                }
+            };
+            const replicationState = replicateRxCollection<TestDocType, CheckpointType>({
+                collection: localCollection,
+                replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                live: true,
+                retryTime: 50,
+                pull
+            });
+            const errors: (RxError | RxTypeError)[] = [];
+            replicationState.error$.subscribe(err => errors.push(err));
+            await replicationState.awaitInSync();
+            assert.strictEqual((await localCollection.find().exec()).length, 2);
+
+            // two stream events, the modifier throws on both
+            modifierThrows = true;
+            await remoteCollection.insert(schemaObjects.humanWithTimestampData({ id: 'stream-event-1' }));
+            await remoteCollection.insert(schemaObjects.humanWithTimestampData({ id: 'stream-event-2' }));
+            await waitUntil(() => replicationState.isStopped(), 2000);
+            assert.strictEqual(errors.length, 1);
+            assert.strictEqual(errors[0].code, 'RC_PULL');
+            await replicationState.awaitInitialReplication();
+            await replicationState.awaitInSync();
+            await replicationState.cancel();
+
+            // a later stream event is not written, even when the modifier works again
+            modifierThrows = false;
+            await remoteCollection.insert(schemaObjects.humanWithTimestampData({ id: 'stream-event-3' }));
+            await wait(300);
+            assert.strictEqual(errors.length, 1);
+            assert.strictEqual((await localCollection.find().exec()).length, 2);
+
+            // a new replication pulls the documents of all events
+            const replicationState2 = replicateRxCollection<TestDocType, CheckpointType>({
+                collection: localCollection,
+                replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                live: true,
+                pull
+            });
+            ensureReplicationHasNoErrors(replicationState2);
+            await replicationState2.awaitInSync();
+            const localDocs = await localCollection.find().exec();
+            assert.strictEqual(localDocs.length, 5);
+            ['stream-event-1', 'stream-event-2', 'stream-event-3'].forEach(id => {
+                assert.ok(localDocs.find(d => d.primary === id), 'must have pulled ' + id);
+            });
+
+            await localCollection.database.close();
+            await remoteCollection.database.close();
+        });
     });
-    describeParallel('issues', () => {
+    describe('issues', () => {
         /**
          * @link https://github.com/pubkey/rxdb/pull/7804
          */
@@ -1736,6 +4221,7 @@ describe('replication.test.ts', () => {
             sub2 = collection.findOne('a').$.subscribe((doc) => {
                 emitted.push(doc);
             });
+            await waitUntil(() => emitted.length === 1);
 
             const postDoc = { id: 'a', foo: 'changed-after' };
             pullStream$.next({ documents: [postDoc], checkpoint: {} });
@@ -2262,6 +4748,477 @@ describe('replication.test.ts', () => {
 
             serverCollection.database.close();
             clientCollection.database.close();
+        });
+        ['constructor', 'toString', 'hasOwnProperty', 'valueOf', '__proto__'].forEach(docId => {
+            it('should replicate a document with the primary key "' + docId + '"', async () => {
+                const { localCollection, remoteCollection } = await getTestCollections({ local: 0, remote: 0 });
+                const pullOnlyCollection = await humansCollection.createHumanWithTimestamp(0, randomToken(10), false);
+                const conflictCollection = await humansCollection.createHumanWithTimestamp(0, randomToken(10), false);
+
+                async function syncOnce(collection: RxCollection<TestDocType>) {
+                    const replicationState = replicateRxCollection<TestDocType, CheckpointType>({
+                        collection,
+                        replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                        live: false,
+                        retryTime: 20,
+                        pull: {
+                            handler: getPullHandler(remoteCollection)
+                        },
+                        push: {
+                            handler: getPushHandler(remoteCollection)
+                        }
+                    });
+                    const firstError = firstValueFrom(
+                        replicationState.error$,
+                        { defaultValue: undefined }
+                    ).then(err => {
+                        if (err) {
+                            throw err;
+                        }
+                    });
+                    try {
+                        await Promise.race([
+                            replicationState.awaitInitialReplication(),
+                            firstError
+                        ]);
+                    } finally {
+                        await replicationState.cancel();
+                    }
+                }
+
+                try {
+                    // push
+                    await localCollection.insert(schemaObjects.humanWithTimestampData({
+                        id: docId,
+                        name: 'pushed'
+                    }));
+                    await syncOnce(localCollection);
+                    const remoteDocs = await remoteCollection.find().exec();
+                    assert.deepStrictEqual(remoteDocs.map(d => d.primary), [docId]);
+                    assert.strictEqual(remoteDocs[0].name, 'pushed');
+
+                    // pull
+                    await syncOnce(pullOnlyCollection);
+                    const pulledDocs = await pullOnlyCollection.find().exec();
+                    assert.deepStrictEqual(pulledDocs.map(d => d.primary), [docId]);
+                    assert.strictEqual(pulledDocs[0].name, 'pushed');
+
+                    // push conflict, the default conflict handler keeps the master state
+                    await conflictCollection.insert(schemaObjects.humanWithTimestampData({
+                        id: docId,
+                        name: 'conflicting'
+                    }));
+                    await syncOnce(conflictCollection);
+                    const conflictDocs = await conflictCollection.find().exec();
+                    assert.deepStrictEqual(conflictDocs.map(d => d.primary), [docId]);
+                    assert.strictEqual(conflictDocs[0].name, 'pushed');
+
+                    // push an update of a document that is known to the master
+                    await pulledDocs[0].incrementalPatch({ name: 'updated' });
+                    await syncOnce(pullOnlyCollection);
+                    assert.strictEqual((await remoteCollection.findOne(docId).exec(true)).name, 'updated');
+                } finally {
+                    await localCollection.database.close();
+                    await remoteCollection.database.close();
+                    await pullOnlyCollection.database.close();
+                    await conflictCollection.database.close();
+                }
+            });
+        });
+        ['constructor', '__proto__'].forEach(docId => {
+            it('should replicate later changes of a document with the primary key "' + docId + '" in a live replication', async () => {
+                const { localCollection, remoteCollection } = await getTestCollections({ local: 0, remote: 1 });
+                await localCollection.insert(schemaObjects.humanWithTimestampData({
+                    id: docId,
+                    name: 'initial'
+                }));
+                const replicationState = replicateRxCollection<TestDocType, CheckpointType>({
+                    collection: localCollection,
+                    replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                    live: true,
+                    pull: {
+                        handler: getPullHandler(remoteCollection),
+                        stream$: getPullStream(remoteCollection)
+                    },
+                    push: {
+                        handler: getPushHandler(remoteCollection)
+                    }
+                });
+                ensureReplicationHasNoErrors(replicationState);
+                try {
+                    await replicationState.awaitInSync();
+                    assert.strictEqual((await localCollection.find().exec()).length, 2);
+                    const remoteDoc = await remoteCollection.findOne(docId).exec(true);
+                    assert.strictEqual(remoteDoc.name, 'initial');
+
+                    const localDoc = await localCollection.findOne(docId).exec(true);
+                    await localDoc.incrementalPatch({ name: 'fork-change' });
+                    await waitUntil(async () => {
+                        const doc = await remoteCollection.findOne(docId).exec(true);
+                        return doc.name === 'fork-change';
+                    });
+                    await replicationState.awaitInSync();
+
+                    await remoteDoc.incrementalPatch({ name: 'master-change' });
+                    await waitUntil(async () => {
+                        const doc = await localCollection.findOne(docId).exec(true);
+                        return doc.name === 'master-change';
+                    });
+                } finally {
+                    await localCollection.database.close();
+                    await remoteCollection.database.close();
+                }
+            });
+        });
+    });
+    describe('push-only', () => {
+        it('replicateAppwrite() must use the push.batchSize and push.modifier options', async () => {
+            const { localCollection, remoteCollection } = await getTestCollections({ local: 3, remote: 0 });
+
+            const serverDocs = new Map<string, any>();
+            const listedIdAmounts: number[] = [];
+            let updatedAt = 0;
+            const client: any = {
+                config: {
+                    endpoint: 'http://localhost/v1',
+                    project: 'test-project'
+                },
+                call(method: string, uri: URL, _headers: any, payload: any) {
+                    const now = new Date(updatedAt++).toISOString();
+                    if (method === 'post') {
+                        const doc = Object.assign({}, payload.data, { $id: payload.documentId, $updatedAt: now });
+                        serverDocs.set(payload.documentId, doc);
+                        return Promise.resolve(doc);
+                    }
+                    if (method === 'patch') {
+                        const id = decodeURIComponent(lastOfArray(uri.pathname.split('/')) as string);
+                        const doc = Object.assign({}, payload.data, { $id: id, $updatedAt: now });
+                        serverDocs.set(id, doc);
+                        return Promise.resolve(doc);
+                    }
+                    if (method === 'get') {
+                        const ids: string[] = payload.queries
+                            .map((q: string) => JSON.parse(q))
+                            .filter((q: any) => q.method === 'equal' && q.attribute === '$id')
+                            .flatMap((q: any) => q.values);
+                        listedIdAmounts.push(ids.length);
+                        const documents = ids.map(id => serverDocs.get(id));
+                        return Promise.resolve({ total: documents.length, documents });
+                    }
+                    throw new Error('unexpected request ' + method);
+                }
+            };
+
+            const replicationIdentifier = randomToken(10);
+            async function runPush() {
+                const replicationState = replicateAppwrite<TestDocType>({
+                    replicationIdentifier,
+                    collection: localCollection,
+                    client,
+                    databaseId: 'test-database',
+                    collectionId: 'test-collection',
+                    deletedField: 'deleted',
+                    live: false,
+                    waitForLeadership: false,
+                    push: {
+                        batchSize: 1,
+                        modifier: (doc: any) => {
+                            doc.modified = true;
+                            return doc;
+                        }
+                    }
+                });
+                ensureReplicationHasNoErrors(replicationState);
+                await replicationState.awaitInitialReplication();
+                await replicationState.cancel();
+            }
+
+            await runPush();
+            assert.strictEqual(serverDocs.size, 3);
+
+            const localDocs = await localCollection.find().exec();
+            await Promise.all(localDocs.map(doc => doc.incrementalPatch({ age: 999 })));
+            await runPush();
+
+            const serverDocsArray = Array.from(serverDocs.values());
+            assert.ok(serverDocsArray.every(doc => doc.age === 999 && doc.modified === true));
+            assert.deepStrictEqual(listedIdAmounts, [1, 1, 1]);
+
+            await localCollection.database.close();
+            await remoteCollection.database.close();
+        });
+        it('should stop the replication when the push modifier throws', async () => {
+            const { localCollection, remoteCollection } = await getTestCollections({ local: 2, remote: 0 });
+
+            let modifierThrows = true;
+            const push = {
+                handler: getPushHandler(remoteCollection),
+                modifier: (doc: any) => {
+                    if (modifierThrows) {
+                        throw new Error('push modifier error');
+                    }
+                    return doc;
+                }
+            };
+            const replicationState = replicateRxCollection<TestDocType, CheckpointType>({
+                collection: localCollection,
+                replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                live: true,
+                retryTime: 50,
+                push
+            });
+            const errors: (RxError | RxTypeError)[] = [];
+            replicationState.error$.subscribe(err => errors.push(err));
+
+            await waitUntil(() => replicationState.isStopped(), 2000);
+            assert.strictEqual(errors.length, 1);
+            assert.strictEqual(errors[0].code, 'RC_PUSH');
+            assert.ok(JSON.stringify(errors[0].parameters).includes('push modifier error'));
+            await replicationState.cancel();
+
+            // later local writes are not pushed by the stopped replication
+            modifierThrows = false;
+            await localCollection.insert(schemaObjects.humanWithTimestampData({ id: 'insert-after-stop' }));
+            await wait(300);
+            assert.strictEqual(errors.length, 1);
+            assert.strictEqual((await remoteCollection.find().exec()).length, 0);
+
+            // a new replication pushes all documents including the failed batch
+            const replicationState2 = replicateRxCollection<TestDocType, CheckpointType>({
+                collection: localCollection,
+                replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                live: true,
+                push
+            });
+            ensureReplicationHasNoErrors(replicationState2);
+            await replicationState2.awaitInSync();
+            assert.strictEqual((await remoteCollection.find().exec()).length, 3);
+
+            await localCollection.database.close();
+            await remoteCollection.database.close();
+        });
+        it('should stop the replication when the pull modifier throws on a conflict of the push handler', async () => {
+            const { localCollection, remoteCollection } = await getTestCollections({ local: 0, remote: 0 });
+            const docData = schemaObjects.humanWithTimestampData({ id: 'conflict-doc' });
+            await remoteCollection.insert(Object.assign({}, docData, { name: 'remote' }));
+            await localCollection.insert(Object.assign({}, docData, { name: 'local' }));
+
+            let modifierThrows = true;
+            const options = {
+                collection: localCollection,
+                replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                live: true,
+                push: {
+                    handler: getPushHandler(remoteCollection)
+                },
+                pull: {
+                    handler: () => Promise.resolve({ documents: [], checkpoint: null as any }),
+                    modifier: (doc: any) => {
+                        if (modifierThrows) {
+                            throw new Error('pull modifier error');
+                        }
+                        return doc;
+                    }
+                }
+            };
+            const replicationState = replicateRxCollection<TestDocType, CheckpointType>(options);
+            const errors: (RxError | RxTypeError)[] = [];
+            replicationState.error$.subscribe(err => errors.push(err));
+
+            await waitUntil(() => replicationState.isStopped(), 2000);
+            assert.strictEqual(errors.length, 1);
+            assert.strictEqual(errors[0].code, 'RC_PULL');
+            await replicationState.cancel();
+            assert.strictEqual((await localCollection.findOne('conflict-doc').exec(true)).name, 'local');
+
+            // a new replication pushes the document again and resolves the conflict
+            modifierThrows = false;
+            const replicationState2 = replicateRxCollection<TestDocType, CheckpointType>(options);
+            ensureReplicationHasNoErrors(replicationState2);
+            await replicationState2.awaitInSync();
+            assert.strictEqual((await localCollection.findOne('conflict-doc').exec(true)).name, 'remote');
+            assert.strictEqual((await remoteCollection.findOne('conflict-doc').exec(true)).name, 'remote');
+
+            await localCollection.database.close();
+            await remoteCollection.database.close();
+        });
+        it('should push documents written during pause after resume', async () => {
+            const { localCollection, remoteCollection } = await getTestCollections({ local: 2, remote: 0 });
+
+            const replicationState = replicateRxCollection({
+                collection: localCollection,
+                replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                live: true,
+                push: {
+                    handler: getPushHandler(remoteCollection)
+                }
+            });
+            ensureReplicationHasNoErrors(replicationState);
+            await replicationState.awaitInitialReplication();
+            await replicationState.awaitInSync();
+
+            // Remote should have the 2 initial docs
+            let remoteDocs = await remoteCollection.find().exec();
+            assert.strictEqual(remoteDocs.length, 2);
+
+            // Pause the replication
+            await replicationState.pause();
+
+            // Insert a document locally while paused
+            await localCollection.insert(
+                schemaObjects.humanWithTimestampData({ id: 'written-during-pause' })
+            );
+
+            // The document should NOT have been synced yet
+            await wait(isFastMode() ? 50 : 200);
+            remoteDocs = await remoteCollection.find().exec();
+            assert.strictEqual(remoteDocs.length, 2);
+
+            // Resume the replication
+            await replicationState.start();
+            await replicationState.awaitInSync();
+
+            // The document written during pause should now be on the remote
+            remoteDocs = await remoteCollection.find().exec();
+            assert.strictEqual(
+                remoteDocs.length,
+                3,
+                'push-only replication must sync documents written during pause after resume'
+            );
+
+            await localCollection.database.close();
+            await remoteCollection.database.close();
+        });
+        it('should push documents after pause during push retry', async () => {
+            if (isFastMode()) {
+                return;
+            }
+            const { localCollection, remoteCollection } = await getTestCollections({ local: 0, remote: 0 });
+
+            const realPushHandler = getPushHandler(remoteCollection);
+
+            /**
+             * Use a flag to control whether the push handler fails.
+             * When pushShouldFail is true, the handler throws so
+             * the replication enters its retry loop.
+             */
+            let pushShouldFail = true;
+            const pushHandler: typeof realPushHandler = (rows) => {
+                if (pushShouldFail) {
+                    throw new Error('simulated network error');
+                }
+                return realPushHandler(rows);
+            };
+
+            const replicationState = replicateRxCollection({
+                collection: localCollection,
+                replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                live: true,
+                retryTime: 100,
+                pull: {
+                    handler: getPullHandler(remoteCollection)
+                },
+                push: {
+                    handler: pushHandler
+                }
+            });
+            await replicationState.awaitInitialReplication();
+
+            // Insert a document locally
+            await localCollection.insert(
+                schemaObjects.humanWithTimestampData({ id: 'pause-retry-doc' })
+            );
+
+            // Wait for at least one push error to be emitted
+            await firstValueFrom(replicationState.error$);
+
+            // Pause while the push is retrying
+            await replicationState.pause();
+
+            // Allow enough time for the retry loop to observe the paused state
+            await wait(300);
+
+            // Fix the push handler so it succeeds on resume
+            pushShouldFail = false;
+
+            // Resume the replication
+            await replicationState.start();
+            await replicationState.awaitInSync();
+
+            // The document must be present on the remote
+            const remoteDocs = await remoteCollection.find().exec();
+            assert.strictEqual(
+                remoteDocs.length,
+                1,
+                'document must reach the remote after pause-during-retry and resume'
+            );
+
+            await localCollection.database.close();
+            await remoteCollection.database.close();
+        });
+        it('should push all documents when paused during a failing push batch and resumed while the next batch is running', async () => {
+            const { localCollection, remoteCollection } = await getTestCollections({ local: 3, remote: 0 });
+            const realPushHandler = getPushHandler(remoteCollection);
+
+            let firstHandlerRunning: () => void = () => { };
+            const firstHandlerRunningPromise = new Promise<void>(res => firstHandlerRunning = res);
+            let failFirstHandler: () => void = () => { };
+            const failFirstHandlerPromise = new Promise<void>(res => failFirstHandler = res);
+            let secondModifierRunning: () => void = () => { };
+            const secondModifierRunningPromise = new Promise<void>(res => secondModifierRunning = res);
+            let continueSecondModifier: () => void = () => { };
+            const continueSecondModifierPromise = new Promise<void>(res => continueSecondModifier = res);
+
+            let handlerCalls = 0;
+            let modifierCalls = 0;
+            const replicationState = replicateRxCollection<HumanWithTimestampDocumentType, any>({
+                collection: localCollection,
+                replicationIdentifier: REPLICATION_IDENTIFIER_TEST,
+                live: true,
+                retryTime: 20,
+                push: {
+                    batchSize: 1,
+                    modifier: async (doc) => {
+                        modifierCalls++;
+                        if (modifierCalls === 2) {
+                            secondModifierRunning();
+                            await continueSecondModifierPromise;
+                        }
+                        return doc;
+                    },
+                    handler: async (rows) => {
+                        handlerCalls++;
+                        if (handlerCalls === 1) {
+                            firstHandlerRunning();
+                            await failFirstHandlerPromise;
+                            throw new Error('simulated network error');
+                        }
+                        return realPushHandler(rows);
+                    }
+                }
+            });
+
+            // pause while the first batch is in the push handler, then let that push fail
+            await firstHandlerRunningPromise;
+            await replicationState.pause();
+            failFirstHandler();
+
+            // resume while the second batch has not reached the push handler
+            await secondModifierRunningPromise;
+            await replicationState.start();
+            continueSecondModifier();
+
+            await replicationState.awaitInSync();
+
+            const remoteDocs = await remoteCollection.find().exec();
+            assert.strictEqual(
+                remoteDocs.length,
+                3,
+                'documents of the batch that was paused must reach the remote after resume'
+            );
+
+            await localCollection.database.close();
+            await remoteCollection.database.close();
         });
     });
 });

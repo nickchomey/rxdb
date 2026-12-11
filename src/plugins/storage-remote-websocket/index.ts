@@ -4,9 +4,11 @@ import type {
 } from 'ws';
 import {
     PROMISE_RESOLVE_VOID,
+    RXDB_VERSION,
     blobToBase64String,
     clone,
-    createBlobFromBase64
+    createBlobFromBase64,
+    randomToken
 } from '../../plugins/utils/index.ts';
 import {
     createWebSocketClient,
@@ -29,67 +31,72 @@ import type {
 
 /**
  * WebSocket transport needs Blob<->base64 conversion at the JSON boundary.
- * These helpers handle the two message types that carry Blob data:
+ * These helpers handle the message types that carry Blob data:
  * - bulkWrite request: document._attachments[id].data (Blob)
+ * - bulkWrite response: error[].writeRow.document._attachments[id].data (Blob)
  * - getAttachmentData response: msg.return (Blob)
  */
+function getBulkWriteRowsOfMessage(msg: any): any[] {
+    if (msg.method !== 'bulkWrite') {
+        return [];
+    }
+    if (Array.isArray(msg.params) && Array.isArray(msg.params[0])) {
+        return msg.params[0];
+    }
+    if (msg.return && Array.isArray(msg.return.error)) {
+        return msg.return.error.map((error: any) => error.writeRow).filter((row: any) => !!row);
+    }
+    return [];
+}
+
 async function serializeBlobsForWs(msg: any): Promise<string> {
     const msgForJson: any = clone(msg);
-
-    if (msgForJson.method === 'bulkWrite' && Array.isArray(msgForJson.params)) {
-        const documentWrites = msgForJson.params[0];
-        if (Array.isArray(documentWrites)) {
-            const toConvert: { attachment: any; blob: Blob }[] = [];
-            for (const row of documentWrites) {
-                if (row.document?._attachments) {
-                    for (const attachment of Object.values(row.document._attachments)) {
-                        if ((attachment as any).data instanceof Blob) {
-                            toConvert.push({
-                                attachment,
-                                blob: (attachment as any).data as Blob,
-                            });
-                        }
-                    }
-                }
-            }
-            if (toConvert.length > 0) {
-                const base64Results = await Promise.all(
-                    toConvert.map((entry) => blobToBase64String(entry.blob)),
-                );
-                for (let i = 0; i < toConvert.length; i++) {
-                    toConvert[i].attachment.data = base64Results[i];
+    const toConvert: { attachment: any; blob: Blob }[] = [];
+    for (const row of getBulkWriteRowsOfMessage(msgForJson)) {
+        if (row.document?._attachments) {
+            for (const attachment of Object.values(row.document._attachments)) {
+                if ((attachment as any).data instanceof Blob) {
+                    toConvert.push({
+                        attachment,
+                        blob: (attachment as any).data as Blob,
+                    });
                 }
             }
         }
-    } else if (msgForJson.method === 'getAttachmentData' && msgForJson.return instanceof Blob) {
+    }
+    if (toConvert.length > 0) {
+        const base64Results = await Promise.all(
+            toConvert.map((entry) => blobToBase64String(entry.blob)),
+        );
+        for (let i = 0; i < toConvert.length; i++) {
+            toConvert[i].attachment.data = base64Results[i];
+        }
+    }
+    if (msgForJson.method === 'getAttachmentData' && msgForJson.return instanceof Blob) {
         msgForJson.return = await blobToBase64String(msgForJson.return);
     }
-
     return JSON.stringify(msgForJson);
 }
 
 async function deserializeBlobsFromWs(msg: any): Promise<any> {
-    if (msg.method === 'bulkWrite' && Array.isArray(msg.params)) {
-        const documentWrites = msg.params[0];
-        if (Array.isArray(documentWrites)) {
-            for (const row of documentWrites) {
-                if (row.document?._attachments) {
-                    for (const attachment of Object.values(row.document._attachments)) {
-                        if (typeof (attachment as any).data === 'string') {
-                            (attachment as any).data = await createBlobFromBase64(
-                                (attachment as any).data,
-                                (attachment as any).type || ''
-                            );
-                        }
-                    }
+    for (const row of getBulkWriteRowsOfMessage(msg)) {
+        if (row.document?._attachments) {
+            for (const attachment of Object.values(row.document._attachments)) {
+                if (typeof (attachment as any).data === 'string') {
+                    (attachment as any).data = await createBlobFromBase64(
+                        (attachment as any).data,
+                        (attachment as any).type || ''
+                    );
                 }
             }
         }
-    } else if (msg.method === 'getAttachmentData' && typeof msg.return === 'string') {
+    }
+    if (msg.method === 'getAttachmentData' && typeof msg.return === 'string') {
         msg.return = await createBlobFromBase64(msg.return, '');
     }
     return msg;
 }
+
 export function startRxStorageRemoteWebsocketServer(
     options: RxStorageRemoteWebsocketServerOptions
 ): RxStorageRemoteWebsocketServerState {
@@ -127,11 +134,24 @@ export function startRxStorageRemoteWebsocketServer(
     const exposeState = exposeRxStorageRemote(exposeSettings);
 
     serverState.onConnection$.subscribe((ws: WebSocket) => {
-        const onCloseHandlers: Function[] = [];
         const connectionIds = new Set<string>();
         ws.onclose = () => {
-            onCloseHandlers.map(fn => fn());
-            connectionIds.forEach(id => websocketByConnectionId.delete(id));
+            connectionIds.forEach(connectionId => {
+                websocketByConnectionId.delete(connectionId);
+                /**
+                 * A dropped socket never sends the close() calls
+                 * of its storage instances. Run them here so that the
+                 * remote releases the subscriptions and the storage instances
+                 * of that connection.
+                 */
+                messages$.next({
+                    connectionId,
+                    requestId: 'socket-closed|' + connectionId,
+                    method: 'close',
+                    version: RXDB_VERSION,
+                    params: []
+                });
+            });
         };
         ws.on('message', (messageString: string) => {
             void (async () => {
@@ -177,16 +197,18 @@ export function startRxStorageRemoteWebsocketServer(
 export function getRxStorageRemoteWebsocket(
     options: RxStorageRemoteWebsocketClientOptions
 ): RxStorageRemoteWebsocketClient {
+    const { url, mode: _mode, ...clientOptions } = options;
     const identifier = [
-        options.url,
-        'rx-remote-storage-websocket'
+        url,
+        'rx-remote-storage-websocket',
+        Object.keys(clientOptions).length > 0 ? randomToken(10) : ''
     ].join('');
     const storage = getRxStorageRemote({
         identifier,
         mode: options.mode,
         async messageChannelCreator() {
             const messages$ = new Subject<MessageFromRemote>();
-            const websocketClient = await createWebSocketClient(options as any);
+            const websocketClient = await createWebSocketClient({ url } as any, clientOptions);
             websocketClient.message$.subscribe((msg: any) => {
                 void deserializeBlobsFromWs(msg)
                     .then(deserialized => {

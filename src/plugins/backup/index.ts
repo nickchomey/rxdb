@@ -2,7 +2,9 @@ import * as path from 'node:path';
 import {
     BehaviorSubject,
     firstValueFrom,
+    merge,
     Observable,
+    ReplaySubject,
     Subject,
     Subscription
 } from 'rxjs';
@@ -13,7 +15,6 @@ import {
 import type {
     BackupOptions,
     RxBackupWriteEvent,
-    RxCollection,
     RxDatabase,
     RxDocument,
     RxPlugin
@@ -21,7 +22,6 @@ import type {
 import {
     getFromMapOrCreate,
     PROMISE_RESOLVE_FALSE,
-    PROMISE_RESOLVE_TRUE,
     PROMISE_RESOLVE_VOID
 } from '../../plugins/utils/index.ts';
 import {
@@ -32,6 +32,7 @@ import {
     getMeta,
     prepareFolders,
     setMeta,
+    toFileName,
     writeJsonToFile,
     writeToFile
 } from './file-util.ts';
@@ -59,7 +60,7 @@ export async function backupSingleDocument(
     await writeJsonToFile(fileLocation, data);
     writtenFiles.push(fileLocation);
 
-    if (options.attachments) {
+    if (options.attachments && rxDocument.collection.schema.jsonSchema.attachments) {
         const attachmentsFolder = path.join(
             docFolder,
             'attachments'
@@ -72,7 +73,7 @@ export async function backupSingleDocument(
                     const content = await attachment.getData();
                     const attachmentFileLocation = path.join(
                         attachmentsFolder,
-                        attachment.id
+                        toFileName(attachment.id)
                     );
                     await writeToFile(attachmentFileLocation, content);
                     writtenFiles.push(attachmentFileLocation);
@@ -83,14 +84,19 @@ export async function backupSingleDocument(
     return writtenFiles;
 }
 
-const BACKUP_STATES_BY_DB: WeakMap<RxDatabase, RxBackupState[]> = new WeakMap();
+const BACKUP_STATES_BY_DB: WeakMap<RxDatabase, Set<RxBackupState>> = new WeakMap();
 function addToBackupStates(db: RxDatabase, state: RxBackupState) {
-    const ar = getFromMapOrCreate(
+    getFromMapOrCreate(
         BACKUP_STATES_BY_DB,
         db,
-        () => []
-    );
-    ar.push(state);
+        () => new Set()
+    ).add(state);
+}
+function removeFromBackupStates(db: RxDatabase, state: RxBackupState) {
+    const states = BACKUP_STATES_BY_DB.get(db);
+    if (states) {
+        states.delete(state);
+    }
 }
 
 export class RxBackupState {
@@ -101,6 +107,18 @@ export class RxBackupState {
 
     private readonly internalWriteEvents$: Subject<RxBackupWriteEvent> = new Subject();
     public readonly writeEvents$: Observable<RxBackupWriteEvent> = this.internalWriteEvents$.asObservable();
+
+    private readonly internalError$: Subject<any> = new Subject();
+    /**
+     * Emits the error of each backup run that has failed,
+     * for example when the backup directory is not accessible.
+     */
+    public readonly error$: Observable<any> = this.internalError$.asObservable();
+    /**
+     * Contains the error of the latest failed run
+     * for as long as no run has succeeded.
+     */
+    private readonly initialBackupError$: ReplaySubject<any> = new ReplaySubject(1);
 
     constructor(
         public readonly database: RxDatabase,
@@ -119,9 +137,19 @@ export class RxBackupState {
      * to the newest one.
      * Do not call this while it is already running.
      * Returns true if there are more documents to process
+     * The returned promise rejects when the run fails.
+     * A failed run does not prevent later runs,
+     * they start again from the last stored checkpoint.
      */
-    public persistOnce() {
-        return this.persistRunning = this.persistRunning.then(() => this._persistOnce());
+    public persistOnce(): Promise<void> {
+        const run = this.persistRunning.then(() => this._persistOnce());
+        this.persistRunning = run.catch(err => {
+            if (!this.initialReplicationDone$.getValue()) {
+                this.initialBackupError$.next(err);
+            }
+            this.internalError$.next(err);
+        });
+        return run;
     }
 
     public async _persistOnce() {
@@ -132,7 +160,6 @@ export class RxBackupState {
                 .entries(this.database.collections)
                 .map(async ([collectionName, collection]) => {
                     const primaryKey = collection.schema.primaryPath;
-                    const processedDocuments: Set<string> = new Set();
 
                     await this.database.requestIdlePromise();
 
@@ -149,29 +176,19 @@ export class RxBackupState {
                             this.options.batchSize ? this.options.batchSize : 0,
                             lastCheckpoint
                         );
-                        lastCheckpoint = changesResult.documents.length > 0 ? changesResult.checkpoint : lastCheckpoint;
+                        if (changesResult.documents.length === 0) {
+                            hasMore = false;
+                            continue;
+                        }
+                        lastCheckpoint = changesResult.checkpoint;
                         meta.collectionStates[collectionName].checkpoint = lastCheckpoint;
 
                         const docIds: string[] = changesResult.documents
                             .map(doc => doc[primaryKey])
-                            .filter(id => {
-                                if (
-                                    processedDocuments.has(id)
-                                ) {
-                                    return false;
-                                } else {
-                                    processedDocuments.add(id);
-                                    return true;
-                                }
-                            })
                             .filter((elem, pos, arr) => arr.indexOf(elem) === pos); // unique
                         await this.database.requestIdlePromise();
 
                         const docs: Map<string, RxDocument> = await collection.findByIds(docIds).exec();
-                        if (docs.size === 0) {
-                            hasMore = false;
-                            continue;
-                        }
                         await Promise.all(
                             Array
                                 .from(docs.values())
@@ -201,9 +218,9 @@ export class RxBackupState {
                         );
                     }
                     meta.collectionStates[collectionName].checkpoint = lastCheckpoint;
-                    await setMeta(this.options, meta);
                 })
         );
+        await setMeta(this.options, meta);
 
         if (!this.initialReplicationDone$.getValue()) {
             this.initialReplicationDone$.next(true);
@@ -211,36 +228,48 @@ export class RxBackupState {
     }
 
     public watchForChanges() {
-        const collections: RxCollection[] = Object.values(this.database.collections);
-        collections.forEach(collection => {
-            const changes$ = collection.storageInstance.changeStream();
-            const sub = changes$.subscribe(() => {
-                this.persistOnce();
-            });
-            this.subs.push(sub);
+        const sub = this.database.eventBulks$.pipe(
+            filter(eventBulk => !eventBulk.isLocal)
+        ).subscribe(() => {
+            // the error of a failed run is emitted to error$
+            this.persistOnce().catch(() => { });
         });
+        this.subs.push(sub);
     }
 
     /**
      * Returns a promise that resolves when the initial backup is done
-     * and the filesystem is in sync with the database state
+     * and the filesystem is in sync with the database state.
+     * Rejects when a backup run fails before the initial backup is done.
      */
     public awaitInitialBackup(): Promise<boolean> {
         return firstValueFrom(
-            this.initialReplicationDone$.pipe(
-                filter((v: boolean) => !!v),
-                map(() => true)
+            merge(
+                this.initialReplicationDone$.pipe(
+                    filter((v: boolean) => !!v),
+                    map(() => true)
+                ),
+                this.initialBackupError$.pipe(
+                    map(err => {
+                        throw err;
+                    })
+                )
             )
         );
     }
 
+    /**
+     * Resolves after the running persist has finished,
+     * so that no file is written after the returned promise has resolved.
+     */
     cancel(): Promise<boolean> {
         if (this.isStopped) {
             return PROMISE_RESOLVE_FALSE;
         }
         this.isStopped = true;
+        removeFromBackupStates(this.database, this);
         this.subs.forEach(sub => sub.unsubscribe());
-        return PROMISE_RESOLVE_TRUE;
+        return this.persistRunning.then(() => true, () => true);
     }
 }
 
@@ -250,10 +279,13 @@ export function backup(
     options: BackupOptions
 ): RxBackupState {
     const backupState = new RxBackupState(this, options);
-    backupState.persistOnce();
+    // the error of a failed run is emitted to error$
+    const firstRun = backupState.persistOnce().catch(() => { });
 
     if (options.live) {
         backupState.watchForChanges();
+    } else {
+        firstRun.then(() => removeFromBackupStates(this, backupState));
     }
 
     return backupState;

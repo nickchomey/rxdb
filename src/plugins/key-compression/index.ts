@@ -193,6 +193,25 @@ export function wrappedKeyCompressionStorage<Internals, InstanceCreationOptions>
                             preparedQuery.query as any
                         ) as any;
 
+                        /**
+                         * compressQuery() drops `limit: 0` because in MongoDB
+                         * it means "no limit", but in RxDB it returns zero documents.
+                         */
+                        if (typeof preparedQuery.query.limit === 'number') {
+                            compressedQuery.limit = preparedQuery.query.limit;
+                        }
+
+                        /**
+                         * compressQuery() from jsonschema-key-compression does not know
+                         * about the 'index' field, so it is dropped.
+                         * We have to manually compress and re-add it.
+                         */
+                        if (preparedQuery.query.index) {
+                            compressedQuery.index = preparedQuery.query.index.map(
+                                field => compressedPath(compressionState.table, field)
+                            );
+                        }
+
                         const compressedPreparedQuery = prepareQuery(
                             compressionState.compressedSchema,
                             compressedQuery
@@ -231,8 +250,14 @@ export function decompressDocumentData(
     compressionState: CompressionState,
     docData: RxDocumentData<any>
 ): RxDocumentData<any> {
-    return decompressObject(
+    const attachments = docData._attachments;
+    const withoutAttachments = flatClone(docData);
+    delete withoutAttachments._attachments;
+
+    const ret: RxDocumentData<any> = decompressObject(
         compressionState.table,
-        docData
+        withoutAttachments
     );
+    ret._attachments = attachments;
+    return ret;
 }

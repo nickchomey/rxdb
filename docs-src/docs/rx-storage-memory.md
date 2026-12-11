@@ -5,16 +5,18 @@ description: Use Memory RxStorage for a high-performance, JavaScript in-memory d
 image: /headers/rx-storage-memory.jpg
 ---
 
+import {Faq, FaqItem} from '@site/src/components/faq';
+
 # Memory RxStorage
 
-<!-- keywords:
+{/* keywords:
 javascript in-memory database
 in memory db
 node js in memory database
 in memory storage
 Nestjs in-memory database
 
--->
+*/}
 
 The Memory [RxStorage](./rx-storage.md) is based on plain in-memory arrays and objects. It can be used in all environments and is made for performance. By storing data directly in RAM, it eliminates disk I/O bottlenecks and operates faster than traditional disk-based databases. 
 
@@ -33,7 +35,7 @@ You should use this storage when you need a fast database configuration, such as
 
 The Memory storage is the recommended storage for testing RxDB applications. It provides two major benefits: speed and isolation. Because it keeps data only in memory, each test run can start with a clean state without needing to clean up leftover filesystem states or deleting IndexedDB databases. 
 
-You can also simulate multi-tab behavior inside a single Node.js process by creating multiple `RxDatabase` instances with the same name and the `ignoreDuplicate: true` setting. They will share the memory state and communicate with each other naturally.
+You can also simulate multi-tab behavior inside a single Node.js process by creating multiple `RxDatabase` instances with the same name and the `ignoreDuplicate: true` setting. They will share the memory state and communicate with each other naturally. Notice that `ignoreDuplicate` is only allowed in [dev-mode](./dev-mode.md). Without dev-mode, `createRxDatabase()` throws [`DB9`](./errors.md#DB9).
 
 ### 2. Server-Side Rendering (SSR)
 
@@ -70,8 +72,10 @@ const db = await createRxDatabase({
 
 ## FAQ
 
-<details>
-<summary>What are the fastest scalable in-memory databases for node.js?</summary>
+<Faq>
+<FaqItem question="What are the fastest scalable in-memory databases for node.js?">
 
 The fastest scalable in-memory databases skip expensive disk I/O bindings and bypass JSON serialization bottlenecks by storing data strictly within standard JavaScript V8 variables. **[RxDB](./rx-database.md)**'s Memory Storage plugin utilizes pure algorithmic binary-search indexing over raw array references, offering instantaneous throughput. This makes it an unparalleled choice for Node.js environments processing real-time analytics, rapid CI/CD Server-Side Rendering (SSR) pipelines, or highly volatile chat application states.
-</details>
+
+</FaqItem>
+</Faq>

@@ -4,8 +4,8 @@ import {
     schemaObjects,
     humansCollection
 } from '../../plugins/test-utils/index.mjs';
-import { describeParallel } from './config.ts';
-describeParallel('idle-queue.test.js', () => {
+import './config.ts';
+describe('idle-queue.test.js', () => {
     describe('integration', () => {
         it('should be able to call queue on database', async () => {
             const c = await humansCollection.create(0);
@@ -24,6 +24,22 @@ describeParallel('idle-queue.test.js', () => {
 
             await AsyncTestUtil.waitUntil(() => order.length === 2);
             assert.deepStrictEqual(order, [0, 1]);
+
+            c.database.close();
+        });
+        it('should resolve when the timeout has passed while the database is not idle', async () => {
+            const c = await humansCollection.create(0);
+            const order: string[] = [];
+
+            const lockedPromise = c.database.lockedRun(
+                () => AsyncTestUtil.wait(400)
+            ).then(() => order.push('locked'));
+            const withoutTimeout = c.database.requestIdlePromise().then(() => order.push('idle'));
+            await c.database.requestIdlePromise(50);
+            order.push('timeout');
+
+            await Promise.all([lockedPromise, withoutTimeout]);
+            assert.deepStrictEqual(order, ['timeout', 'locked', 'idle']);
 
             c.database.close();
         });

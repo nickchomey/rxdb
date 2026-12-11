@@ -27,6 +27,7 @@ import {
 } from '../plugins/test-utils/index.mjs';
 
 import { RxDBDevModePlugin } from '../plugins/dev-mode/index.mjs';
+import { wait, waitUntil } from 'async-test-util';
 
 import {
     CollectionReference,
@@ -37,12 +38,14 @@ import {
     query,
     doc as DocRef,
     setDoc,
+    updateDoc,
     serverTimestamp,
     where,
     orderBy,
     limit,
     getDoc,
-    QueryConstraint
+    QueryConstraint,
+    Timestamp
 } from 'firebase/firestore';
 import {
     FirestoreOptions,
@@ -246,6 +249,40 @@ describe('replication-firestore.test.ts', function () {
             collection.database.close();
         });
     });
+    describe('pause', () => {
+        it('should get the server changes that were made during and after a pause', async () => {
+            const firestoreState = getFirestoreState();
+            const collectionA = await humansCollection.createHumanWithTimestamp(0, undefined, false);
+            const collectionB = await humansCollection.createHumanWithTimestamp(0, undefined, false);
+            const collectionC = await humansCollection.createHumanWithTimestamp(0, undefined, false);
+            const replicationState = replicateFirestore({
+                replicationIdentifier: firestoreState.projectId,
+                firestore: firestoreState,
+                collection: collectionA,
+                pull: {},
+                push: {},
+                live: true
+            });
+            ensureReplicationHasNoErrors(replicationState);
+            await replicationState.awaitInitialReplication();
+
+            await replicationState.pause();
+            await collectionB.insert(schemaObjects.humanWithTimestampData({ id: 'during-pause' }));
+            await syncOnce(collectionB, firestoreState);
+
+            await replicationState.start();
+            await waitUntil(async () => !!(await collectionA.findOne('during-pause').exec()), 10000);
+
+            await collectionC.insert(schemaObjects.humanWithTimestampData({ id: 'after-resume' }));
+            await syncOnce(collectionC, firestoreState);
+            await waitUntil(async () => !!(await collectionA.findOne('after-resume').exec()), 10000);
+
+            await replicationState.cancel();
+            await collectionA.database.close();
+            await collectionB.database.close();
+            await collectionC.database.close();
+        });
+    });
     describe('issues', () => {
         it('#4698 adding items quickly does not send them to the server', async () => {
             const name = randomToken(10);
@@ -328,6 +365,159 @@ describe('replication-firestore.test.ts', function () {
 
             collection.database.close();
         });
+        it('should replicate the removal of an optional field', async () => {
+            const firestoreState = getFirestoreState();
+            const collection = await humansCollection.createHumanWithTimestamp(0, undefined, false);
+            await collection.insert(schemaObjects.humanWithTimestampData({
+                id: 'removed-field',
+                deletedAt: 1000
+            }));
+            await syncOnce(collection, firestoreState);
+
+            const doc = await collection.findOne('removed-field').exec(true);
+            await doc.incrementalModify(docData => {
+                delete docData.deletedAt;
+                return docData;
+            });
+            await syncOnce(collection, firestoreState);
+
+            const docsOnServer = await getAllDocsOfFirestore(firestoreState);
+            const serverDoc = ensureNotFalsy(docsOnServer.find(d => d.id === 'removed-field'));
+            assert.strictEqual(serverDoc.deletedAt, undefined);
+
+            const collection2 = await humansCollection.createHumanWithTimestamp(0, undefined, false);
+            await syncOnce(collection2, firestoreState);
+            const doc2 = await collection2.findOne('removed-field').exec(true);
+            assert.strictEqual(doc2.deletedAt, undefined);
+
+            await collection.database.close();
+            await collection2.database.close();
+        });
+        it('should keep fields on the server that are not part of the local document', async () => {
+            const firestoreState = getFirestoreState();
+            const collection = await humansCollection.createHumanWithTimestamp(0, undefined, false, undefined, {
+                isEqual(a, b) {
+                    return a.updatedAt === b.updatedAt;
+                },
+                resolve(i) {
+                    return i.realMasterState;
+                }
+            });
+            const syncOptions = {
+                pull: {
+                    modifier: (docData: any) => {
+                        const ret = { ...docData };
+                        delete ret.serverOnly;
+                        return ret;
+                    }
+                },
+                push: {}
+            };
+            await collection.insert(schemaObjects.humanWithTimestampData({
+                id: 'server-only-field',
+                age: 1,
+                updatedAt: 1000
+            }));
+            await syncOnce(collection, firestoreState, syncOptions);
+
+            await updateDoc(DocRef(firestoreState.collection, 'server-only-field'), {
+                serverOnly: 'keep-me',
+                serverTimestamp: serverTimestamp()
+            } as any);
+            await syncOnce(collection, firestoreState, syncOptions);
+
+            const doc = await collection.findOne('server-only-field').exec(true);
+            await doc.incrementalPatch({ age: 2, updatedAt: 2000 });
+            await syncOnce(collection, firestoreState, syncOptions);
+
+            const docsOnServer = await getAllDocsOfFirestore(firestoreState);
+            const serverDoc: any = ensureNotFalsy(docsOnServer.find(d => d.id === 'server-only-field'));
+            assert.strictEqual(serverDoc.age, 2);
+            assert.strictEqual(serverDoc.serverOnly, 'keep-me');
+
+            await collection.database.close();
+        });
+        it('should push a local change of a document that has an id field on the server which is not in the schema', async () => {
+            const firestoreState = getFirestoreState();
+            await setDoc(
+                DocRef(firestoreState.collection, 'stray-id'),
+                { ...makeFirestoreHumanDocument(schemaObjects.humanData('stray-id', 35)), _deleted: false }
+            );
+            const collection = await humansCollection.create(0);
+            await syncOnce(collection, firestoreState);
+
+            const doc = await collection.findOne('stray-id').exec(true);
+            await doc.incrementalPatch({ age: 50 });
+
+            const replicationState = replicateFirestore({
+                replicationIdentifier: firestoreState.projectId,
+                collection,
+                firestore: firestoreState,
+                live: false,
+                pull: {},
+                push: {}
+            });
+            const errors: any[] = [];
+            replicationState.error$.subscribe(err => errors.push(err));
+            await Promise.race([
+                replicationState.awaitInitialReplication(),
+                wait(5000)
+            ]);
+            await replicationState.cancel();
+            assert.deepStrictEqual(errors.map(err => err.code), []);
+
+            const docsOnServer = await getAllDocsOfFirestore(firestoreState);
+            const serverDoc: any = ensureNotFalsy(docsOnServer.find(d => d.id === 'stray-id'));
+            assert.strictEqual(serverDoc.age, 50);
+
+            await collection.database.close();
+        });
+        it('should not remove a field named id that is not the primary key', async () => {
+            const firestoreState: FirestoreOptions<any> = getFirestoreState();
+            const db = await createRxDatabase({
+                name: randomToken(10),
+                storage: config.storage.getStorage()
+            });
+            await db.addCollections({
+                items: {
+                    schema: {
+                        version: 0,
+                        primaryKey: 'key',
+                        type: 'object',
+                        properties: {
+                            key: { type: 'string', maxLength: 100 },
+                            id: { type: 'string' },
+                            name: { type: 'string' }
+                        },
+                        required: ['key', 'name']
+                    }
+                }
+            });
+            await db.items.insert({ key: 'k1', id: 'external-id-1', name: 'foo' });
+            await syncOnce(db.items, firestoreState);
+            await syncOnce(db.items, firestoreState);
+
+            const docOnServer = ensureNotFalsy(
+                (await getDocs(query(firestoreState.collection))).docs.find(d => d.id === 'k1')
+            ).data();
+            assert.strictEqual(docOnServer.id, 'external-id-1');
+
+            const localDoc = await db.items.findOne('k1').exec(true);
+            assert.strictEqual(localDoc.id, 'external-id-1');
+
+            await localDoc.incrementalPatch({ name: 'bar' });
+            await syncOnce(db.items, firestoreState);
+            const docOnServerAfterUpdate = ensureNotFalsy(
+                (await getDocs(query(firestoreState.collection))).docs.find(d => d.id === 'k1')
+            ).data();
+            assert.strictEqual(docOnServerAfterUpdate.name, 'bar');
+            assert.strictEqual(docOnServerAfterUpdate.id, 'external-id-1');
+            const localDocAfterUpdate = await db.items.findOne('k1').exec(true);
+            assert.strictEqual(localDocAfterUpdate.id, 'external-id-1');
+            assert.strictEqual(localDocAfterUpdate.name, 'bar');
+
+            await db.close();
+        });
         it('replicates all docs with identical serverTimestamp from the server', async () => {
             const firestoreState = getFirestoreState();
             const collection = await humansCollection.create(0);
@@ -361,6 +551,46 @@ describe('replication-firestore.test.ts', function () {
             assert.strictEqual(allLocalDocs.length, 2);
 
             collection.database.close();
+        });
+        it('replicates all docs with an identical serverTimestamp that has microseconds', async () => {
+            const firestoreState = getFirestoreState();
+            const collection = await humansCollection.create(0);
+
+            /**
+             * Firestore stores timestamps with microsecond precision,
+             * so all documents of one batched write get the same
+             * commit time with microseconds.
+             */
+            const commitTime = new Timestamp(Math.floor(Date.now() / 1000), 123456000);
+            const docIds = ['micro-1', 'micro-2', 'micro-3'];
+            for (const docId of docIds) {
+                await setDoc(DocRef(firestoreState.collection, docId), {
+                    ...makeFirestoreHumanDocument(
+                        schemaObjects.humanData(docId, 30, 'micro')
+                    ),
+                    serverTimestamp: commitTime
+                });
+            }
+
+            const replicationState = replicateFirestore({
+                replicationIdentifier: firestoreState.projectId,
+                collection,
+                firestore: firestoreState,
+                live: false,
+                pull: {
+                    batchSize: 2
+                }
+            });
+            ensureReplicationHasNoErrors(replicationState);
+            await replicationState.awaitInitialReplication();
+
+            const allLocalDocs = await collection.find().exec();
+            assert.deepStrictEqual(
+                allLocalDocs.map(d => d.passportId).sort(),
+                docIds
+            );
+
+            await collection.database.close();
         });
         it('#6707 firestore replication this owner rules', async () => {
             const collection1 = await humansCollection.createHumanWithOwnership(2, undefined, false, ownerUid);

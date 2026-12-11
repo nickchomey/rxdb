@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { iconAlt } from './icon-alt';
 
 export function Tag(props: {
     img?: string | React.ReactNode;
@@ -33,7 +34,7 @@ export function Tag(props: {
                 lineHeight: '100%'
             }}
             className={
-                'margin-right-10-6 ' +
+                'rxui-tag margin-right-10-6 ' +
                 (props.wideMode ? 'font-20-14' : 'font-16-14') +
                 ' ' +
                 (props.wideMode ? 'padding-side-16-12' : 'padding-side-10-12') +
@@ -49,7 +50,8 @@ export function Tag(props: {
                         draggable={false}
                         src={props.img}
                         loading="lazy"
-                        alt=""
+                        alt={iconAlt(props.img)}
+                        aria-hidden
                         className={props.wideMode ? 'margin-right-8' : 'margin-right-6-8'}
                         style={{
                             height: '60%',

@@ -8,7 +8,9 @@ image: /headers/replication-http.jpg
 import {Steps} from '@site/src/components/steps';
 import {Tabs} from '@site/src/components/tabs';
 
-# HTTP Replication from a custom server to RxDB clients
+import {HeadlineWithIcon} from '@site/src/components/headline-with-icon';
+
+# <HeadlineWithIcon h1 icon={<img src="/files/icons/http.svg" alt="HTTP" />}>HTTP Replication from a custom server to RxDB clients</HeadlineWithIcon>
 
 While RxDB has a range of backend-specific replication plugins (like [GraphQL](./replication-graphql.md) or [Firestore](./replication-firestore.md)), the replication is built in a way to make it very easy to replicate data from a custom server to RxDB clients. 
 
@@ -21,6 +23,8 @@ Using **HTTP** as a transport protocol makes it simple to create a compatible ba
 In this tutorial we will implement a HTTP replication between an RxDB client and a [MongoDB](./rx-storage-mongodb.md) express server. You can adapt this for any other backend database technology like PostgreSQL or even a non-Node.js server like go or java.
 
 To create a compatible server for replication, we will start a server and implement the correct HTTP routes and replication handlers. We need a push-handler, a pull-handler and for the ongoing changes `pull.stream` we use **Server-Sent Events**.
+
+For a complete todo app that is built on such endpoints, with offline writes and conflict handling, read the guide [How to Build a Local-First App with Sync](./articles/how-to-build-local-first-app.md).
 
 ## Setup
 
@@ -96,9 +100,12 @@ app.get('/pull', async (req, res) => {
                     id: { $gt: id }
                 }
             ]
+        }, {
+            // the _id field of MongoDB is not part of the RxDB schema
+            projection: { _id: 0 }
         })
         .sort({updatedAt: 1, id: 1})
-        .limit(parseInt(req.query.batchSize, 10)).toArray();
+        .limit(parseInt(req.query.limit, 10)).toArray();
     const newCheckpoint = documents.length === 0 ? { id, updatedAt } : {
         id: lastOfArray(documents).id,
         updatedAt: lastOfArray(documents).updatedAt
@@ -122,9 +129,11 @@ const replicationState = await replicateRxCollection({
         async handler(checkpointOrNull, batchSize){
             const updatedAt = checkpointOrNull ? checkpointOrNull.updatedAt : 0;
             const id = checkpointOrNull ? checkpointOrNull.id : '';
-            const response = await fetch(
-                `https://localhost/pull?updatedAt=${updatedAt}&id=${id}&limit=${batchSize}`
-            );
+            const url = 'http://localhost/pull'
+                + `?updatedAt=${updatedAt}`
+                + `&id=${id}`
+                + `&limit=${batchSize}`;
+            const response = await fetch(url);
             const data = await response.json();
             return {
                 documents: data.documents,
@@ -144,7 +153,7 @@ To send client side writes to the server, we have to implement the `push.handler
 
 For [conflict detection](./transactions-conflicts-revisions.md), on the server we first have to detect if the `assumedMasterState` is correct for each row. If yes, we have to write the new document state to the database, otherwise we have to return the "real" master state in the conflict array.
 
-The server also creates an `event` that is emitted to the `pullStream$` which is later used in the [pull.stream$](#pullstream-for-ongoing-changes).
+The server also creates an `event` that is emitted to the `pullStream$` which is later used in the [pull.stream$](#implement-the-pullstream-endpoint).
 
 ```ts
 // > server.ts
@@ -155,7 +164,7 @@ import { Subject } from 'rxjs';
 let lastEventId = 0;
 const pullStream$ = new Subject();
 
-app.get('/push', async (req, res) => {
+app.post('/push', async (req, res) => {
     const changeRows = req.body;
     const conflicts = [];
     const event = {
@@ -164,14 +173,22 @@ app.get('/push', async (req, res) => {
         checkpoint: null
     };
     for(const changeRow of changeRows){
-        const realMasterState = await mongoCollection.findOne({id: changeRow.newDocumentState.id});
+        const realMasterState =
+            await mongoCollection.findOne(
+                {id: changeRow.newDocumentState.id},
+                { projection: { _id: 0 } }
+            );
         if(
             realMasterState && !changeRow.assumedMasterState ||
             (
                 realMasterState && changeRow.assumedMasterState &&
                 /*
-                 * For simplicity we detect conflicts on the server by only compare the updateAt value.
-                 * In reality you might want to do a more complex check or do a deep-equal comparison.
+                 * For simplicity we detect conflicts
+                 * on the server by only compare the
+                 * updateAt value.
+                 * In reality you might want to do a
+                 * more complex check or do a
+                 * deep-equal comparison.
                  */
                 realMasterState.updatedAt !== changeRow.assumedMasterState.updatedAt
             )
@@ -180,16 +197,21 @@ app.get('/push', async (req, res) => {
             conflicts.push(realMasterState);
         } else {
             // no conflict -> write the document
-            await mongoCollection.updateOne(
+            await mongoCollection.replaceOne(
                 {id: changeRow.newDocumentState.id},
-                changeRow.newDocumentState
+                changeRow.newDocumentState,
+                {upsert: true}
             );
             event.documents.push(changeRow.newDocumentState);
-            event.checkpoint = { id: changeRow.newDocumentState.id, updatedAt: changeRow.newDocumentState.updatedAt };
+            event.checkpoint = {
+                id: changeRow.newDocumentState.id,
+                updatedAt:
+                    changeRow.newDocumentState.updatedAt
+            };
         }
     }
     if(event.documents.length > 0){
-        myPullStream$.next(event);
+        pullStream$.next(event);
     }
     res.setHeader('Content-Type', 'application/json');
     res.end(JSON.stringify(conflicts));
@@ -211,7 +233,7 @@ const replicationState = await replicateRxCollection({
     /* ... */
     push: {
         async handler(changeRows){
-            const rawResponse = await fetch('https://localhost/push', {
+            const rawResponse = await fetch('http://localhost/push', {
                 method: 'POST',
                 headers: {
                     'Accept': 'application/json',
@@ -232,7 +254,7 @@ const replicationState = await replicateRxCollection({
 
 While the normal pull handler is used when the replication is in [iteration mode](./replication.md#checkpoint-iteration), we also need a stream of ongoing changes when the replication is in [event observation mode](./replication.md#event-observation). This brings the realtime replication to RxDB where changes on the server or on a client will directly get propagated to the other instances.
 
-On the server we have to implement the `pullStream` route and emit the events. We use the `pullStream$` observable from [above](#push-from-the-client-to-the-server) to fetch all ongoing events and respond them to the client. Here we use Server-Sent-Events (SSE) which is the most commonly used way to stream data from the server to the client. Other method also exist like [WebSockets or Long-Polling](./articles/websockets-sse-polling-webrtc-webtransport.md).
+On the server we have to implement the `pullStream` route and emit the events. We use the `pullStream$` observable from [above](#implement-the-push-endpoint) to fetch all ongoing events and respond them to the client. Here we use Server-Sent-Events (SSE) which is the most commonly used way to stream data from the server to the client. Other method also exist like [WebSockets or Long-Polling](./articles/websockets-sse-polling-webrtc-webtransport.md).
 
 ```ts
 // > server.ts
@@ -309,11 +331,53 @@ const eventSource = new EventSource(
 );
 eventSource.onmessage = () => myPullStream$.next('RESYNC');
 const replicationState = await replicateRxCollection({
+    /* ... */
     pull: {
+        /* ... */
         stream$: myPullStream$.asObservable()
     }
+    /* ... */
 });
 ```
+
+### Close the pullStream$ connection on pause
+
+A [paused](./rx-replication-state.md#pause) replication does not need the events of the `pull.stream$`. But the replication does not know the connection that is behind your observable, so the `EventSource` stays open when you call `pause()` or `cancel()`. Close the connection at the place where you pause or cancel the replication, and open a new one before you call `start()` again.
+
+```ts
+// > client.ts
+function openEventSource() {
+    const eventSource = new EventSource(
+        'http://localhost/pullStream',
+        { withCredentials: true }
+    );
+    eventSource.onmessage = event => {
+        const eventData = JSON.parse(event.data);
+        myPullStream$.next({
+            documents: eventData.documents,
+            checkpoint: eventData.checkpoint
+        });
+    };
+    eventSource.onopen = () => myPullStream$.next('RESYNC');
+    eventSource.onerror = () => myPullStream$.next('RESYNC');
+    return eventSource;
+}
+let eventSource = openEventSource();
+
+// pause: close the connection, then pause the replication
+eventSource.close();
+await replicationState.pause();
+
+// resume: open a new connection, then start the replication again
+eventSource = openEventSource();
+await replicationState.start();
+
+// cancel: close the connection, it is no longer needed
+eventSource.close();
+await replicationState.cancel();
+```
+
+When a replication is started after a pause, it runs one resync cycle by itself, which fetches the changes that happened on the server during the pause with the [checkpoint iteration](./replication.md#checkpoint-iteration). But the new connection is not open at that moment. A write that happens on the server after the pull of that resync cycle and before the connection is open is in neither of them, and the next event of the stream moves the checkpoint past it. Therefore the example emits the `RESYNC` flag in `onopen`, each time a connection is open, also after an automatic reconnect.
 
 </Steps>
 

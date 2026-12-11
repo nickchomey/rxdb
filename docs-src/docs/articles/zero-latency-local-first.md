@@ -1,17 +1,18 @@
 ---
-title: Zero Latency Local First Apps with RxDB - Sync, Encryption and Compression
+title: Zero Latency Local First Apps with RxDB
 slug: zero-latency-local-first.html
 description: Build blazing-fast, zero-latency local first apps with RxDB. Gain instant UI responses, robust offline capabilities, end-to-end encryption, and data compression for streamlined performance.
 image: /headers/zero-latency-local-first.jpg
 ---
 
+import {Faq, FaqItem} from '@site/src/components/faq';
+import {CenteredImage} from '@site/src/components/centered-image';
+
 # Zero Latency Local First Apps with RxDB - Sync, Encryption and Compression
 
 Creating a **zero-latency local first** application involves ensuring that most (if not all) user interactions occur instantaneously, without waiting on remote network responses. This design drastically enhances user experience, allowing apps to remain responsive and functional even when offline or experiencing poor connectivity. As developers, we can achieve this by storing data **locally on the client** and synchronizing it to the backend in the background. **RxDB** (Reactive Database) offers a comprehensive set of features - covering replication, offline support, encryption, compression, conflict handling, and more - that make it straightforward to build such high-performing apps.
 
-<p align="center">
-  <img src="/files/loading-spinner-not-needed.gif" alt="loading spinner not needed" width="300" />
-</p>
+<CenteredImage src="/files/loading-spinner-not-needed.gif" alt="loading spinner not needed" width={300} height={198} />
 
 ## Why Zero Latency with a Local First Approach?
 
@@ -22,11 +23,7 @@ In a traditional architecture, each user action triggers requests to a server fo
 3. **Reduced Backend Load**: Instead of flooding the server with small requests, replication can combine and push or pull changes in batches.
 4. **Simplified Caching**: Instead of implementing multi-layer caching, local first transforms your data layer into a reliable, quickly accessible store for all user actions.
 
-<center>
-    <a href="https://rxdb.info/">
-        <img src="../files/logo/rxdb_javascript_database.svg" alt="RxDB local Database" width="220" />
-    </a>
-</center>
+<RxdbLogo alt="RxDB local Database" />
 
 ## RxDB: Your Key to Zero-Latency Local First Apps
 
@@ -65,48 +62,49 @@ async function initZeroLocalDB() {
 
   // Define one or more collections
   await db.addCollections({
-    tasks: {
+    todos: {
       schema: {
-        title: 'task schema',
+        title: 'todo schema',
         version: 0,
         type: 'object',
         primaryKey: 'id',
         properties: {
-          id:       { type: 'string', maxLength: 100 },
-          title:    { type: 'string' },
-          done:     { type: 'boolean' }
-        }
+          id:   { type: 'string', maxLength: 100 },
+          name: { type: 'string' },
+          done: { type: 'boolean', default: false }
+        },
+        required: ['id', 'name', 'done']
       }
     }
   });
 
   // Reactive query - automatically updates on local or remote changes
-  db.tasks
+  db.todos
     .find()
     .$ // returns an RxJS Observable
-    .subscribe(allTasks => {
-      console.log('All tasks updated:', allTasks);
+    .subscribe(allTodos => {
+      console.log('All todos updated:', allTodos);
     });
 
   return db;
 }
 ```
 
-When offline, reads and writes to `db.tasks` happen locally with near-zero delay. Once connectivity resumes, changes sync to the server automatically (if replication is configured).
+When offline, reads and writes to `db.todos` happen locally with near-zero delay. Once connectivity resumes, changes sync to the server automatically (if replication is configured).
 
 #### Example Setup of the replication
 
 ```ts
 import { replicateRxCollection } from 'rxdb/plugins/replication';
 
-async function syncLocalTasks(db) {
+async function syncLocalTodos(db) {
   replicateRxCollection({
-    collection: db.tasks,
-    replicationIdentifier: 'sync-tasks',
+    collection: db.todos,
+    replicationIdentifier: 'sync-todos',
     // Define how to pull server documents and push local documents
     pull: {
       handler: async (lastCheckpoint, batchSize) => {
-        // logic to retrieve updated tasks from the server since lastCheckpoint
+        // logic to retrieve updated todos from the server since lastCheckpoint
       },
     },
     push: {
@@ -128,11 +126,9 @@ This replication seamlessly merges server-side and client-side changes. Your app
 
 ### Optimistic UI on Local Data Changes
 
-A local first approach, especially with RxDB, naturally supports an [optimistic UI](./optimistic-ui.md) pattern. Because writes occur on the client, you can instantly reflect changes in the interface as soon as the user performs an action - no need to wait for server confirmation. For example, when a user updates a task document to done: true, the UI can re-render immediately with that new state. This even works across multiple browser tabs.
+A local first approach, especially with RxDB, naturally supports an [optimistic UI](./optimistic-ui.md) pattern. Because writes occur on the client, you can instantly reflect changes in the interface as soon as the user performs an action - no need to wait for server confirmation. For example, when a user updates a todo document to `done: true`, the UI can re-render immediately with that new state. This even works across multiple browser tabs.
 
-<p align="center">
-  <img src="/files/multiwindow.gif" alt="RxDB multi tab" width="450" />
-</p>
+<CenteredImage src="/files/multiwindow.gif" alt="RxDB multi tab" width={450} height={284} />
 
 If a server conflict arises later during replication, RxDB's [conflict handling](../transactions-conflicts-revisions.md) logic determines which changes to keep, and the UI can be updated accordingly. This is far more efficient than blocking the user or displaying a spinner while the backend processes the request.
 
@@ -142,7 +138,7 @@ In local first models, conflicts emerge if multiple devices or clients edit the 
 
 ### Schema Migrations
 
-Over time, apps evolve - new fields, changed field types, or altered indexes. RxDB allows incremental schema migrations so you can upgrade a user's local data from one schema version to another. You might, for instance, rename a property or transform data formats. Once you define your migration strategy, RxDB automatically applies it upon app initialization, ensuring the local database's structure aligns with your latest codebase.
+Over time, apps evolve - new fields, changed field types, or altered indexes. RxDB allows incremental schema migrations so you can upgrade a user's local data from one schema version to another. You might, for instance, rename a property or transform data formats. Once you define your migration strategy, RxDB automatically applies it upon app initialization, ensuring the [local database](./local-database.md)'s structure aligns with your latest codebase.
 
 
 ## Advanced Features
@@ -151,7 +147,9 @@ Over time, apps evolve - new fields, changed field types, or altered indexes. Rx
 When storing data locally, you may handle user-sensitive information like PII (Personal Identifiable Information) or financial details. RxDB supports on-device [encryption](../encryption.md) to protect fields. For example, you can define:
 
 ```ts
-import { wrappedKeyEncryptionCryptoJsStorage } from 'rxdb/plugins/encryption-crypto-js';
+import {
+    wrappedKeyEncryptionCryptoJsStorage
+} from 'rxdb/plugins/encryption-crypto-js';
 
 const encryptedStorage = wrappedKeyEncryptionCryptoJsStorage({
   storage: getRxStorageLocalstorage()
@@ -164,18 +162,19 @@ const db = await createRxDatabase({
 });
 
 await db.addCollections({
-  secrets: {
+  todos: {
     schema: {
-      title: 'secrets schema',
+      title: 'todo schema',
       version: 0,
       type: 'object',
       primaryKey: 'id',
       properties: {
-        id:          { type: 'string', maxLength: 100 },
-        secretField: { type: 'string' }
+        id:   { type: 'string', maxLength: 100 },
+        name: { type: 'string' },
+        note: { type: 'string' }
       },
-      required: ['id'],
-      encrypted: ['secretField'] // define which fields to encrypt
+      required: ['id', 'name'],
+      encrypted: ['note'] // define which fields to encrypt
     }
   }
 });
@@ -186,23 +185,24 @@ Then mark fields as `encrypted` in the schema. This ensures data is unreadable o
 
 ### Setup Compression
 
-Local data can expand quickly, especially for large documents or repeated key names. RxDB's key compression feature replaces verbose field names with shorter tokens, decreasing storage usage and speeding up replication. You enable it by adding keyCompression: true to your collection schema:
+Local data can expand quickly, especially for large documents or repeated key names. RxDB's [key compression](../key-compression.md) feature replaces verbose field names with shorter tokens, decreasing storage usage and speeding up replication. You enable it by adding keyCompression: true to your collection schema:
 
 
 ```ts
 await db.addCollections({
-  logs: {
+  todos: {
     schema: {
-      title: 'log schema',
+      title: 'todo schema',
       version: 0,
       keyCompression: true,
       type: 'object',
       primaryKey: 'id',
       properties: {
-        id:         { type: 'string', maxLength: 100 },
-        message:    { type: 'string' },
-        timestamp:  { type: 'number' }
-      }
+        id:    { type: 'string', maxLength: 100 },
+        name:  { type: 'string' },
+        dueAt: { type: 'string', format: 'date-time', maxLength: 30 }
+      },
+      required: ['id', 'name', 'dueAt']
     }
   }
 });
@@ -231,6 +231,31 @@ In a browser environment, you can move database operations into a Web Worker usi
 ### Sharding or Memory-Mapped Storages
 
 For large datasets or high concurrency, advanced techniques like [sharding](../rx-storage-sharding.md) collections across multiple storages or leveraging a [memory-mapped](../rx-storage-memory-mapped.md) variant can further boost performance. By splitting data into smaller subsets or streaming it only as needed, you can scale to handle complex usage scenarios without compromising on the zero-latency user experience.
+
+## FAQ
+
+<Faq>
+<FaqItem question="What does zero latency mean in a local-first app?">
+
+Reads and writes go to a database on the device, so the UI does not wait for a network request. The result is visible within the time of a local storage operation. The sync with the server runs in the background and does not block the user.
+
+</FaqItem>
+<FaqItem question="What is the difference between optimistic UI and local-first?">
+
+An [optimistic UI](./optimistic-ui.md) shows the expected result of a request before the server has answered and rolls it back when the request fails. In a local-first app the local database is the source of truth for the UI. A write is stored locally, and the replication sends it to the server later, also after a restart of the app.
+
+</FaqItem>
+<FaqItem question="Does a local-first app still need a server?">
+
+Yes, for sync, backups, and sharing data between users and devices. The server no longer answers each read of the UI. It receives changes and sends changes of other clients through the [replication](../replication.md).
+
+</FaqItem>
+<FaqItem question="How are conflicts handled when two devices change the same data?">
+
+The server detects that a write is based on an outdated document state and the client runs a conflict handler. The default handler of RxDB keeps the server state. A custom handler can merge the two versions. See [conflict handling](../transactions-conflicts-revisions.md).
+
+</FaqItem>
+</Faq>
 
 ## Follow Up
 

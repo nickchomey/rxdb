@@ -1,5 +1,5 @@
 import assert from 'assert';
-import { describeParallel } from './config.ts';
+import './config.ts';
 
 
 import {
@@ -11,19 +11,24 @@ import {
 } from '../../plugins/test-utils/index.mjs';
 
 import { waitUntil } from 'async-test-util';
-import { Observable } from 'rxjs';
+import { Observable, firstValueFrom } from 'rxjs';
 import {
     createRxDatabase,
     randomToken,
     addRxPlugin,
     RxCollection,
     RxReactivityFactory,
-    isRxDatabase
+    isRxDatabase,
+    isRxDocument
 } from '../../plugins/core/index.mjs';
 
 import { RxDBQueryBuilderPlugin } from '../../plugins/query-builder/index.mjs';
+import { RxDBLocalDocumentsPlugin } from '../../plugins/local-documents/index.mjs';
 import { PREACT_SIGNAL_STATE, PreactSignalReactivityLambda, PreactSignalsRxReactivityFactory } from '../../plugins/reactivity-preact-signals/index.mjs';
+import { VueRefReactivityLambda, VueRxReactivityFactory } from '../../plugins/reactivity-vue/index.mjs';
+import { effectScope, watch } from 'vue';
 addRxPlugin(RxDBQueryBuilderPlugin);
+addRxPlugin(RxDBLocalDocumentsPlugin);
 
 
 
@@ -32,7 +37,7 @@ addRxPlugin(RxDBQueryBuilderPlugin);
  * double dollar sign $.
  * Used for stuff like signals etc.
  */
-describeParallel('reactivity.test.ts', () => {
+describe('reactivity.test.ts', () => {
     type ReactivityType = {
         obs: Observable<any>;
         init: any;
@@ -73,7 +78,7 @@ describeParallel('reactivity.test.ts', () => {
             const doc = await query.exec(true);
 
             const signal = doc.$$;
-            assert.deepStrictEqual(signal.init, doc._data);
+            assert.ok(signal.init === doc);
             collection.database.close();
         });
         it('RxDocument.get$$()', async () => {
@@ -108,7 +113,7 @@ describeParallel('reactivity.test.ts', () => {
             const collection = await getReactivityCollection();
             const localDoc = await collection.database.insertLocal('foo', { bar: 1 });
             const signal: ReactivityType = localDoc.$$ as any;
-            assert.deepStrictEqual(signal.init.data, { bar: 1 });
+            assert.ok(signal.init === localDoc);
             collection.database.close();
         });
         it('RxLocalDocument.get$$()', async () => {
@@ -195,7 +200,7 @@ describeParallel('reactivity.test.ts', () => {
             await waitUntil(() => !!querySignal.value);
             assert.deepStrictEqual(querySignal.value, []);
             await collection.insert(schemaObjects.humanData());
-            assert.deepStrictEqual(querySignal.value.length, 1);
+            await waitUntil(() => querySignal.value.length === 1);
 
             // ensure unsubscribe is called when signal gets garbage collected
             querySignal = {} as any;
@@ -207,5 +212,132 @@ describeParallel('reactivity.test.ts', () => {
             await db.close();
         });
     });
-    describe('issues', () => { });
+    describe('issues', () => {
+        it('reactivity-vue must trigger a watcher only once per emitted value', async () => {
+            const db = await createRxDatabase<{ docs: RxCollection<SimpleHumanAgeDocumentType, {}, {}, {}, VueRefReactivityLambda>; }, any, any, VueRefReactivityLambda>({
+                name: randomToken(10),
+                storage: getConfig().storage.getStorage(),
+                reactivity: VueRxReactivityFactory
+            });
+            await db.addCollections({
+                docs: {
+                    schema: schemas.simpleHuman
+                }
+            });
+            const doc = await db.docs.insert(schemaObjects.simpleHumanAge({ age: '1' }));
+
+            const emitted: [string, string][] = [];
+            const scope = effectScope();
+            scope.run(() => {
+                watch(doc.age$$, (newValue, oldValue) => {
+                    emitted.push([oldValue, newValue]);
+                }, { flush: 'sync' });
+            });
+
+            await doc.incrementalPatch({ age: '2' });
+            await waitUntil(() => emitted.length > 0);
+            assert.deepStrictEqual(emitted, [['1', '2']]);
+
+            scope.stop();
+            await db.close();
+        });
+        it('RxDocument.$$ and RxLocalDocument.$$ must pass a document instance as initial value', async () => {
+            const collection = await getReactivityCollection();
+            const doc = await collection.findOne().exec(true);
+
+            const signal = doc.$$;
+            assert.ok(isRxDocument(signal.init));
+            assert.strictEqual(signal.init.age, doc.age);
+            assert.deepStrictEqual(signal.init.toJSON(), doc.toJSON());
+
+            /**
+             * The initial value must have the same shape
+             * as the values that are emitted afterwards.
+             */
+            const emitted = await firstValueFrom(signal.obs);
+            assert.ok(isRxDocument(emitted));
+            assert.ok(signal.init === emitted);
+
+            const localDoc = await collection.database.insertLocal<{ bar: number; }>('foo', { bar: 1 });
+            const localSignal: ReactivityType = localDoc.$$ as any;
+            assert.strictEqual(typeof localSignal.init.get, 'function');
+            assert.strictEqual(localSignal.init.get('bar'), 1);
+            assert.deepStrictEqual(localSignal.init.toJSON().data, { bar: 1 });
+            const localEmitted = await firstValueFrom(localSignal.obs);
+            assert.ok(localSignal.init === localEmitted);
+
+            collection.database.close();
+        });
+        it('RxLocalDocument.get$() should not emit spurious values on nested object paths', async () => {
+            const collection = await getReactivityCollection();
+            const db = collection.database;
+            const localDoc = await db.insertLocal('nested-test', {
+                nested: { foo: 'bar' },
+                counter: 0
+            });
+
+            // subscribe to the nested object path via get$
+            const emitted: any[] = [];
+            const sub = localDoc.get$('nested').subscribe((val: any) => {
+                emitted.push(val);
+            });
+
+            // wait for initial emission
+            await waitUntil(() => emitted.length >= 1);
+            assert.deepStrictEqual(emitted[0], { foo: 'bar' });
+
+            // update an UNRELATED field - should NOT cause get$('nested') to re-emit
+            await localDoc.incrementalPatch({ counter: 1 });
+            await localDoc.incrementalPatch({ counter: 2 });
+
+            // give time for potential spurious emissions
+            await new Promise(resolve => setTimeout(resolve, 200));
+
+            // BUG: without deepEqual in distinctUntilChanged, we get spurious emissions
+            // because each document revision creates new object references for nested objects
+            assert.strictEqual(
+                emitted.length,
+                1,
+                'get$ on a nested object path should not emit when an unrelated field changes, but got ' + emitted.length + ' emissions'
+            );
+
+            sub.unsubscribe();
+            await db.close();
+        });
+        it('RxLocalDocument.get$$() should not emit spurious values on nested object paths', async () => {
+            const collection = await getReactivityCollection();
+            const db = collection.database;
+            const localDoc = await db.insertLocal('nested-test-signal', {
+                nested: { foo: 'bar' },
+                counter: 0
+            });
+
+            // get the reactive value for nested object path
+            const signal: ReactivityType = localDoc.get$$('nested') as any;
+
+            // subscribe to track emissions from the underlying observable
+            const emitted: any[] = [];
+            const sub = signal.obs.subscribe((val: any) => {
+                emitted.push(val);
+            });
+
+            await waitUntil(() => emitted.length >= 1);
+            assert.deepStrictEqual(emitted[0], { foo: 'bar' });
+
+            // update an UNRELATED field
+            await localDoc.incrementalPatch({ counter: 1 });
+            await localDoc.incrementalPatch({ counter: 2 });
+
+            await new Promise(resolve => setTimeout(resolve, 200));
+
+            assert.strictEqual(
+                emitted.length,
+                1,
+                'get$$ on a nested object path should not emit when an unrelated field changes, but got ' + emitted.length + ' emissions'
+            );
+
+            sub.unsubscribe();
+            await db.close();
+        });
+    });
 });

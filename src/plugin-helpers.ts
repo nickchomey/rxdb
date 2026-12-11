@@ -1,4 +1,4 @@
-import { filter, mergeMap, tap } from 'rxjs/operators';
+import { concatMap, filter, finalize, tap } from 'rxjs/operators';
 import { getPrimaryFieldOfPrimaryKey } from './rx-schema-helper.ts';
 import { WrappedRxStorageInstance } from './rx-storage-helper.ts';
 import type {
@@ -21,10 +21,12 @@ import type {
 import {
     flatClone,
     getFromMapOrCreate,
+    hasOwnProperty,
+    PROMISE_RESOLVE_VOID,
     requestIdleCallbackIfAvailable
 } from './plugins/utils/index.ts';
 import { newRxError } from './rx-error.ts';
-import { BehaviorSubject, firstValueFrom } from 'rxjs';
+import { BehaviorSubject, defer, firstValueFrom } from 'rxjs';
 
 
 type WrappedStorageFunction = <Internals, InstanceCreationOptions>(
@@ -160,9 +162,6 @@ export function wrapRxStorageInstance<RxDocType>(
     modifyAttachmentFromStorage: (attachmentData: Blob) => MaybePromise<Blob> = (v) => v
 ): WrappedRxStorageInstance<RxDocType, any, any> {
     async function toStorage(docData: RxDocumentWriteData<RxDocType>): Promise<RxDocumentData<any>> {
-        if (!docData) {
-            return docData;
-        }
         return await modifyToStorage(docData);
     }
     async function fromStorage(docData: RxDocumentData<any> | null): Promise<RxDocumentData<RxDocType>> {
@@ -172,22 +171,27 @@ export function wrapRxStorageInstance<RxDocType>(
         return await modifyFromStorage(docData);
     }
     async function errorFromStorage(
-        error: RxStorageWriteError<any>
+        error: RxStorageWriteError<any>,
+        writeRow: BulkWriteRow<RxDocType>
     ): Promise<RxStorageWriteError<RxDocType>> {
         const ret = flatClone(error);
-        ret.writeRow = flatClone(ret.writeRow);
+        ret.writeRow = writeRow;
         if ((ret as RxStorageWriteErrorConflict<any>).documentInDb) {
             (ret as RxStorageWriteErrorConflict<any>).documentInDb = await fromStorage((ret as RxStorageWriteErrorConflict<any>).documentInDb);
         }
-        if (ret.writeRow.previous) {
-            ret.writeRow.previous = await fromStorage(ret.writeRow.previous);
-        }
-        ret.writeRow.document = await fromStorage(ret.writeRow.document);
         return ret;
     }
 
 
+    const primaryPath = getPrimaryFieldOfPrimaryKey(originalSchema.primaryKey);
     const processingChangesCount$ = new BehaviorSubject(0);
+
+    /**
+     * Resolves when the previous bulkWrite() has been passed to the wrapped instance,
+     * so that the writes reach the storage in the order of the calls,
+     * even when the documents of a call take longer to transform than those of the next one.
+     */
+    let previousWritePassedDown: Promise<any> = PROMISE_RESOLVE_VOID;
 
     const wrappedInstance: WrappedRxStorageInstance<RxDocType, any, any> = {
         databaseName: instance.databaseName,
@@ -204,27 +208,63 @@ export function wrapRxStorageInstance<RxDocType>(
             documentWrites: BulkWriteRow<RxDocType>[],
             context: string
         ) => {
-            const useRows: BulkWriteRow<any>[] = [];
-            await Promise.all(
-                documentWrites.map(async (row) => {
-                    const [previous, document] = await Promise.all([
-                        row.previous ? toStorage(row.previous) : undefined,
-                        toStorage(row.document)
-                    ]);
-                    useRows.push({ previous, document });
-                })
-            );
+            const useRows: BulkWriteRow<any>[] = new Array(documentWrites.length);
+            const passedDown = Promise.all([
+                Promise.all(
+                    documentWrites.map(async (row, index) => {
+                        const [previous, document] = await Promise.all([
+                            row.previous ? toStorage(row.previous) : undefined,
+                            toStorage(row.document)
+                        ]);
+                        useRows[index] = { previous, document };
+                    })
+                ),
+                previousWritePassedDown
+            ]).then(() => ({ writeResult: instance.bulkWrite(useRows, context) }));
+            previousWritePassedDown = passedDown.catch(() => { });
 
-            const writeResult = await instance.bulkWrite(useRows, context);
+            const writeResult = await (await passedDown).writeResult;
+
+            /**
+             * A storage below this wrapper can change the digest of a written attachment,
+             * like the attachments-compression plugin does to mark compressed data.
+             * The caller builds the state of the written documents from its own rows,
+             * so when the modifier has cloned the attachments, the stored digest
+             * must be set on the attachments of the caller.
+             */
+            for (let i = 0; i < documentWrites.length; i++) {
+                const attachments = documentWrites[i].document._attachments;
+                const storedAttachments = useRows[i].document._attachments;
+                if (!attachments || !storedAttachments || attachments === storedAttachments) {
+                    continue;
+                }
+                for (const attachmentId of Object.keys(storedAttachments)) {
+                    const attachment = attachments[attachmentId];
+                    const storedDigest = storedAttachments[attachmentId].digest;
+                    if (
+                        hasOwnProperty(attachments, attachmentId) &&
+                        attachment.digest !== storedDigest
+                    ) {
+                        attachment.digest = storedDigest;
+                    }
+                }
+            }
             const ret: RxStorageBulkWriteResponse<RxDocType> = {
                 error: []
             };
             const promises: Promise<any>[] = [];
-            writeResult.error.forEach(error => {
-                promises.push(
-                    errorFromStorage(error).then(err => ret.error.push(err))
-                );
-            });
+            if (writeResult.error.length > 0) {
+                const writeRowByDocumentId = new Map<string, BulkWriteRow<RxDocType>>();
+                documentWrites.forEach(row => writeRowByDocumentId.set((row.document as any)[primaryPath], row));
+                writeResult.error.forEach(error => {
+                    promises.push(
+                        errorFromStorage(
+                            error,
+                            writeRowByDocumentId.get(error.documentId) as BulkWriteRow<RxDocType>
+                        ).then(err => ret.error.push(err))
+                    );
+                });
+            }
             await Promise.all(promises);
 
             /**
@@ -289,10 +329,20 @@ export function wrapRxStorageInstance<RxDocType>(
                     };
                 });
         },
-        changeStream: () => {
+        changeStream: () => defer(() => {
+            /**
+             * Count the pending events of this subscription
+             * so that they can be removed from processingChangesCount$
+             * when it is unsubscribed while an event is processed.
+             */
+            let processingCount = 0;
+            const changeProcessingCount = (diff: number) => {
+                processingCount = processingCount + diff;
+                processingChangesCount$.next(processingChangesCount$.getValue() + diff);
+            };
             return instance.changeStream().pipe(
-                tap(() => processingChangesCount$.next(processingChangesCount$.getValue() + 1)),
-                mergeMap(async (eventBulk: EventBulk<RxStorageChangeEvent<RxDocType>, any>) => {
+                tap(() => changeProcessingCount(1)),
+                concatMap(async (eventBulk: EventBulk<RxStorageChangeEvent<RxDocType>, any>) => {
                     const useEvents = await Promise.all(
                         eventBulk.events.map(async (event: RxStorageChangeEvent<RxDocType>) => {
                             const [
@@ -320,9 +370,14 @@ export function wrapRxStorageInstance<RxDocType>(
                     };
                     return ret;
                 }),
-                tap(() => processingChangesCount$.next(processingChangesCount$.getValue() - 1))
+                tap(() => changeProcessingCount(-1)),
+                finalize(() => {
+                    if (processingCount > 0) {
+                        changeProcessingCount(-processingCount);
+                    }
+                })
             );
-        },
+        }),
     };
 
     return wrappedInstance;

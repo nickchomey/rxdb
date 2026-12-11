@@ -1,5 +1,5 @@
 import { INDEX_MAX, INDEX_MIN } from '../../query-planner.ts';
-import { getQueryMatcher, getSortComparator } from '../../rx-query-helper.ts';
+import { createTopKDocumentsCollector, getQueryMatcher, getSortComparator } from '../../rx-query-helper.ts';
 import type {
     PreparedQuery,
     QueryMatcher,
@@ -17,6 +17,13 @@ import type { RxStorageInstanceDexie } from './rx-storage-instance-dexie.ts';
 export function mapKeyForKeyRange(k: any) {
     if (k === INDEX_MIN) {
         return -Infinity;
+    } else if (k === INDEX_MAX) {
+        /**
+         * In IndexedDB an array key is sorted after all
+         * strings and numbers, also after the strings
+         * that start with the INDEX_MAX character.
+         */
+        return [];
     } else {
         return k;
     }
@@ -61,13 +68,33 @@ export function getKeyRangeByQueryPlan(
         })
         .map(mapKeyForKeyRange);
 
+    const isSingleFieldIndex = queryPlan.index.length === 1;
     const keyRange = IDBKeyRange.bound(
-        startKeys,
-        endKeys,
+        isSingleFieldIndex ? startKeys[0] : startKeys,
+        isSingleFieldIndex ? endKeys[0] : endKeys,
         !queryPlan.inclusiveStart,
         !queryPlan.inclusiveEnd
     );
     return keyRange;
+}
+
+/**
+ * Dexie.js stores the primary key as key of the object store
+ * and creates single field indexes without brackets.
+ */
+export function getIndexByQueryPlan(
+    store: any,
+    primaryPath: string,
+    queryPlanFields: string[]
+) {
+    const dexieFields = queryPlanFields.map(field => dexieReplaceIfStartsWithPipe(field));
+    if (dexieFields.length > 1) {
+        return store.index('[' + dexieFields.join('+') + ']');
+    } else if (queryPlanFields[0] === primaryPath) {
+        return store;
+    } else {
+        return store.index(dexieFields[0]);
+    }
 }
 
 
@@ -82,7 +109,12 @@ export async function dexieQuery<RxDocType>(
     const query = preparedQuery.query;
 
     const skip = query.skip ? query.skip : 0;
-    const limit = query.limit ? query.limit : Infinity;
+    /**
+     * Use typeof so an explicit `limit: 0` from the mango query is
+     * honored. The previous truthy check treated `0` as "no limit"
+     * and returned all matching documents.
+     */
+    const limit = typeof query.limit === 'number' ? query.limit : Infinity;
     const skipPlusLimit = skip + limit;
     const queryPlan = preparedQuery.queryPlan;
 
@@ -109,6 +141,19 @@ export async function dexieQuery<RxDocType>(
 
     const queryPlanFields: string[] = queryPlan.index;
 
+    /**
+     * When the index does not provide the sort order,
+     * the cursor has to visit every document in the range,
+     * but only the first skip+limit documents in sort order are kept.
+     */
+    const collector = queryPlan.sortSatisfiedByIndex
+        ? undefined
+        : createTopKDocumentsCollector<RxDocumentData<RxDocType>>(
+            getSortComparator(instance.schema, preparedQuery.query),
+            skip,
+            query.limit
+        );
+
     let rows: any[] = [];
     await state.dexieDb.transaction(
         'r',
@@ -126,16 +171,7 @@ export async function dexieQuery<RxDocType>(
             // const trans = nativeIndexedDB.transaction([DEXIE_DOCS_TABLE_NAME], 'readonly');
 
             const store = tx.objectStore(DEXIE_DOCS_TABLE_NAME);
-            let index: any;
-            let indexName: string;
-            indexName = '[' +
-                queryPlanFields
-                    .map(field => dexieReplaceIfStartsWithPipe(field))
-                    .join('+')
-                + ']';
-            index = store.index(indexName);
-
-
+            const index = getIndexByQueryPlan(store, instance.primaryPath, queryPlanFields);
             const cursorReq = index.openCursor(keyRange);
             await new Promise<void>(res => {
                 cursorReq.onsuccess = function (e: any) {
@@ -144,7 +180,11 @@ export async function dexieQuery<RxDocType>(
                         // We have a record in cursor.value
                         const docData = fromDexieToStorage<RxDocType>(state.booleanIndexes, cursor.value);
                         if (!queryMatcher || queryMatcher(docData)) {
-                            rows.push(docData);
+                            if (collector) {
+                                collector.push(docData);
+                            } else {
+                                rows.push(docData);
+                            }
                         }
 
                         /**
@@ -173,13 +213,12 @@ export async function dexieQuery<RxDocType>(
     );
 
 
-    if (!queryPlan.sortSatisfiedByIndex) {
-        const sortComparator = getSortComparator(instance.schema, preparedQuery.query);
-        rows = rows.sort(sortComparator);
+    if (collector) {
+        rows = collector.getResult();
+    } else {
+        // apply skip and limit boundaries.
+        rows = rows.slice(skip, skipPlusLimit);
     }
-
-    // apply skip and limit boundaries.
-    rows = rows.slice(skip, skipPlusLimit);
 
     /**
      * Comment this in for debugging to check all fields in the database.
@@ -231,14 +270,7 @@ export async function dexieCount<RxDocType>(
         async (dexieTx: any) => {
             const tx = (dexieTx as any).idbtrans;
             const store = tx.objectStore(DEXIE_DOCS_TABLE_NAME);
-            let index: any;
-            let indexName: string;
-            indexName = '[' +
-                queryPlanFields
-                    .map(field => dexieReplaceIfStartsWithPipe(field))
-                    .join('+')
-                + ']';
-            index = store.index(indexName);
+            const index = getIndexByQueryPlan(store, instance.primaryPath, queryPlanFields);
             const request = index.count(keyRange);
             count = await new Promise<number>((res, rej) => {
                 request.onsuccess = function () {

@@ -1,4 +1,5 @@
 import { RxReplicationState, startReplicationOnLeaderShip } from '../replication/index.ts';
+import { openStreamWhileStarted } from '../replication/replication-helper.ts';
 import { SupabaseCheckpoint, SyncOptionsSupabase } from './types.ts';
 import { addRxPlugin } from '../../plugin.ts';
 import { RxDBLeaderElectionPlugin } from '../leader-election/index.ts';
@@ -17,7 +18,8 @@ import {
     DEFAULT_DELETED_FIELD,
     DEFAULT_MODIFIED_FIELD,
     POSTGRES_INSERT_CONFLICT_CODE,
-    addDocEqualityToQuery
+    addDocEqualityToQuery,
+    quotePostgrestFilterValue
 } from './helper.ts';
 import { ensureNotFalsy, flatClone, lastOfArray } from '../utils/index.ts';
 
@@ -65,6 +67,13 @@ export function replicateSupabase<RxDocType>(
     let replicationPrimitivesPull: ReplicationPullOptions<RxDocType, SupabaseCheckpoint> | undefined;
 
 
+    function docToRow(doc: WithDeleted<RxDocType>): Record<string, any> {
+        const row: Record<string, any> = flatClone(doc);
+        delete row._deleted;
+        row[deletedField] = !!doc._deleted;
+        return row;
+    }
+
     function rowToDoc(row: any): WithDeleted<RxDocType> {
         const deleted = !!row[deletedField];
         const modified = row[modifiedField];
@@ -86,7 +95,7 @@ export function replicateSupabase<RxDocType>(
         return doc;
     }
     async function fetchById(id: string): Promise<WithDeleted<RxDocType>> {
-        const { data, error } = await options.client
+        const { data, error } = await (options.client as any)
             .from(options.tableName)
             .select()
             .eq(primaryPath, id)
@@ -125,8 +134,11 @@ export function replicateSupabase<RxDocType>(
                     // WHERE modified > :m OR (modified = :m AND id > :id)
                     // PostgREST or() takes comma-separated disjuncts; use nested and() for the tie-breaker.
                     // Wrap identifiers with double quotes to be safe if they're mixed-case.
+                    // Quote the values too, so a primary key with reserved characters like ( ) , cannot break the filter.
+                    const quotedModified = quotePostgrestFilterValue(modified);
+                    const quotedId = quotePostgrestFilterValue(id);
                     query = query.or(
-                        `"${modifiedField}".gt.${modified},and("${modifiedField}".eq.${modified},"${primaryPath}".gt.${id})`
+                        `"${modifiedField}".gt.${quotedModified},and("${modifiedField}".eq.${quotedModified},"${primaryPath}".gt.${quotedId})`
                     );
                 }
 
@@ -169,7 +181,7 @@ export function replicateSupabase<RxDocType>(
         ) {
             async function insertOrReturnConflict(doc: WithDeleted<RxDocType>): Promise<WithDeleted<RxDocType> | undefined> {
                 const id = (doc as any)[primaryPath];
-                const { error } = await options.client.from(options.tableName).insert(doc)
+                const { error } = await options.client.from(options.tableName).insert(docToRow(doc))
                 if (!error) {
                     return;
                 } else if (error.code == POSTGRES_INSERT_CONFLICT_CODE) {
@@ -186,16 +198,29 @@ export function replicateSupabase<RxDocType>(
             ): Promise<WithDeleted<RxDocType> | undefined> {
                 ensureNotFalsy(assumedMasterState);
                 const id = (doc as any)[primaryPath];
-                const toRow: Record<string, any> = flatClone(doc);
-                if (doc._deleted) {
-                    toRow[deletedField] = !!doc._deleted;
-                    if (deletedField !== '_deleted') {
-                        delete toRow._deleted;
-                    }
-                }
+                const toRow = docToRow(doc);
 
                 // modified field will be set server-side
                 delete toRow[modifiedField];
+
+                /**
+                 * PostgREST only updates the columns that are in the body,
+                 * so a field that was removed from the document
+                 * must be sent as null to clear the column.
+                 */
+                Object.keys(collection.schema.jsonSchema.properties).forEach(key => {
+                    if (
+                        toRow[key] === undefined &&
+                        key !== modifiedField &&
+                        key !== deletedField &&
+                        key !== '_deleted' &&
+                        key !== '_meta' &&
+                        key !== '_attachments' &&
+                        key !== '_rev'
+                    ) {
+                        toRow[key] = null;
+                    }
+                });
 
                 let query = options.client
                     .from(options.tableName)
@@ -255,11 +280,18 @@ export function replicateSupabase<RxDocType>(
      * Subscribe to changes for the pull.stream$
      */
     if (options.live && options.pull) {
-        const startBefore = replicationState.start.bind(replicationState);
-        const cancelBefore = replicationState.cancel.bind(replicationState);
-        replicationState.start = () => {
+        openStreamWhileStarted(replicationState, () => {
+            /**
+             * Use a unique channel name per replication instance.
+             * The supabase client reuses channels with the same topic, so
+             * two replications sharing the same client and tableName would
+             * otherwise get the same channel object. Calling .on() on an
+             * already-joined channel throws in realtime-js v2.101+, which
+             * prevents startBefore() from running and leaves startPromise
+             * forever unresolved.
+             */
             const sub = options.client
-                .channel('realtime:' + options.tableName)
+                .channel(options.replicationIdentifier)
                 .on(
                     'postgres_changes',
                     { event: '*', schema: 'public', table: options.tableName },
@@ -270,6 +302,11 @@ export function replicateSupabase<RxDocType>(
                          * are not relevant for the sync.
                          */
                         if (payload.eventType === 'DELETE') {
+                            return;
+                        }
+
+                        if (options.pull?.queryBuilder) {
+                            pullStream$.next('RESYNC');
                             return;
                         }
 
@@ -292,11 +329,19 @@ export function replicateSupabase<RxDocType>(
                         pullStream$.next('RESYNC');
                     }
                 });
-            replicationState.cancel = () => {
-                sub.unsubscribe();
-                return cancelBefore();
-            };
-            return startBefore();
+            return () => options.client.removeChannel(sub);
+        });
+        const startBefore = replicationState.start.bind(replicationState);
+        replicationState.start = async () => {
+            await startBefore();
+            /**
+             * Emit a RESYNC after startBefore() resolves so that
+             * pull.stream$ is guaranteed to have a subscriber by now.
+             * Without this, a SUBSCRIBED event emitted by the channel
+             * before _start() subscribes to pull.stream$ would be
+             * silently dropped, causing the initial resync to be missed.
+             */
+            replicationState.reSync();
         };
     }
 

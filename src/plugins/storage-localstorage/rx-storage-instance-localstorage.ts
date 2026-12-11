@@ -4,6 +4,8 @@ import {
     PROMISE_RESOLVE_VOID,
     arrayBufferToBase64,
     ensureNotFalsy,
+    createBlobFromBase64,
+    getFromMapOrThrow,
     now,
     toArray
 } from '../utils/index.ts';
@@ -29,7 +31,7 @@ import {
     categorizeBulkWriteRows
 } from '../../rx-storage-helper.ts';
 import { getPrimaryFieldOfPrimaryKey } from '../../rx-schema-helper.ts';
-import { getQueryMatcher, getSortComparator } from '../../rx-query-helper.ts';
+import { createTopKDocumentsCollector, getQueryMatcher, getSortComparator } from '../../rx-query-helper.ts';
 import { newRxError } from '../../rx-error.ts';
 import type { RxStorageLocalstorage } from './index.ts';
 import {
@@ -39,8 +41,6 @@ import {
 } from '../../custom-index.ts';
 import { pushAtSortPosition } from 'array-push-at-sort-position';
 import { boundEQ, boundGE, boundGT, boundLE, boundLT } from '../storage-memory/binary-search-bounds.ts';
-
-export const RX_STORAGE_NAME_LOCALSTORAGE = 'localstorage';
 
 
 export type LocalstorageStorageInternals<RxDocType = any> = {
@@ -251,6 +251,7 @@ export class RxStorageInstanceLocalstorage<RxDocType> implements RxStorageInstan
 
                 // update the indexes
                 const docId = row.document[this.primaryPath] as string;
+                const docInDb = docsInDb.get(docId);
                 Object.values(this.internals.indexes).forEach((idx, i) => {
                     const indexValue = indexValues[i];
                     const newIndexString = idx.getIndexableString(row.document);
@@ -263,8 +264,8 @@ export class RxStorageInstanceLocalstorage<RxDocType> implements RxStorageInstan
                         sortByIndexStringComparator,
                         0
                     );
-                    if (row.previous) {
-                        const previousIndexString = idx.getIndexableString(row.previous);
+                    if (docInDb) {
+                        const previousIndexString = idx.getIndexableString(docInDb);
                         if (previousIndexString === newIndexString) {
                             /**
                              * Performance shortcut.
@@ -300,7 +301,9 @@ export class RxStorageInstanceLocalstorage<RxDocType> implements RxStorageInstan
                                 ] as any,
                                 compareDocsWithIndex
                             );
-                            indexValue.splice(indexBefore, 1);
+                            if (indexBefore !== -1) {
+                                indexValue.splice(indexBefore, 1);
+                            }
                         }
                     }
                 });
@@ -315,7 +318,7 @@ export class RxStorageInstanceLocalstorage<RxDocType> implements RxStorageInstan
 
         // attachments — use pre-converted base64 data (synchronous)
         categorized.attachmentsAdd.forEach(attachment => {
-            const base64 = ensureNotFalsy(attachmentBase64Map.get(attachment.attachmentData.data));
+            const base64 = getFromMapOrThrow(attachmentBase64Map, attachment.attachmentData.data);
             const mimeType = attachment.attachmentData.type || 'application/octet-stream';
             this.localStorage.setItem(
                 this.attachmentsKey +
@@ -325,7 +328,7 @@ export class RxStorageInstanceLocalstorage<RxDocType> implements RxStorageInstan
             );
         });
         categorized.attachmentsUpdate.forEach(attachment => {
-            const base64 = ensureNotFalsy(attachmentBase64Map.get(attachment.attachmentData.data));
+            const base64 = getFromMapOrThrow(attachmentBase64Map, attachment.attachmentData.data);
             const mimeType = attachment.attachmentData.type || 'application/octet-stream';
             this.localStorage.setItem(
                 this.attachmentsKey +
@@ -390,7 +393,12 @@ export class RxStorageInstanceLocalstorage<RxDocType> implements RxStorageInstan
         const query = preparedQuery.query;
 
         const skip = query.skip ? query.skip : 0;
-        const limit = query.limit ? query.limit : Infinity;
+        /**
+         * Use typeof so an explicit `limit: 0` from the mango query is
+         * honored. The previous truthy check treated `0` as "no limit"
+         * and returned all matching documents.
+         */
+        const limit = typeof query.limit === 'number' ? query.limit : Infinity;
         const skipPlusLimit = skip + limit;
 
         let queryMatcher: QueryMatcher<RxDocumentData<RxDocType>> | false = false;
@@ -436,6 +444,18 @@ export class RxStorageInstanceLocalstorage<RxDocType> implements RxStorageInstan
         );
 
         let rows: RxDocumentData<RxDocType>[] = [];
+        /**
+         * When the index does not provide the sort order,
+         * every document in the range has to be parsed, but only
+         * the first skip+limit documents in sort order are kept.
+         */
+        const collector = mustManuallyResort
+            ? createTopKDocumentsCollector<RxDocumentData<RxDocType>>(
+                getSortComparator(this.schema, preparedQuery.query),
+                skip,
+                query.limit
+            )
+            : undefined;
         let done = false;
         while (!done) {
             const currentRow = docsWithIndex[indexOfLower];
@@ -449,11 +469,15 @@ export class RxStorageInstanceLocalstorage<RxDocType> implements RxStorageInstan
             const currentDoc = ensureNotFalsy(this.getDoc(docId));
 
             if (!queryMatcher || queryMatcher(currentDoc)) {
-                rows.push(currentDoc);
+                if (collector) {
+                    collector.push(currentDoc);
+                } else {
+                    rows.push(currentDoc);
+                }
             }
 
             if (
-                (rows.length >= skipPlusLimit && !mustManuallyResort)
+                (rows.length >= skipPlusLimit && !collector)
             ) {
                 done = true;
             }
@@ -461,18 +485,21 @@ export class RxStorageInstanceLocalstorage<RxDocType> implements RxStorageInstan
             indexOfLower++;
         }
 
-        if (mustManuallyResort) {
-            const sortComparator = getSortComparator(this.schema, preparedQuery.query);
-            rows = rows.sort(sortComparator);
+        if (collector) {
+            rows = collector.getResult();
+        } else {
+            // apply skip and limit boundaries.
+            rows = rows.slice(skip, skipPlusLimit);
         }
-
-        // apply skip and limit boundaries.
-        rows = rows.slice(skip, skipPlusLimit);
         return Promise.resolve({
             documents: rows
         });
     }
 
+    /**
+     * Returns the same count as query().documents.length
+     * to fulfill the RxStorageInstance interface contract.
+     */
     async count(
         preparedQuery: PreparedQuery<RxDocType>
     ): Promise<RxStorageCountResult> {
@@ -488,10 +515,11 @@ export class RxStorageInstanceLocalstorage<RxDocType> implements RxStorageInstan
     }
     cleanup(minimumDeletedTime: number): Promise<boolean> {
         const maxDeletionTime = now() - minimumDeletedTime;
-        const indexValue = this.getIndex(CLEANUP_INDEX);
+        const cleanupIndex = getCleanupIndex(this.primaryPath);
+        const indexValue = this.getIndex(cleanupIndex);
         const lowerBoundString = getStartIndexStringFromLowerBound(
             this.schema,
-            CLEANUP_INDEX,
+            cleanupIndex,
             [
                 true,
                 0,
@@ -532,7 +560,9 @@ export class RxStorageInstanceLocalstorage<RxDocType> implements RxStorageInstan
                         ] as any,
                         compareDocsWithIndex
                     );
-                    indexValue.splice(indexBefore, 1);
+                    if (indexBefore !== -1) {
+                        indexValue.splice(indexBefore, 1);
+                    }
                 });
                 indexOfLower++;
             }
@@ -550,14 +580,20 @@ export class RxStorageInstanceLocalstorage<RxDocType> implements RxStorageInstan
         const stored = ensureNotFalsy(
             this.localStorage.getItem(this.attachmentsKey + '-' + documentId + '||' + attachmentId)
         );
-        // Stored value is a data URL like "data:<mime>;base64,<payload>".
-        // Fall back to application/octet-stream for legacy bare base64 payloads.
-        let dataUrl = stored;
-        if (!stored.startsWith('data:')) {
-            dataUrl = 'data:application/octet-stream;base64,' + stored;
+        /**
+         * Stored value is a data URL like "data:<mime>;base64,<payload>".
+         * The mime type can contain characters like a comma or a hash,
+         * so the value is split at the last ";base64," instead of fetching it as URL.
+         * Fall back to application/octet-stream for legacy bare base64 payloads.
+         */
+        const headerEnd = stored.startsWith('data:') ? stored.lastIndexOf(';base64,') : -1;
+        if (headerEnd === -1) {
+            return createBlobFromBase64(stored, 'application/octet-stream');
         }
-        const response = await fetch(dataUrl);
-        return response.blob();
+        return createBlobFromBase64(
+            stored.slice(headerEnd + ';base64,'.length),
+            stored.slice('data:'.length, headerEnd)
+        );
     }
 
     remove(): Promise<void> {
@@ -568,12 +604,20 @@ export class RxStorageInstanceLocalstorage<RxDocType> implements RxStorageInstan
         this.changeStreamSub.unsubscribe();
         this.localStorage.removeItem(this.changestreamStorageKey);
 
-        // delete documents
+        // delete documents and their attachments
         const firstIndex = Object.values(this.internals.indexes)[0];
         const indexedDocs = this.getIndex(firstIndex.index);
         indexedDocs.forEach(row => {
             const docId = row[1];
+            const doc = this.getDoc(docId);
             this.localStorage.removeItem(this.docsKey + '-' + docId);
+            if (doc && doc._attachments) {
+                Object.keys(doc._attachments).forEach(attachmentId => {
+                    this.localStorage.removeItem(
+                        this.attachmentsKey + '-' + docId + '||' + attachmentId
+                    );
+                });
+            }
         });
 
         // delete indexes
@@ -612,7 +656,8 @@ export async function createLocalstorageStorageInstance<RxDocType>(
         const indexAr = toArray(index);
         return indexAr;
     });
-    useIndexesFinal.push(CLEANUP_INDEX);
+    const cleanupIndex = getCleanupIndex(primaryPath);
+    useIndexesFinal.push(cleanupIndex);
     const indexes: ById<IndexMeta<RxDocType>> = {};
     useIndexesFinal.forEach((indexAr, indexId) => {
         const indexName = getIndexName(indexAr);
@@ -639,14 +684,55 @@ export async function createLocalstorageStorageInstance<RxDocType>(
         params.multiInstance,
         params.databaseInstanceToken
     );
+    rebuildCleanupIndexFromLegacyIndex(instance, cleanupIndex);
     return instance;
+}
+
+/**
+ * Stored data can still contain the cleanup index in the layout
+ * of LEGACY_CLEANUP_INDEX, whose index strings are not unique per document.
+ * When that index is found, the cleanup index is built again
+ * from the stored documents and the legacy index is removed.
+ */
+function rebuildCleanupIndexFromLegacyIndex<RxDocType>(
+    instance: RxStorageInstanceLocalstorage<RxDocType>,
+    cleanupIndex: string[]
+) {
+    const legacyKey = instance.indexesKey + getIndexName(LEGACY_CLEANUP_INDEX);
+    if (instance.localStorage.getItem(legacyKey) === null) {
+        return;
+    }
+    const getIndexableString = instance.internals.indexes[getIndexName(cleanupIndex)].getIndexableString;
+    const indexValue: LocalstorageIndex = [];
+    instance.getIndex([instance.primaryPath]).forEach(row => {
+        const docId = row[1];
+        const doc = instance.getDoc(docId);
+        if (doc) {
+            indexValue.push([
+                getIndexableString(doc),
+                docId
+            ]);
+        }
+    });
+    indexValue.sort(compareDocsWithIndex as any);
+    instance.setIndex(cleanupIndex, indexValue);
+    instance.localStorage.removeItem(legacyKey);
 }
 
 
 export function getIndexName(index: string[]): string {
     return index.join('|');
 }
-export const CLEANUP_INDEX: string[] = ['_deleted', '_meta.lwt'];
+
+/**
+ * The primary key is part of the cleanup index
+ * because all documents of one bulk write share the same _meta.lwt
+ * and each index string must belong to exactly one document.
+ */
+export function getCleanupIndex(primaryPath: string): string[] {
+    return ['_deleted', '_meta.lwt', primaryPath];
+}
+export const LEGACY_CLEANUP_INDEX: string[] = ['_deleted', '_meta.lwt'];
 export type IndexMeta<RxDocType> = {
     indexId: string;
     indexName: string;

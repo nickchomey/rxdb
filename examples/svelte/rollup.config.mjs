@@ -42,7 +42,9 @@ export default {
 		svelte({
 			compilerOptions: {
 				// enable run-time checks when not in production
-				dev: !production
+				dev: !production,
+				// use the Svelte 5 runes mode, no legacy reactivity
+				runes: true
 			}
 		}),
 		builtins(),
@@ -57,7 +59,9 @@ export default {
 		// https://github.com/rollup/plugins/tree/master/packages/commonjs
 		resolve({
 			browser: true,
-			dedupe: ['svelte']
+			dedupe: ['svelte'],
+			// use the ES2015 build of RxJS instead of the bigger ES5 build
+			exportConditions: ['es2015']
 		}),
 		commonjs(),
 

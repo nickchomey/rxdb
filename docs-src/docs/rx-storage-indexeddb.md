@@ -8,8 +8,9 @@ image: /headers/rx-storage-indexeddb.jpg
 import { PerformanceChart } from '@site/src/components/performance-chart';
 import { PERFORMANCE_DATA_BROWSER, PERFORMANCE_METRICS } from '@site/src/components/performance-data';
 import {PremiumBlock} from '@site/src/components/premium-block';
+import { HeadlineWithIcon } from '@site/src/components/headline-with-icon';
 
-# IndexedDB RxStorage
+# <HeadlineWithIcon h1 icon={<img src="/files/icons/indexeddb.svg" alt="IndexedDB" />}>IndexedDB RxStorage</HeadlineWithIcon>
 
 The IndexedDB [RxStorage](./rx-storage.md) is based on plain IndexedDB and can be used in browsers, [electron](./electron-database.md) or [hybrid apps](./articles/mobile-database.md).
 Compared to other [browser based storages](./articles/browser-database.md), the IndexedDB storage has the smallest write- and read latency, the fastest initial page load
@@ -29,7 +30,7 @@ Here is some performance comparison with other storages. Compared to the non-mem
 
 ## Using the IndexedDB RxStorage
 
-To use the indexedDB storage you import it from the [RxDB Premium 👑](/premium/) npm module and use `getRxStorageIndexedDB()` when creating the [RxDatabase](./rx-database.md).
+To use the indexedDB storage you import it from the [RxDB Premium <PremiumIcon />](/premium/) npm module and use `getRxStorageIndexedDB()` when creating the [RxDatabase](./rx-database.md).
 
 ```ts
 import {
@@ -46,7 +47,8 @@ const db = await createRxDatabase({
          * For better performance, queries run with a batched cursor.
          * You can change the batchSize to optimize the query time
          * for specific queries.
-         * You should only change this value when you are also doing performance measurements.
+         * You should only change this value when
+         * you are also doing performance measurements.
          * [default=300]
          */
         batchSize: 300
@@ -64,14 +66,13 @@ import { createRxDatabase } from 'rxdb';
 import { getRxStorageIndexedDB } from 'rxdb-premium/plugins/storage-indexeddb';
 
 //> npm install fake-indexeddb --save
-const fakeIndexedDB = require('fake-indexeddb');
-const fakeIDBKeyRange = require('fake-indexeddb/lib/FDBKeyRange');
+import { indexedDB, IDBKeyRange } from 'fake-indexeddb';
 
 const db = await createRxDatabase({
     name: 'exampledb',
     storage: getRxStorageIndexedDB({
-        indexedDB: fakeIndexedDB,
-        IDBKeyRange: fakeIDBKeyRange
+        indexedDB,
+        IDBKeyRange
     })
 });
 
@@ -91,7 +92,9 @@ const db = await createRxDatabase({
     name: 'exampledb',
     storage: getRxStorageIndexedDB({
         indexedDB: async(params) => {
-            const myStorageBucket = await navigator.storageBuckets.open('myApp-' + params.databaseName);
+            const myStorageBucket =
+                await navigator.storageBuckets
+                    .open('myApp-' + params.databaseName);
             return myStorageBucket.indexedDB;
         },
         IDBKeyRange
@@ -101,6 +104,6 @@ const db = await createRxDatabase({
 
 ## Limitations of the IndexedDB RxStorage
 
-- It is part of the [RxDB Premium 👑](/premium/) plugin that must be purchased. If you just need a storage that works in the browser and you do not have to care about performance, you can use the [LocalStorage storage](./rx-storage-localstorage.md) instead.
+- It is part of the [RxDB Premium <PremiumIcon />](/premium/) plugin that must be purchased. If you just need a storage that works in the browser and you do not have to care about performance, you can use the [LocalStorage storage](./rx-storage-localstorage.md) instead.
 - The IndexedDB storage requires support for [IndexedDB v2](https://caniuse.com/indexeddb2), it does not work on Internet Explorer. 
 

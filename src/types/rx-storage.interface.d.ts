@@ -96,6 +96,12 @@ export type FilledMangoQuery<RxDocType> = {
      */
     skip: number;
 
+    /**
+     * The maximum amount of returned documents.
+     * With limit: 0 the RxStorage must return zero documents,
+     * only a query without a limit returns all matching documents.
+     * RxDB never sends a negative limit to the RxStorage.
+     */
     limit?: number;
 };
 
@@ -212,7 +218,11 @@ export interface RxStorageInstance<
     /**
      * Returns the amount of non-deleted documents
      * that match the given query.
-     * Sort, skip and limit of the query must be ignored!
+     * Must return the same amount as if the equivalent query()
+     * was run and the result array length measured,
+     * so the skip and limit of the query must be respected.
+     * For example .count({skip: 2, limit: 3}) must return the same
+     * as .query({skip: 2, limit: 3}).documents.length .
      */
     count(
         preparedQuery: PreparedQuery<RxDocType>

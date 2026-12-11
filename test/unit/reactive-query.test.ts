@@ -1,6 +1,6 @@
 import assert from 'assert';
 import clone from 'clone';
-import config, { describeParallel } from './config.ts';
+import config from './config.ts';
 
 
 import {
@@ -8,7 +8,8 @@ import {
     schemas,
     humansCollection,
     isFastMode,
-    HumanDocumentType
+    HumanDocumentType,
+    getConfig
 } from '../../plugins/test-utils/index.mjs';
 
 import AsyncTestUtil, { wait, waitUntil } from 'async-test-util';
@@ -31,8 +32,8 @@ import {
     first
 } from 'rxjs/operators';
 
-describeParallel('reactive-query.test.js', () => {
-    describeParallel('positive', () => {
+describe('reactive-query.test.js', () => {
+    describe('positive', () => {
         it('get results of array when .subscribe() and filled array later', async () => {
             const c = await humansCollection.create(1);
             const query = c.find();
@@ -149,6 +150,228 @@ describeParallel('reactive-query.test.js', () => {
 
             sub.unsubscribe();
             c.database.close();
+        });
+        it('groups live query write bursts before _ensureEqual when enabled', async () => {
+            if (
+                isFastMode() ||
+                getConfig().storage.name.includes('random-delay')
+            ) {
+                return;
+            }
+            const throttleTime = 300;
+            const db = await createRxDatabase({
+                name: randomToken(10),
+                storage: config.storage.getStorage(),
+                multiInstance: false,
+                eventReduce: false,
+                liveQueryUpdateThrottleTime: throttleTime
+            });
+            const collections = await db.addCollections({
+                humans: {
+                    schema: schemas.human
+                }
+            });
+            const c = collections.humans;
+            const query = c.find().sort('passportId');
+            const emitted: RxDocument<HumanDocumentType>[][] = [];
+            let sub: { unsubscribe(): void; } | undefined;
+            try {
+                sub = query.$.subscribe(results => emitted.push(results));
+                await waitUntil(() => emitted.length === 1);
+
+                /**
+                 * The auditTime() window opens with the change event of the first insert,
+                 * not when all writes are done. On a slow storage or on a loaded CI machine
+                 * the write burst itself can take longer than the throttle time, then
+                 * _ensureEqual() legitimately runs while the later inserts are still going on.
+                 * To not have a random failing test, the assertion only runs when the whole
+                 * burst did fit into the throttle window, and the burst is retried otherwise.
+                 */
+                const attempts = 4;
+                let didAssertInsideWindow = false;
+                for (let attempt = 0; attempt < attempts && !didAssertInsideWindow; attempt++) {
+                    if (attempt > 0) {
+                        // wait until the audit window of the previous attempt has flushed.
+                        await promiseWait(throttleTime * 2);
+                    }
+                    const ensureEqualBefore = query._lastEnsureEqual;
+                    const startTime = Date.now();
+                    await Promise.all(
+                        new Array(5).fill(0).map((_v, index) => {
+                            return c.insert(schemaObjects.humanData('throttle-' + attempt + '-' + index));
+                        })
+                    );
+                    await promiseWait(5);
+
+                    /**
+                     * Read the counter before the time so that a measured
+                     * elapsed time inside the window also proves that the
+                     * counter was read inside the window.
+                     */
+                    const ensureEqualAfter = query._lastEnsureEqual;
+                    const elapsed = Date.now() - startTime;
+                    if (elapsed < throttleTime - 20) {
+                        assert.strictEqual(ensureEqualAfter, ensureEqualBefore);
+                        didAssertInsideWindow = true;
+                    }
+                }
+                assert.ok(
+                    didAssertInsideWindow,
+                    'write burst did not fit into the throttle window of ' + throttleTime + 'ms in ' + attempts + ' attempts'
+                );
+            } finally {
+                if (sub) {
+                    sub.unsubscribe();
+                }
+                db.close();
+            }
+        });
+        it('emits the latest matching result after grouped writes', async () => {
+            const db = await createRxDatabase({
+                name: randomToken(10),
+                storage: config.storage.getStorage(),
+                multiInstance: false,
+                eventReduce: false,
+                liveQueryUpdateThrottleTime: 10
+            });
+            const collections = await db.addCollections({
+                humans: {
+                    schema: schemas.human
+                }
+            });
+            const c = collections.humans;
+            await c.insert(schemaObjects.humanData('match-0', 1));
+
+            const query = c.find({
+                selector: {
+                    age: {
+                        $eq: 1
+                    }
+                },
+                sort: [
+                    {
+                        passportId: 'asc'
+                    }
+                ]
+            });
+            const emitted: RxDocument<HumanDocumentType>[][] = [];
+            const sub = query.$.subscribe(results => emitted.push(results));
+            try {
+                await waitUntil(() => emitted.length === 1);
+
+                await Promise.all([
+                    c.insert(schemaObjects.humanData('outside-result', 2)),
+                    c.insert(schemaObjects.humanData('match-1', 1))
+                ]);
+
+                await waitUntil(() => {
+                    const lastEmission = emitted[emitted.length - 1];
+                    return lastEmission &&
+                        lastEmission.map(doc => doc.primary).join(',') === 'match-0,match-1';
+                });
+            } finally {
+                sub.unsubscribe();
+                db.close();
+            }
+        });
+        it('must not emit the same result again when grouped writes cancel each other out', async () => {
+            const db = await createRxDatabase({
+                name: randomToken(10),
+                storage: config.storage.getStorage(),
+                multiInstance: false,
+                liveQueryUpdateThrottleTime: 30
+            });
+            const collections = await db.addCollections({
+                humans: {
+                    schema: schemas.human
+                }
+            });
+            const c = collections.humans;
+            await c.insert(schemaObjects.humanData('other-doc'));
+
+            const emitted: { [queryName: string]: string[]; } = {
+                byId: [],
+                byIds: [],
+                findByIds: []
+            };
+            const toString = (docs: RxDocument<HumanDocumentType>[]) => docs.map(d => d.primary + '|' + d.revision).join(',');
+            const subs = [
+                c.find({ selector: { passportId: 'new-doc' } }).$
+                    .subscribe(docs => emitted.byId.push(toString(docs))),
+                c.find({ selector: { passportId: { $in: ['new-doc', 'other-doc'] } } }).$
+                    .subscribe(docs => emitted.byIds.push(toString(docs))),
+                c.findByIds(['new-doc', 'other-doc']).$
+                    .subscribe(docs => emitted.findByIds.push(toString(Array.from(docs.values()))))
+            ];
+            try {
+                await waitUntil(() => Object.values(emitted).every(list => list.length === 1));
+
+                // the document enters and leaves the results inside of one throttle window
+                const doc = await c.insert(schemaObjects.humanData('new-doc'));
+                await doc.remove();
+                await wait(isFastMode() ? 150 : 300);
+
+                Object.entries(emitted).forEach(([queryName, list]) => {
+                    list.forEach((result, index) => {
+                        assert.ok(
+                            index === 0 || result !== list[index - 1],
+                            queryName + ' emitted the same result twice: ' + JSON.stringify(list)
+                        );
+                    });
+                });
+            } finally {
+                subs.forEach(sub => sub.unsubscribe());
+                db.close();
+            }
+        });
+        it('must not emit the same result again when exec() ran inside of the throttle window', async () => {
+            const db = await createRxDatabase({
+                name: randomToken(10),
+                storage: config.storage.getStorage(),
+                multiInstance: false,
+                liveQueryUpdateThrottleTime: 30,
+                allowSlowCount: true
+            });
+            const collections = await db.addCollections({
+                humans: {
+                    schema: schemas.human
+                }
+            });
+            const c = collections.humans;
+            const findQuery = c.find({ selector: { passportId: 'new-doc' } });
+            const countQuery = c.count({ selector: { passportId: 'new-doc' } });
+
+            const emitted: { [queryName: string]: string[]; } = {
+                find: [],
+                count: []
+            };
+            const subs = [
+                findQuery.$.subscribe(docs => emitted.find.push(docs.map(d => d.primary + '|' + d.revision).join(','))),
+                countQuery.$.subscribe(count => emitted.count.push(String(count)))
+            ];
+            try {
+                await waitUntil(() => Object.values(emitted).every(list => list.length === 1));
+
+                const doc = await c.insert(schemaObjects.humanData('new-doc'));
+                await findQuery.exec();
+                await countQuery.exec();
+                await doc.remove();
+                await findQuery.exec();
+                await countQuery.exec();
+                await wait(isFastMode() ? 150 : 300);
+
+                Object.entries(emitted).forEach(([queryName, list]) => {
+                    list.forEach((result, index) => {
+                        assert.ok(
+                            index === 0 || result !== list[index - 1],
+                            queryName + ' emitted the same result twice: ' + JSON.stringify(list)
+                        );
+                    });
+                });
+            } finally {
+                subs.forEach(sub => sub.unsubscribe());
+                db.close();
+            }
         });
         it('doing insert after subscribe should end with the correct results', async () => {
 

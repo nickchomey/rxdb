@@ -28,8 +28,13 @@ import type {
     NatsSyncOptions
 } from './nats-types.ts';
 import { connect, DeliverPolicy, JSONCodec, ReplayPolicy } from 'nats';
-import { getNatsServerDocumentState } from './nats-helper.ts';
-import { awaitRetry } from '../replication/replication-helper.ts';
+import {
+    getNatsDocumentSubject,
+    getNatsLegacyServerDocumentState,
+    getNatsServerDocumentState,
+    moveNatsLegacyDocument
+} from './nats-helper.ts';
+import { awaitRetry, openStreamWhileStarted } from '../replication/replication-helper.ts';
 
 export * from './nats-types.ts';
 export * from './nats-helper.ts';
@@ -109,20 +114,37 @@ export function replicateNats<RxDocType>(
                     replay_policy: ReplayPolicy.Instant
                 });
 
+                /**
+                 * The consumer starts at the already pulled message of the checkpoint.
+                 * Only the pending messages are fetched, so that the fetch ends
+                 * as soon as all of them are delivered instead of waiting for the expiry.
+                 */
+                const pending = (await consumer.info()).num_pending;
+                if (pending === 0) {
+                    return {
+                        documents: [],
+                        checkpoint: newCheckpoint
+                    };
+                }
                 const fetchedMessages = await consumer.fetch({
-                    max_messages: batchSize
+                    max_messages: Math.min(pending, lastPulledCheckpoint ? batchSize + 1 : batchSize)
                 });
-                await (fetchedMessages as any).signal;
-                await fetchedMessages.close();
 
-                const useMessages: WithDeleted<RxDocType>[] = [];
+                /**
+                 * Multiple messages of the same document are all returned in sequence order,
+                 * so that the replication keeps the last one and fewer documents
+                 * than the batchSize are only returned when there are no more messages.
+                 */
+                const documents: WithDeleted<RxDocType>[] = [];
                 for await (const m of fetchedMessages) {
-                    useMessages.push(m.json());
+                    if (!lastPulledCheckpoint || m.seq > lastPulledCheckpoint.sequence) {
+                        documents.push(m.json());
+                    }
                     newCheckpoint.sequence = m.seq;
                     m.ack();
                 }
                 return {
-                    documents: useMessages,
+                    documents,
                     checkpoint: newCheckpoint
                 };
             },
@@ -162,6 +184,42 @@ export function replicateNats<RxDocType>(
                             }
                         }
 
+                        /**
+                         * The encoded subject of this document can be the legacy subject
+                         * of another document, for example 'a.b' is encoded to 'a%2Eb'
+                         * which was the subject of the document 'a%2Eb' before ids were encoded.
+                         * That document is moved to its own encoded subject first.
+                         */
+                        if (remoteDocState && remoteDocState.json<any>()[primaryPath] !== docId) {
+                            await moveNatsLegacyDocument(
+                                cn.jetstreamClient,
+                                cn.jsm,
+                                cn.natsStream,
+                                options.streamName,
+                                options.subjectPrefix,
+                                primaryPath,
+                                remoteDocState
+                            );
+                            remoteDocState = undefined;
+                        }
+
+                        /**
+                         * Documents with a '%' in the id might still be stored
+                         * under the subject that was used before ids were encoded.
+                         * In that case the document is moved to its encoded subject
+                         * and the legacy subject is purged afterwards.
+                         */
+                        let legacyDocState;
+                        if (!remoteDocState) {
+                            legacyDocState = await getNatsLegacyServerDocumentState(
+                                cn.natsStream,
+                                options.subjectPrefix,
+                                primaryPath,
+                                docId
+                            );
+                            remoteDocState = legacyDocState;
+                        }
+
                         if (
                             remoteDocState &&
                             (
@@ -177,15 +235,26 @@ export function replicateNats<RxDocType>(
                             while (!pushDone) {
                                 try {
                                     await cn.jetstreamClient.publish(
-                                        options.subjectPrefix + '.' + docId,
+                                        getNatsDocumentSubject(options.subjectPrefix, docId),
                                         jc.encode(writeRow.newDocumentState),
                                         {
-                                            expect: remoteDocState ? {
+                                            expect: remoteDocState && !legacyDocState ? {
                                                 streamName: options.streamName,
                                                 lastSubjectSequence: remoteDocState.seq
                                             } : undefined
                                         }
                                     );
+                                    if (legacyDocState) {
+                                        await moveNatsLegacyDocument(
+                                            cn.jetstreamClient,
+                                            cn.jsm,
+                                            cn.natsStream,
+                                            options.streamName,
+                                            options.subjectPrefix,
+                                            primaryPath,
+                                            legacyDocState
+                                        );
+                                    }
                                     pushDone = true;
                                 } catch (err: Error | any) {
                                     if (err.message.includes('wrong last sequence')) {
@@ -238,9 +307,7 @@ export function replicateNats<RxDocType>(
      * Use long polling to get live changes for the pull.stream$
      */
     if (options.live && options.pull) {
-        const startBefore = replicationState.start.bind(replicationState);
-        const cancelBefore = replicationState.cancel.bind(replicationState);
-        replicationState.start = async () => {
+        openStreamWhileStarted(replicationState, async () => {
             const cn = await connectionStatePromise;
 
             /**
@@ -275,12 +342,8 @@ export function replicateNats<RxDocType>(
                     m.ack();
                 }
             })();
-            replicationState.cancel = () => {
-                newMessages.close();
-                return cancelBefore();
-            };
-            return startBefore();
-        };
+            return () => newMessages.close();
+        });
     }
 
     startReplicationOnLeaderShip(options.waitForLeadership, replicationState);

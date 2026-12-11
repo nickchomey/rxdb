@@ -45,6 +45,8 @@ import {
 
 import {
     HumanDocumentType,
+    getEncryptedStorage,
+    getPassword,
     human,
     isBun,
     isFastMode,
@@ -477,6 +479,189 @@ testStorages.forEach(storages => {
                 await db.col1.findOne().exec(true);
                 await db.col2.findOne().exec(true);
                 await db.col2.findOne().exec(true);
+
+                await db.remove();
+            });
+            it('should migrate a collection with encrypted fields', async () => {
+                if (storages.createRxDatabaseOld !== createRxDatabase) {
+                    return;
+                }
+                const password = await getPassword();
+                const schema = {
+                    version: 0,
+                    primaryKey: 'id',
+                    type: 'object',
+                    properties: {
+                        id: {
+                            type: 'string',
+                            maxLength: 100
+                        },
+                        secret: {
+                            type: 'string'
+                        }
+                    },
+                    required: ['id', 'secret'],
+                    encrypted: ['secret']
+                } as const;
+                const oldDatabaseName = DB_PREFIX + randomToken(12);
+                const oldDb = await createRxDatabase({
+                    name: oldDatabaseName,
+                    storage: getEncryptedStorage(),
+                    password,
+                    multiInstance: false
+                });
+                await oldDb.addCollections({
+                    col1: {
+                        schema
+                    }
+                });
+                await oldDb.col1.bulkInsert([
+                    { id: 'a', secret: 'secret-a' },
+                    { id: 'b', secret: 'secret-b' }
+                ]);
+                await oldDb.close();
+
+                const db = await createRxDatabase({
+                    name: DB_PREFIX + randomToken(12),
+                    storage: getEncryptedStorage(),
+                    password,
+                    multiInstance: false
+                });
+                await db.addCollections({
+                    col1: {
+                        schema
+                    }
+                });
+
+                await migrateStorage({
+                    database: db,
+                    oldDatabaseName,
+                    oldStorage: getEncryptedStorage(),
+                    batchSize: 1
+                });
+
+                const docs = await db.col1.find({ sort: [{ id: 'asc' }] }).exec();
+                assert.deepStrictEqual(
+                    docs.map(d => d.toJSON()),
+                    [
+                        { id: 'a', secret: 'secret-a' },
+                        { id: 'b', secret: 'secret-b' }
+                    ]
+                );
+
+                await db.remove();
+            });
+            it('should migrate the attachments', async () => {
+                if (!config.storage.hasAttachments) {
+                    return;
+                }
+                const schemaWithAttachments = Object.assign({}, human, {
+                    attachments: {}
+                });
+                const oldDatabaseName = DB_PREFIX + randomToken(12);
+                const oldDb = await (storages.createRxDatabaseOld as any)({
+                    name: oldDatabaseName,
+                    storage: storages.old() as any,
+                    multiInstance: false
+                });
+                await oldDb.addCollections({
+                    col1: {
+                        schema: schemaWithAttachments as any
+                    }
+                });
+                const oldDoc = await oldDb.col1.insert(schemaObjects.humanData('alice'));
+                await oldDoc.putAttachment({
+                    id: 'text.txt',
+                    data: createBlob('foobar', 'text/plain'),
+                    type: 'text/plain'
+                });
+                await destroyOrClose(oldDb);
+
+                const db = await storages.createRxDatabaseNew({
+                    name: DB_PREFIX + randomToken(12),
+                    storage: storages.new(),
+                    multiInstance: false
+                });
+                await db.addCollections({
+                    col1: {
+                        schema: schemaWithAttachments
+                    }
+                });
+
+                await migrateStorage({
+                    database: db,
+                    oldDatabaseName,
+                    oldStorage: storages.old() as any
+                });
+
+                const doc = await db.col1.findOne('alice').exec(true);
+                const attachment = ensureNotFalsy(doc.getAttachment('text.txt'));
+                assert.strictEqual(attachment.length, 6);
+                assert.strictEqual(attachment.type, 'text/plain');
+                assert.strictEqual(await attachment.getStringData(), 'foobar');
+                assert.strictEqual(
+                    attachment.digest,
+                    await db.hashFunction(await attachment.getData())
+                );
+
+                await db.remove();
+            });
+            it('should migrate the attachments of documents that the old database has read before', async () => {
+                if (!config.storage.hasAttachments) {
+                    return;
+                }
+                const schemaWithAttachments = Object.assign({}, human, {
+                    attachments: {}
+                });
+                const oldDatabaseName = DB_PREFIX + randomToken(12);
+                const oldStorage = storages.old();
+                const openOldDb = async () => {
+                    const ret = await (storages.createRxDatabaseOld as any)({
+                        name: oldDatabaseName,
+                        storage: oldStorage as any,
+                        multiInstance: false
+                    });
+                    await ret.addCollections({
+                        col1: {
+                            schema: schemaWithAttachments as any
+                        }
+                    });
+                    return ret;
+                };
+                const oldDb = await openOldDb();
+                const oldDoc = await oldDb.col1.insert(schemaObjects.humanData('alice'));
+                await oldDoc.putAttachment({
+                    id: 'text.txt',
+                    data: createBlob('foobar', 'text/plain'),
+                    type: 'text/plain'
+                });
+                await destroyOrClose(oldDb);
+
+                const oldDbReopened = await openOldDb();
+                const oldDocs = await oldDbReopened.col1.find().exec();
+                assert.strictEqual(oldDocs.length, 1);
+                await destroyOrClose(oldDbReopened);
+
+                const db = await storages.createRxDatabaseNew({
+                    name: DB_PREFIX + randomToken(12),
+                    storage: storages.new(),
+                    multiInstance: false
+                });
+                await db.addCollections({
+                    col1: {
+                        schema: schemaWithAttachments
+                    }
+                });
+
+                await migrateStorage({
+                    database: db,
+                    oldDatabaseName,
+                    oldStorage
+                });
+
+                const doc = await db.col1.findOne('alice').exec(true);
+                const attachment = ensureNotFalsy(doc.getAttachment('text.txt'));
+                assert.strictEqual(await attachment.getStringData(), 'foobar');
 
                 await db.remove();
             });

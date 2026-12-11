@@ -1,4 +1,5 @@
 import type { WithDeleted } from './rx-storage.d.ts';
+import type { MaybePromise } from './util.d.ts';
 
 /**
  * Notice that the conflict handler input/output
@@ -31,6 +32,16 @@ export type RxConflictHandlerOld<RxDocType> = (
 ) => Promise<RxConflictHandlerOutput<RxDocType>>;
 
 
+/**
+ * A conflict that was reported by the remote in the response
+ * of the push handler, together with the output of the
+ * conflictHandler that resolved it.
+ */
+export type RxReplicationConflict<RxDocType> = {
+    input: RxConflictHandlerInput<RxDocType>;
+    output: WithDeleted<RxDocType>;
+};
+
 export type RxConflictHandler<RxDocType> = {
     /**
      * This must be non-async
@@ -44,5 +55,5 @@ export type RxConflictHandler<RxDocType> = {
     resolve: (
         i: RxConflictHandlerInput<RxDocType>,
         context: string
-    ) => Promise<WithDeleted<RxDocType>>;
+    ) => MaybePromise<WithDeleted<RxDocType>>;
 };

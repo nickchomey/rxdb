@@ -1,5 +1,6 @@
 import { IconQuoteEnd, IconQuoteStart } from './icons/quote';
 import { Slider } from './slider';
+import { JsonLd } from './json-ld';
 
 
 export const REVIEW_ITEMS: {
@@ -10,7 +11,18 @@ export const REVIEW_ITEMS: {
     target: '_blank';
     logo?: string;
     logoStyle: 'slider-logo-black ' | 'slider-logo-white ';
+    caseStudyHref?: string;
 }[] = [
+        {
+            label: 'Venice.ai',
+            location: 'USA',
+            description: 'We use RxDB as one shared data layer for our web and mobile apps. There is one schema, the same logic and the same database on both platforms. We even stream AI responses straight into RxDB and render them with live queries, and it is fast enough.',
+            href: 'https://venice.ai/',
+            target: '_blank',
+            logo: '/files/companies/venice.svg',
+            logoStyle: 'slider-logo-black ',
+            caseStudyHref: '/articles/case-studies/venice-ai.html',
+        },
         {
             label: 'Readwise',
             location: 'USA',
@@ -86,7 +98,7 @@ export const REVIEW_ITEMS: {
         this kind of apps.`,
             href: 'https://atroo.de/',
             target: '_blank',
-            logo: '/files/companies/atroo.png',
+            logo: '/files/companies/atroo.svg',
             logoStyle: 'slider-logo-black ',
         },
         {
@@ -111,9 +123,44 @@ export const REVIEW_ITEMS: {
 
 export function ReviewsBlock() {
 
+    // These are real third-party testimonials from named companies, so they are
+    // modelled as schema.org Review entries on the RxDB SoftwareApplication.
+    // Each of the companies rated RxDB with 5 out of 5.
+    const reviewsJsonLd = {
+        '@context': 'https://schema.org',
+        '@type': 'SoftwareApplication',
+        name: 'RxDB',
+        applicationCategory: 'DeveloperApplication',
+        operatingSystem: 'Browser, Node.js, Electron, React Native, Capacitor, Deno, Bun',
+        url: 'https://rxdb.info/',
+        aggregateRating: {
+            '@type': 'AggregateRating',
+            ratingValue: 5,
+            bestRating: 5,
+            worstRating: 1,
+            reviewCount: REVIEW_ITEMS.length,
+        },
+        review: REVIEW_ITEMS.map(item => ({
+            '@type': 'Review',
+            reviewRating: {
+                '@type': 'Rating',
+                ratingValue: 5,
+                bestRating: 5,
+                worstRating: 1,
+            },
+            reviewBody: item.description.replace(/\s+/g, ' ').trim(),
+            author: {
+                '@type': 'Organization',
+                name: item.label,
+                url: item.href,
+            },
+        })),
+    };
+
     return (
         <>
-            <Slider items={
+            <JsonLd data={reviewsJsonLd} />
+            <Slider className="rxui-reviews-block" items={
                 REVIEW_ITEMS.map((item) => (
                     <div className="slider-content" key={item.label}>
                         <IconQuoteStart />
@@ -123,7 +170,10 @@ export function ReviewsBlock() {
                             fontWeight: 500,
                             lineHeight: '21px',
                             marginBottom: 0
-                        }}>{item.description}</p>
+                        }}>
+                            {item.description}
+                            {item.caseStudyHref ? <> <a href={item.caseStudyHref} target="_blank" rel="noopener">Read more</a></> : <></>}
+                        </p>
                         <IconQuoteEnd />
                         <div className="slider-profile">
                             {item.logo ? <img

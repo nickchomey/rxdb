@@ -4,7 +4,11 @@
  */
 import {
     ensureNotFalsy,
-    flatClone
+    errorToPlainJson,
+    flatClone,
+    PROMISE_RESOLVE_VOID,
+    randomToken,
+    toArray
 } from '../../plugins/utils/index.ts';
 
 import {
@@ -28,6 +32,7 @@ import {
     RxReplicationState,
     startReplicationOnLeaderShip
 } from '../replication/index.ts';
+import { openStreamWhileStarted } from '../replication/replication-helper.ts';
 import {
     addRxPlugin,
     SyncOptionsGraphQL,
@@ -39,6 +44,7 @@ import {
     getGraphQLWebSocket
 } from './graphql-websocket.ts';
 import { Subject } from 'rxjs';
+import { newRxError } from '../../rx-error.ts';
 
 
 export class RxGraphQLReplicationState<RxDocType, CheckpointType> extends RxReplicationState<RxDocType, CheckpointType> {
@@ -119,10 +125,10 @@ export function replicateGraphQL<RxDocType, CheckpointType>(
 
     let replicationPrimitivesPull: ReplicationPullOptions<RxDocType, CheckpointType> | undefined;
     if (pull) {
-        const pullBatchSize = pull.batchSize ? pull.batchSize : 20;
         replicationPrimitivesPull = {
             async handler(
-                lastPulledCheckpoint: CheckpointType | undefined
+                lastPulledCheckpoint: CheckpointType | undefined,
+                pullBatchSize: number
             ) {
                 const pullGraphQL = await pull.queryBuilder(lastPulledCheckpoint, pullBatchSize);
                 const result = await graphqlReplicationState.graphQLRequest(pullGraphQL);
@@ -196,50 +202,89 @@ export function replicateGraphQL<RxDocType, CheckpointType>(
         pull.streamQueryBuilder &&
         live;
 
-    const startBefore = graphqlReplicationState.start.bind(graphqlReplicationState);
-    graphqlReplicationState.start = () => {
-        if (mustUseSocket) {
-            const httpHeaders = pull.includeWsHeaders ? mutateableClientState.headers : undefined;
-            const wsClient = getGraphQLWebSocket(ensureNotFalsy(url.ws), httpHeaders, pull.wsOptions);
+    if (mustUseSocket) {
+        const wsUrl = ensureNotFalsy(url.ws);
+        const wsSocketKey = pull.includeWsHeaders || pull.wsOptions ? wsUrl + '|' + randomToken(10) : wsUrl;
+        openStreamWhileStarted(graphqlReplicationState, () => {
+            const httpHeaders = pull.includeWsHeaders ? () => mutateableClientState.headers : undefined;
+            const wsClient = getGraphQLWebSocket(wsUrl, httpHeaders, pull.wsOptions, wsSocketKey);
 
-            wsClient.on('connected', () => {
+            const streamQueryBuilder = ensureNotFalsy(pull.streamQueryBuilder);
+            const query: any = streamQueryBuilder(mutateableClientState.headers);
+
+            let closed = false;
+            let processStreamResponses: Promise<void> = PROMISE_RESOLVE_VOID;
+            const removeConnectedListener = wsClient.on('connected', () => {
+                /**
+                 * graphql-ws sends the same query object again when it subscribes on a new connection.
+                 * Updating that object ensures that the stream query
+                 * is built from the headers that are set at that time.
+                 */
+                Object.assign(query, streamQueryBuilder(mutateableClientState.headers));
                 pullStream$.next('RESYNC');
             });
 
-            const query: any = ensureNotFalsy(pull.streamQueryBuilder)(mutateableClientState.headers);
-
-            wsClient.subscribe(
+            const unsubscribe = wsClient.subscribe(
                 query,
                 {
-                    next: async (streamResponse: any) => {
-                        const firstField = Object.keys(streamResponse.data)[0];
-                        let data = streamResponse.data[firstField];
-                        if (pull.responseModifier) {
-                            data = await pull.responseModifier(
-                                data,
-                                'stream'
-                            );
-                        }
-                        pullStream$.next(data);
+                    next: (streamResponse: any) => {
+                        processStreamResponses = processStreamResponses.then(async () => {
+                            try {
+                                if (streamResponse.errors) {
+                                    throw streamResponse.errors;
+                                }
+                                const firstField = Object.keys(streamResponse.data)[0];
+                                let data = streamResponse.data[firstField];
+                                if (pull.responseModifier) {
+                                    data = await pull.responseModifier(
+                                        data,
+                                        'stream'
+                                    );
+                                }
+                                pullStream$.next(data);
+                            } catch (err: any | Error | Error[]) {
+                                graphqlReplicationState.subjects.error.next(
+                                    newRxError('RC_STREAM', {
+                                        errors: toArray(err).map(er => errorToPlainJson(er)),
+                                        direction: 'pull'
+                                    })
+                                );
+                                /**
+                                 * The documents of the failed event
+                                 * are fetched by the checkpoint iteration instead.
+                                 */
+                                pullStream$.next('RESYNC');
+                            }
+                        });
                     },
                     error: (error: any) => {
-                        pullStream$.error(error);
+                        processStreamResponses = processStreamResponses.then(() => {
+                            if (!closed) {
+                                pullStream$.error(error);
+                            }
+                        });
                     },
                     complete: () => {
-                        pullStream$.complete();
+                        processStreamResponses = processStreamResponses.then(() => {
+                            if (!closed) {
+                                pullStream$.complete();
+                            }
+                        });
                     }
                 });
-        }
-        return startBefore();
-    };
+            return () => {
+                closed = true;
+                removeConnectedListener();
+                unsubscribe();
+                removeGraphQLWebSocketRef(wsSocketKey);
+            };
+        });
+    }
 
     const cancelBefore = graphqlReplicationState.cancel.bind(graphqlReplicationState);
     graphqlReplicationState.cancel = () => {
         if (!graphqlReplicationState.isStopped()) {
             pullStream$.complete();
-            if (mustUseSocket) {
-                removeGraphQLWebSocketRef(ensureNotFalsy(url.ws));
-            }
         }
         return cancelBefore();
     };

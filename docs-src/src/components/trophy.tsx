@@ -1,13 +1,6 @@
 import { triggerTrackingEvent } from './trigger-event';
 
-export const SOCIAL_PROOF_VALUES = {
-    // @link https://www.star-history.com/#pubkey/rxdb&Date
-    github: 22869,
-    // @link https://x.com/rxdbjs
-    twitter: 3039,
-    // @link https://discord.gg/krNZtjZtpu
-    discord: 1321
-} as const;
+export { SOCIAL_PROOF_VALUES } from './social-proof-values';
 
 
 type TrophyProps = {
@@ -45,6 +38,7 @@ export function Trophy({
             }
             target="_blank"
             rel="noopener noreferrer"
+            className="rxui-trophy"
             style={{ order }}
         >
             <div
@@ -86,15 +80,23 @@ export function PartnerTrophy(props: {
     title: string;
     imgUrl: string;
     order?: number;
+    /**
+     * Used for the css class and the tracking event.
+     * Defaults to the lowercased title.
+     */
+    slug?: string;
+    subTitle?: string;
 }) {
+    const slug = props.slug ? props.slug : props.title.toLowerCase();
     return <a
         href={props.href}
-        onClick={() => triggerTrackingEvent(props.title.toLowerCase() + '_trophy_click', 0.20)}
+        onClick={() => triggerTrackingEvent(slug + '_trophy_click', 0.20)}
         target="_blank"
         rel="noopener noreferrer"
+        className="rxui-partner-trophy"
         style={{ order: props.order }}
     >
-        <div className={'trophy ' + props.title.toLowerCase()} style={{
+        <div className={'trophy ' + slug} style={{
             width: 'auto'
         }}>
             <img
@@ -104,7 +106,7 @@ export function PartnerTrophy(props: {
                 alt={'RxDB ' + props.title}
             />
             <div style={{ flex: 1 }}>
-                <div className="subtitle">Official Partner</div>
+                <div className="subtitle">{props.subTitle ? props.subTitle : 'Official Partner'}</div>
                 <div className="title">{props.title}</div>
             </div>
         </div>

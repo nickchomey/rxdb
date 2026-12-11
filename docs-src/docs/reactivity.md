@@ -7,6 +7,8 @@ image: /headers/reactivity.jpg
 
 import {Tabs} from '@site/src/components/tabs';
 import {Steps} from '@site/src/components/steps';
+import {DocsAnimation} from '@site/src/components/docs-animation';
+import {ReactiveStream} from '@site/src/components/animations/reactive-stream';
 
 # Signals & Co. - Custom reactivity adapters instead of RxJS Observables
 
@@ -17,6 +19,10 @@ However there are many reasons to use other reactivity libraries that use a diff
 RxDB allows you to pass a custom reactivity factory on [RxDatabase](./rx-database.md) creation so that you can easily access values wrapped with your custom datatype in a convenient way.
 
 
+<DocsAnimation subtitle="Observable query results streaming to the UI">
+<ReactiveStream />
+</DocsAnimation>
+
 ## Adding a reactivity factory
 
 
@@ -24,7 +30,7 @@ RxDB allows you to pass a custom reactivity factory on [RxDatabase](./rx-databas
 
 ### Angular
 
-In angular we use [Angular Signals](https://angular.dev/guide/signals) as custom reactivity objects.
+In angular we use [Angular Signals](https://angular.dev/guide/signals) as custom reactivity objects. The full setup with a database service is described in the guide on [using RxDB with Angular](./angular.md).
 
 <Steps>
 
@@ -32,7 +38,7 @@ In angular we use [Angular Signals](https://angular.dev/guide/signals) as custom
 
 ```ts
 import { createReactivityFactory } from 'rxdb/plugins/reactivity-angular';
-import { Injectable, inject } from '@angular/core';
+import { Injector, inject } from '@angular/core';
 ```
 
 #### Set the reactivity factory
@@ -64,7 +70,7 @@ import { DbService } from '../db.service';
       <ul>
         <li
           *ngFor="let t of todosSignal();"
-        >{{ t.title }}</li>
+        >{{ t.name }}</li>
       </ul>
   `,
 })
@@ -131,11 +137,14 @@ export function TodosList() {
   // RxQuery -> Preact Signal
   const todosSignal = db.todos.find().$$;
 
+  // the value is undefined until the query has emitted its first result
+  const todos = todosSignal.value || [];
+
   return (
     <ul>
-      {todosSignal.value.map((doc: any) => (
+      {todos.map((doc: any) => (
         <li key={doc.primary}>
-            {doc.title}
+            {doc.name}
         </li>
       ))}
     </ul>
@@ -148,7 +157,7 @@ export function TodosList() {
 
 ### Vue
 
-For Vue, we use the [Vue Shallow Refs](https://vuejs.org/api/reactivity-advanced) for custom reactivity.
+For Vue, we use the [Vue Shallow Refs](https://vuejs.org/api/reactivity-advanced) for custom reactivity. The full setup with a database plugin is described in the guide on [using RxDB with Vue](./vue.md).
 
 <Steps>
 
@@ -184,7 +193,7 @@ const todosSignal = db.todos.find().$$;
 <template>
   <ul>
     <li v-for="t in todosSignal" :key="t.primary">
-      <label>{{ t.title }}</label>
+      <label>{{ t.name }}</label>
     </li>
   </ul>
 </template>
@@ -197,7 +206,7 @@ const todosSignal = db.todos.find().$$;
 
 ## Accessing custom reactivity objects
 
-All observable data in RxDB is marked by the single dollar sign `$` like [RxCollection](./rx-collection.md).$ for events or `RxDocument.myField$` to get the observable for a document field. To make custom reactivity objects distinguable, they are marked with double-dollar signs `$$` instead. Here are some example on how to get custom reactivity objects from RxDB specific instances:
+All observable data in RxDB is marked by the single dollar sign `$` like [RxCollection](./rx-collection.md).$ for events or `RxDocument.myField$` to get the observable for a document field. To make custom reactivity objects distinguishable, they are marked with double-dollar signs `$$` instead. Here are some example on how to get custom reactivity objects from RxDB specific instances:
 
 ```ts
 // RxDocument

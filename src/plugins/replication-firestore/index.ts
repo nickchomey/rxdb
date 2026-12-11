@@ -3,6 +3,7 @@ import {
     ensureNotFalsy,
     errorToPlainJson,
     flatClone,
+    hasOwnProperty,
     lastOfArray,
     toArray
 } from '../../plugins/utils/index.ts';
@@ -19,6 +20,7 @@ import {
     runTransaction,
     writeBatch,
     serverTimestamp,
+    deleteField,
     QueryDocumentSnapshot,
     waitForPendingWrites,
     documentId,
@@ -38,6 +40,7 @@ import {
     RxReplicationState,
     startReplicationOnLeaderShip
 } from '../replication/index.ts';
+import { openStreamWhileStarted } from '../replication/replication-helper.ts';
 import {
     addRxPlugin,
     ById,
@@ -57,8 +60,7 @@ import {
     getContentByIds,
     isoStringToServerTimestamp,
     serverTimestampToIsoString,
-    stripPrimaryKey,
-    stripServerTimestampField
+    stripPrimaryKey
 } from './firestore-helper.ts';
 
 export * from './firestore-helper.ts';
@@ -100,6 +102,7 @@ export function replicateFirestore<RxDocType>(
     const serverTimestampField = typeof options.serverTimestampField === 'undefined' ? 'serverTimestamp' : options.serverTimestampField;
     options.serverTimestampField = serverTimestampField;
     const primaryPath = collection.schema.primaryPath;
+    const schemaHasIdField = hasOwnProperty(collection.schema.jsonSchema.properties, 'id');
 
     /**
      * The serverTimestampField MUST NOT be part of the collections RxJsonSchema.
@@ -202,7 +205,8 @@ export function replicateFirestore<RxDocType>(
                     .map(row => firestoreRowToDocData(
                         serverTimestampField,
                         primaryPath,
-                        row
+                        row,
+                        schemaHasIdField
                     ));
                 const newCheckpoint: FirestoreCheckpointType = {
                     id: lastDoc.id,
@@ -232,7 +236,7 @@ export function replicateFirestore<RxDocType>(
                     rows = await asyncFilter(rows, (row) => pushFilter(row.newDocumentState));
                 }
 
-                const writeRowsById: ById<RxReplicationWriteToMasterRow<RxDocType>> = {};
+                const writeRowsById: ById<RxReplicationWriteToMasterRow<RxDocType>> = Object.create(null);
                 const docIds: string[] = rows.map(row => {
                     const docId = (row.newDocumentState as any)[primaryPath];
                     writeRowsById[docId] = row;
@@ -278,12 +282,9 @@ export function replicateFirestore<RxDocType>(
 
                     const docsInDbResult = await getContentByIds<RxDocType>(docIds, getQuery);
 
-                    const docsInDbById: ById<RxDocType> = {};
+                    const docsInDbById: ById<RxDocType> = Object.create(null);
                     docsInDbResult.forEach(row => {
-                        const docDataInDb = stripServerTimestampField(serverTimestampField, row.data());
-                        const docId = row.id;
-                        (docDataInDb as any)[primaryPath] = docId;
-                        docsInDbById[docId] = docDataInDb;
+                        docsInDbById[row.id] = firestoreRowToDocData(serverTimestampField, primaryPath, row, schemaHasIdField);
                     });
 
                     /**
@@ -315,7 +316,13 @@ export function replicateFirestore<RxDocType>(
                                     batch.set(docRef, stripPrimaryKey(primaryPath, writeDocData));
                                 } else {
                                     // update
-                                    batch.update(docRef, stripPrimaryKey(primaryPath, writeDocData));
+                                    const updateData = stripPrimaryKey(primaryPath, writeDocData);
+                                    Object.keys(ensureNotFalsy(writeRow.assumedMasterState)).forEach(key => {
+                                        if (!hasOwnProperty(writeDocData, key)) {
+                                            updateData[key] = deleteField();
+                                        }
+                                    });
+                                    batch.update(docRef, updateData);
                                 }
                             }
                         })
@@ -349,9 +356,7 @@ export function replicateFirestore<RxDocType>(
      * Use long polling to get live changes for the pull.stream$
      */
     if (options.live && options.pull) {
-        const startBefore = replicationState.start.bind(replicationState);
-        const cancelBefore = replicationState.cancel.bind(replicationState);
-        replicationState.start = () => {
+        openStreamWhileStarted(replicationState, () => {
             const lastChangeQuery = query(
                 pullQuery,
                 orderBy(serverTimestampField, 'desc'),
@@ -373,12 +378,8 @@ export function replicateFirestore<RxDocType>(
                     );
                 }
             );
-            replicationState.cancel = () => {
-                unsubscribe();
-                return cancelBefore();
-            };
-            return startBefore();
-        };
+            return unsubscribe;
+        });
     }
 
     startReplicationOnLeaderShip(options.waitForLeadership, replicationState);

@@ -123,6 +123,10 @@ export interface RxPlugin {
             collection: RxCollection;
             state: RxState<unknown, unknown>;
         }>;
+        preAddRxCollections?: RxPluginHooks<{
+            database: RxDatabase;
+            collectionCreators: { [collectionName: string]: RxCollectionCreator<any>; };
+        }>;
         preCreateRxCollection?: RxPluginHooks<RxCollectionCreator<any> & {
             name: string;
             database: RxDatabase;
@@ -148,6 +152,7 @@ export interface RxPlugin {
         preStorageWrite?: RxPluginHooks<{
             storageInstance: RxStorageInstance<any, any, any, any>;
             rows: BulkWriteRow<any>[];
+            context: string;
         }>;
         preMigrateDocument?: RxPluginHooks<any>;
         postMigrateDocument?: RxPluginHooks<any>;

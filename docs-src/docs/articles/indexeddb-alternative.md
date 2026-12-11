@@ -5,12 +5,15 @@ description: Looking for an IndexedDB alternative? Discover why RxDB offers supe
 image: /headers/indexeddb-alternative.jpg
 ---
 
+import {Faq, FaqItem} from '@site/src/components/faq';
+import {ComparisonTable} from '@site/src/components/comparison-table';
+
 # IndexedDB Alternatives
 
 IndexedDB is the standard [browser storage](../articles/browser-storage.md) API for storing significant amounts of structured data, including files/blobs. It is available in every modern browser.
 However, using the native IndexedDB API is **verbose**, **low-level**, and lacks many features modern applications need.
 
-If you are looking for an **IndexedDB alternative**, you likely want a library that abstracts the complexity away and provides features like **Reactivity**, **Schema Validation**, and **Sync**.
+If you are looking for an **IndexedDB alternative**, you likely want a library that abstracts the complexity away and provides features like **Reactivity**, **[Schema Validation](../schema-validation.md)**, and **Sync**.
 
 RxDB is the ultimate alternative because it gives you the speed of a [local database](../articles/local-database.md) with the ease of use of a modern [JSON-document store](../rx-collection.md).
 
@@ -23,7 +26,7 @@ Because of that, relying on raw IndexedDB (or thin wrappers) often leads to sign
 2.  **Missing Observability**: Standard IndexedDB provides no way to listen to data changes. You have to build your own event bus to update the UI when data changes.
 3.  **Complex Transaction Management**: You must explicitly create transactions for every read or write, which is repetitive and error-prone.
 4.  **No Schema Enforcement**: IndexedDB is schema-less. You can store anything, which sounds good until your app crashes because of inconsistent data structures.
-5.  **Limited Querying**: You can only query by simple key ranges. Complex queries (like "find users older than 18 and sort by name") require manually iterating over cursors, which is slow and code-heavy. See [Slow IndexedDB](../slow-indexeddb.md).
+5.  **Limited Querying**: You can only query by simple key ranges. Complex queries (like "find users older than 18 and sort by name") require [manually iterating over cursors](./indexeddb/indexeddb-query.md), which is slow and code-heavy. See [Slow IndexedDB](../slow-indexeddb.md).
 
 RxDB solves all of these problems while maintaining the benefits of a local database.
 
@@ -66,7 +69,7 @@ const user = await db.users.findOne('user1').exec();
 
 ### 2. Reactivity (The "Rx" in RxDB)
 
-Modern UIs ([React](../articles/react-database.md), [Vue](../articles/vue-database.md), [Angular](../articles/angular-database.md), Svelte) need to be reactive. When data changes, the view should update.
+Modern UIs ([React](../articles/react-database.md), [Vue](../articles/vue-database.md), [Angular](../articles/angular-database.md), [Svelte](../svelte.md)) need to be reactive. When data changes, the view should update.
 RxDB is built on **[RxJS](https://rxjs.dev/)**. Every query, document, or field can be observed.
 
 ```js
@@ -98,7 +101,7 @@ const results = await db.users.find({
 ### 4. Synchronization
 
 Raw IndexedDB is purely local. Usage in real-world apps usually requires syncing data with a backend.
-Building a robust sync protocol (handling [offline](../offline-first.md) changes, conflict resolution, delta updates) is one of the hardest problems in software engineering.
+Building a robust sync protocol (handling [offline](../offline-first.md) changes, [conflict resolution](../transactions-conflicts-revisions.md), delta updates) is one of the hardest problems in software engineering.
 
 RxDB solves this out of the box. It has a robust [replication protocol](../replication.md) that supports:
 -   **[Real-time sync](../articles/realtime-database.md)**: Changes are pushed/pulled immediately.
@@ -129,7 +132,7 @@ console.log(user.age.toFixed(2));
 
 ### 7. Encryption & Compression
 
-Storing sensitive data? RxDB has [Encryption](../encryption.md) built-in. You provide a password, and the data is stored encrypted at rest.
+Storing sensitive data? Raw IndexedDB writes everything to disk in plain text, so RxDB adds [IndexedDB encryption](./indexeddb/indexeddb-encryption.md) with a built-in [encryption plugin](../encryption.md). You provide a password, and the flagged fields are stored encrypted at rest.
 Storing lots of data? The [Key-Compression](../key-compression.md) plugin shrinks your JSON keys to minimize storage usage, often reducing database size by 40%+.
 
 ## Other Alternatives
@@ -156,9 +159,16 @@ OPFS is a new high-performance file system API for the web.
 - **Why it fails**: It is a file system, not a database. It has no indexing, no querying, and no document structure. It is extremely low-level.
 - **Note**: RxDB *uses* OPFS in its [OPFS RxStorage](../rx-storage-opfs.md) to give you the performance of OPFS with the features of a real database.
 
+<MigrationAgentPrompt
+    from="IndexedDB"
+    task="Replace the direct IndexedDB calls in this project with RxDB. Then show me the difference in code size, query speed and reactive queries"
+/>
+
 ## Comparison
 
-| Feature | Raw IndexedDB | <img src="../files/logo/logo.svg" alt="RxDB" width="20" /> **RxDB** |
+<ComparisonTable>
+
+| Feature | <img src="../files/icons/indexeddb.svg" alt="IndexedDB" width="20" /> Raw IndexedDB | <img src="../files/logo/logo.svg" alt="RxDB" width="20" /> **RxDB** |
 | :--- | :--- | :--- |
 | **Api Style** | Event-based / Callback | Promise / Observable |
 | **Reactivity** | ❌ None | ✅ [Observables](../rx-query.md) / [Signals](../reactivity.md) |
@@ -168,8 +178,10 @@ OPFS is a new high-performance file system API for the web.
 | **Schema** | ❌ None | ✅ [JSON Schema](../rx-schema.md) |
 | **Migrations** | ⚠️ Manual | ✅ [Declarative](../migration-schema.md) |
 | **Multi-Tab Sync**| ❌ Manual | ✅ Automatic |
-| **Encryption** | ❌ None | ✅ [Built-in](../encryption.md) |
+| **Encryption** | ❌ None | ✅ [Built-in](./indexeddb/indexeddb-encryption.md) |
 | **TypeScript** | ⚠️ Partial | ✅ Full Support |
+
+</ComparisonTable>
 
 ## Conclusion
 
@@ -177,3 +189,28 @@ If you are building a toy project, `localStorage` or a simple wrappers like `idb
 But if you are building a **production application** that needs to be fast, reliable, and maintainable, relying on raw IndexedDB is a premature optimization that costs you development time.
 
 **RxDB** is the "Battery Included" alternative that handles the hard parts of local data (sync, reactivity, queries) so you can focus on building your product. For further reading, check out [Why Local-First Software Is the Future](../articles/local-first-future.md) or [RxDB as a Database for Browsers](../articles/browser-database.md).
+
+## FAQ
+
+<Faq>
+<FaqItem question="What are the alternatives to IndexedDB?">
+
+In the browser there are three kinds of alternatives. Other storage APIs: localStorage for small key-value data and the Origin Private File System (OPFS) for files. Wrappers that keep IndexedDB but replace its API: Dexie.js, idb, and localForage. Databases that add queries, reactivity, and sync: RxDB, PouchDB, and SQLite compiled to WebAssembly. The [comparison table](#comparison) shows the differences.
+
+</FaqItem>
+<FaqItem question="Is IndexedDB available in all browsers?">
+
+Yes. All current versions of Chrome, Firefox, Safari, and Edge support IndexedDB, also inside Web Workers and Service Workers. Private browsing modes can limit the storage size or clear the data when the window is closed.
+
+</FaqItem>
+<FaqItem question="Is OPFS faster than IndexedDB?">
+
+For many workloads, yes. OPFS gives a Web Worker synchronous access to a file, without the transaction handling of IndexedDB. The [storage comparison](./localstorage-indexeddb-cookies-opfs-sqlite-wasm.md) contains measurements, and the RxDB [OPFS RxStorage](../rx-storage-opfs.md) uses this API.
+
+</FaqItem>
+<FaqItem question="Should I use IndexedDB directly?">
+
+For a few records it works. The API is based on callbacks and transactions, it has no query language, and it does not notify you when data changes. A wrapper or a database on top of IndexedDB removes most of that code. RxDB uses IndexedDB as one of its [storages](../rx-storage.md) and adds a schema, queries, and replication.
+
+</FaqItem>
+</Faq>

@@ -1,16 +1,19 @@
 import assert from 'assert';
 import AsyncTestUtil, { wait } from 'async-test-util';
-import { Observable } from 'rxjs';
+import { Observable, firstValueFrom } from 'rxjs';
 
-import config, { describeParallel } from './config.ts';
+import config from './config.ts';
 import {
     schemaObjects,
     schemas,
     humansCollection,
     isFastMode,
     isNode,
-    HumanDocumentType
+    HumanDocumentType,
+    enableKeyCompression
 } from '../../plugins/test-utils/index.mjs';
+import { wrappedKeyCompressionStorage } from '../../plugins/key-compression/index.mjs';
+import { wrappedValidateAjvStorage } from '../../plugins/validate-ajv/index.mjs';
 
 import {
     createRxDatabase,
@@ -25,7 +28,8 @@ import {
     defaultHashSha256,
     RxJsonSchema,
     BulkWriteRow,
-    getWrittenDocumentsFromBulkWriteResponse
+    getWrittenDocumentsFromBulkWriteResponse,
+    getHeightOfRevision
 } from '../../plugins/core/index.mjs';
 
 
@@ -40,8 +44,8 @@ addRxPlugin(RxDBUpdatePlugin);
 
 
 describe('rx-document.test.js', () => {
-    describeParallel('statics', () => { });
-    describeParallel('prototype-merge', () => {
+    describe('statics', () => { });
+    describe('prototype-merge', () => {
         describe('RxSchema.getDocumentPrototype()', () => {
             it('should get an object with all main-fields', () => {
                 const schema = createRxSchema(schemas.human, defaultHashSha256);
@@ -130,7 +134,7 @@ describe('rx-document.test.js', () => {
         });
 
     });
-    describeParallel('.get()', () => {
+    describe('.get()', () => {
         it('get a value', async () => {
             const c = await humansCollection.create(1);
             const doc: any = await c.findOne().exec(true);
@@ -147,6 +151,187 @@ describe('rx-document.test.js', () => {
             assert.strictEqual(typeof value2, 'number');
             c.database.close();
         });
+        it('nested property access must not mix up a key with a dot and the nested path of the same name', async () => {
+            const db = await createRxDatabase({
+                name: randomToken(10),
+                storage: config.storage.getStorage()
+            });
+            const collections = await db.addCollections({
+                docs: {
+                    schema: {
+                        version: 0,
+                        primaryKey: 'id',
+                        type: 'object',
+                        properties: {
+                            id: {
+                                type: 'string',
+                                maxLength: 100
+                            },
+                            meta: {
+                                type: 'object'
+                            }
+                        }
+                    }
+                }
+            });
+            const doc: any = await collections.docs.insert({
+                id: 'foobar',
+                meta: {
+                    'a.b': { x: 1 },
+                    a: { b: { x: 2 } }
+                }
+            });
+            const viaKeyWithDot = doc.meta['a.b'].x;
+            assert.ok(typeof viaKeyWithDot === 'number');
+            assert.strictEqual(doc.meta.a.b.x, 2);
+            assert.strictEqual(doc.get('meta.a.b').x, 2);
+            await db.close();
+        });
+        it('nested property access must return the object value of a key that contains path syntax characters', async () => {
+            type NestedValue = {
+                x: number;
+                inner?: { y: number; };
+            };
+            type DocType = {
+                id: string;
+                meta: Record<string, NestedValue>;
+            };
+            const db = await createRxDatabase<{ docs: RxCollection<DocType>; }>({
+                name: randomToken(10),
+                storage: config.storage.getStorage()
+            });
+            const collections = await db.addCollections({
+                docs: {
+                    schema: {
+                        version: 0,
+                        primaryKey: 'id',
+                        type: 'object',
+                        properties: {
+                            id: {
+                                type: 'string',
+                                maxLength: 100
+                            },
+                            meta: {
+                                type: 'object'
+                            }
+                        }
+                    }
+                }
+            });
+            const doc = await collections.docs.insert({
+                id: 'foobar',
+                meta: {
+                    'a.b': { x: 1, inner: { y: 11 } },
+                    'c[0]': { x: 3 },
+                    'd\\e.': { x: 4 },
+                    a: { x: 5, inner: { y: 55 } },
+                    plain: { x: 2 }
+                }
+            });
+            const expected = doc.toJSON().meta;
+
+            assert.deepStrictEqual(doc.meta['a.b'], expected['a.b']);
+            assert.strictEqual(doc.meta['a.b'].x, 1);
+            assert.deepStrictEqual(doc.meta['a.b'].inner, { y: 11 });
+            assert.deepStrictEqual(doc.get('meta')['a.b'], expected['a.b']);
+            assert.deepStrictEqual(doc.meta['c[0]'], { x: 3 });
+            assert.deepStrictEqual(doc.meta['d\\e.'], { x: 4 });
+
+            assert.deepStrictEqual(doc.meta.plain, { x: 2 });
+            assert.deepStrictEqual(doc.meta.a.inner, { y: 55 });
+            assert.deepStrictEqual(doc.get('meta.a.inner'), { y: 55 });
+            assert.strictEqual(doc.get('meta.a.x'), 5);
+            await db.close();
+        });
+        it('nested observables and missing keys must use the key that contains path syntax characters', async () => {
+            type DocType = {
+                id: string;
+                meta: Record<string, any>;
+            };
+            const db = await createRxDatabase<{ docs: RxCollection<DocType>; }>({
+                name: randomToken(10),
+                storage: config.storage.getStorage()
+            });
+            const collections = await db.addCollections({
+                docs: {
+                    schema: {
+                        version: 0,
+                        primaryKey: 'id',
+                        type: 'object',
+                        properties: {
+                            id: {
+                                type: 'string',
+                                maxLength: 100
+                            },
+                            meta: {
+                                type: 'object'
+                            }
+                        }
+                    }
+                }
+            });
+            const doc = await collections.docs.insert({
+                id: 'foobar',
+                meta: {
+                    'a.b': 'dotted',
+                    a: { b: 'nested' },
+                    'x.y': { z: 1 }
+                }
+            });
+            assert.strictEqual(await firstValueFrom(doc.meta['a.b$']), 'dotted');
+            assert.deepStrictEqual(await firstValueFrom(doc.meta['x.y$']), { z: 1 });
+
+            const other = await collections.docs.insert({
+                id: 'other',
+                meta: {
+                    a: { b: 'nested' }
+                }
+            });
+            assert.strictEqual(other.meta['a.b'], undefined);
+            assert.strictEqual(other.meta.a.b, 'nested');
+            await db.close();
+        });
+        it('nested property access must return the value of an empty key and not its parent object', async () => {
+            type DocType = {
+                id: string;
+                meta: Record<string, any>;
+            };
+            const db = await createRxDatabase<{ docs: RxCollection<DocType>; }>({
+                name: randomToken(10),
+                storage: config.storage.getStorage()
+            });
+            const collections = await db.addCollections({
+                docs: {
+                    schema: {
+                        version: 0,
+                        primaryKey: 'id',
+                        type: 'object',
+                        properties: {
+                            id: {
+                                type: 'string',
+                                maxLength: 100
+                            },
+                            meta: {
+                                type: 'object'
+                            }
+                        }
+                    }
+                }
+            });
+            const doc = await collections.docs.insert({
+                id: 'foobar',
+                meta: {
+                    '': { x: 1, '': { y: 2 } },
+                    other: 'value'
+                }
+            });
+            assert.deepStrictEqual(doc.meta[''], { x: 1, '': { y: 2 } });
+            assert.strictEqual(doc.meta[''].x, 1);
+            assert.deepStrictEqual(doc.meta[''][''], { y: 2 });
+            assert.deepStrictEqual(JSON.parse(JSON.stringify(doc.meta)), doc.toJSON().meta);
+            assert.deepStrictEqual(await firstValueFrom(doc.meta['$']), { x: 1, '': { y: 2 } });
+            await db.close();
+        });
         it('get undefined on undefined value', async () => {
             const c = await humansCollection.createNested(5);
             const doc = await c.findOne().exec(true);
@@ -155,7 +340,7 @@ describe('rx-document.test.js', () => {
             c.database.close();
         });
     });
-    describeParallel('.remove()', () => {
+    describe('.remove()', () => {
         describe('positive', () => {
             it('delete 1 document', async () => {
                 const c = await humansCollection.create(5);
@@ -302,7 +487,7 @@ describe('rx-document.test.js', () => {
             });
         });
     });
-    describeParallel('.update()', () => {
+    describe('.update()', () => {
         describe('positive', () => {
             it('$set a value with a mongo like query', async () => {
                 const c = await humansCollection.createPrimary(1);
@@ -366,6 +551,177 @@ describe('rx-document.test.js', () => {
 
                 c.database.close();
             });
+            it('should not keep references to the objects of the update query', async () => {
+                type DocType = {
+                    id: string;
+                    nested: {
+                        a: number;
+                    };
+                    list: {
+                        a: number;
+                    }[];
+                };
+                const schema: RxJsonSchema<DocType> = {
+                    version: 0,
+                    primaryKey: 'id',
+                    type: 'object',
+                    properties: {
+                        id: {
+                            type: 'string',
+                            maxLength: 100
+                        },
+                        nested: {
+                            type: 'object',
+                            properties: {
+                                a: {
+                                    type: 'number'
+                                }
+                            }
+                        },
+                        list: {
+                            type: 'array',
+                            items: {
+                                type: 'object',
+                                properties: {
+                                    a: {
+                                        type: 'number'
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    required: ['id', 'nested', 'list']
+                };
+                const dbName = randomToken(10);
+                const storage = config.storage.getStorage();
+                const createDb = async () => {
+                    const created = await createRxDatabase<{ docs: RxCollection<DocType>; }>({
+                        name: dbName,
+                        storage
+                    });
+                    await created.addCollections({
+                        docs: {
+                            schema
+                        }
+                    });
+                    return created;
+                };
+                const db = await createDb();
+                const doc = await db.docs.insert({
+                    id: 'foobar',
+                    nested: {
+                        a: 1
+                    },
+                    list: []
+                });
+
+                const sharedSet = { a: 2 };
+                const sharedPush = { a: 3 };
+                const sharedEach = { a: 4 };
+                const updatedDoc = await doc.update({
+                    $set: {
+                        nested: sharedSet
+                    },
+                    $push: {
+                        list: sharedPush
+                    }
+                });
+                await updatedDoc.incrementalUpdate({
+                    $push: {
+                        list: {
+                            $each: [sharedEach]
+                        }
+                    }
+                });
+
+                // mutating the own objects must neither throw nor change the document
+                sharedSet.a = 666;
+                sharedPush.a = 666;
+                sharedEach.a = 666;
+
+                const expectedList = [{ a: 3 }, { a: 4 }];
+                const latest = doc.getLatest();
+                assert.strictEqual(latest.nested.a, 2);
+                assert.deepStrictEqual(latest.toJSON().list, expectedList);
+
+                const queried = await db.docs.findOne('foobar').exec(true);
+                assert.strictEqual(queried.nested.a, 2);
+                assert.deepStrictEqual(queried.toJSON().list, expectedList);
+
+                await db.close();
+                const db2 = await createDb();
+                const reopened = await db2.docs.findOne('foobar').exec(true);
+                assert.strictEqual(reopened.nested.a, 2);
+                assert.deepStrictEqual(reopened.toJSON().list, expectedList);
+                await db2.remove();
+            });
+            it('should accept the $pull, $mul and $bit operators in the typings', async () => {
+                type DocType = {
+                    id: string;
+                    priority: number;
+                    flags: number;
+                    tags: string[];
+                };
+                const db = await createRxDatabase<{ docs: RxCollection<DocType>; }>({
+                    name: randomToken(10),
+                    storage: config.storage.getStorage()
+                });
+                await db.addCollections({
+                    docs: {
+                        schema: {
+                            version: 0,
+                            primaryKey: 'id',
+                            type: 'object',
+                            properties: {
+                                id: {
+                                    type: 'string',
+                                    maxLength: 100
+                                },
+                                priority: {
+                                    type: 'number'
+                                },
+                                flags: {
+                                    type: 'number'
+                                },
+                                tags: {
+                                    type: 'array',
+                                    items: {
+                                        type: 'string'
+                                    }
+                                }
+                            },
+                            required: ['id', 'priority', 'flags', 'tags']
+                        }
+                    }
+                });
+                const doc = await db.docs.insert({
+                    id: 'todo1',
+                    priority: 4,
+                    flags: 1,
+                    tags: ['learning', 'rxdb', 'home']
+                });
+                const updatedDoc = await doc.update({
+                    $pull: {
+                        tags: 'home'
+                    },
+                    $mul: {
+                        priority: 2
+                    },
+                    $bit: {
+                        flags: { or: 2 }
+                    }
+                });
+                await updatedDoc.incrementalUpdate({
+                    $pull: {
+                        tags: { $in: ['learning'] }
+                    }
+                });
+                const latest = doc.getLatest();
+                assert.deepStrictEqual(latest.toJSON().tags, ['rxdb']);
+                assert.strictEqual(latest.priority, 8);
+                assert.strictEqual(latest.flags, 3);
+                await db.close();
+            });
         });
         describe('negative', () => {
             it('should throw on conflict', async () => {
@@ -417,9 +773,36 @@ describe('rx-document.test.js', () => {
                 );
                 db.close();
             });
+            it('should insert a document without a final field that is not required and not allow to add it later', async () => {
+                const db = await createRxDatabase({
+                    name: randomToken(10),
+                    storage: config.storage.getStorage(),
+                });
+                const cols = await db.addCollections({
+                    humans: {
+                        schema: schemas.humanFinal
+                    }
+                });
+                const docData = schemaObjects.humanData();
+                delete (docData as any).age;
+                const doc = await cols.humans.insert(docData);
+                assert.strictEqual(doc.age, undefined);
+                await AsyncTestUtil.assertThrows(
+                    () => doc.update({
+                        $set: {
+                            age: 1
+                        }
+                    }),
+                    'RxError',
+                    'final'
+                );
+                const docAfter = await cols.humans.findOne(docData.passportId).exec(true);
+                assert.strictEqual(docAfter.age, undefined);
+                await db.close();
+            });
         });
     });
-    describeParallel('.modify()', () => {
+    describe('.modify()', () => {
         describe('positive', () => {
             it('run one update', async () => {
                 const c = await humansCollection.createNested(1);
@@ -659,6 +1042,40 @@ describe('rx-document.test.js', () => {
                 assert.strictEqual(doc.mainSkill, undefined);
                 c.database.close();
             });
+            it('modify() should deep-clone the data so the modifier cannot corrupt the document via shared references', async () => {
+                const c = await humansCollection.createNested(1);
+                const doc = await c.findOne().exec(true);
+
+                const originalMainSkill = doc._data.mainSkill;
+                let receivedMainSkill: any;
+                await doc.modify((d: any) => {
+                    receivedMainSkill = d.mainSkill;
+                    d.mainSkill = { name: 'updated', level: 10 };
+                    return d;
+                });
+
+                /**
+                 * The nested object passed to the modifier must be a clone,
+                 * not a shared reference to the document's internal data.
+                 * Otherwise the modifier could corrupt doc._data by mutating
+                 * nested objects (especially in production mode where data
+                 * is not deep-frozen).
+                 */
+                assert.notStrictEqual(
+                    receivedMainSkill,
+                    originalMainSkill,
+                    'modifier must receive a deep-cloned nested object, not a shared reference'
+                );
+
+                /**
+                 * The update must still be persisted correctly.
+                 */
+                const fromDb = await c.findOne().exec(true);
+                assert.strictEqual(fromDb.mainSkill.name, 'updated');
+                assert.strictEqual(fromDb.mainSkill.level, 10);
+
+                c.database.close();
+            });
         });
         describe('negative', () => {
             it('should throw on conflict', async () => {
@@ -739,7 +1156,7 @@ describe('rx-document.test.js', () => {
             });
         });
     });
-    describeParallel('.patch()', () => {
+    describe('.patch()', () => {
         describe('positive', () => {
             it('run one update', async () => {
                 const c = await humansCollection.createNested(1);
@@ -753,6 +1170,37 @@ describe('rx-document.test.js', () => {
                 const docAfter = await c.findOne().exec(true);
                 assert.ok(docAfter === returnedDoc);
                 c.database.close();
+            });
+            it('should remove a field when it is patched to undefined', async () => {
+                const db = await createRxDatabase({
+                    name: randomToken(10),
+                    storage: config.storage.getStorage()
+                });
+                await db.addCollections({
+                    todos: {
+                        schema: {
+                            version: 0,
+                            primaryKey: 'id',
+                            type: 'object',
+                            properties: {
+                                id: { type: 'string', maxLength: 100 },
+                                name: { type: 'string' },
+                                note: { type: 'string' }
+                            },
+                            required: ['id', 'name']
+                        }
+                    }
+                });
+                const doc = await db.todos.insert({ id: 'todo2', name: 'Buy groceries', note: 'Milk, eggs, bread' });
+
+                const patched = await doc.patch({ note: undefined });
+                assert.deepStrictEqual(Object.keys(patched.toJSON()).sort(), ['id', 'name']);
+
+                const withNote = await patched.incrementalPatch({ note: 'Milk' });
+                const incrementalPatched = await withNote.incrementalPatch({ note: undefined });
+                assert.deepStrictEqual(Object.keys(incrementalPatched.toJSON()).sort(), ['id', 'name']);
+
+                await db.close();
             });
         });
         describe('negative', () => {
@@ -772,9 +1220,38 @@ describe('rx-document.test.js', () => {
                 );
                 c.database.close();
             });
+            it('incremental write must reject and not hang when the primary key is changed', async () => {
+                const c = await humansCollection.create(1);
+                const doc = await c.findOne().exec(true);
+                c.preSave(function (data) {
+                    if (data.firstName === 'change-primary') {
+                        data.passportId = 'other-primary';
+                    }
+                }, false);
+
+                const result = await Promise.race([
+                    doc.incrementalPatch({ firstName: 'change-primary' }).then(
+                        () => 'resolved',
+                        (err: any) => err.code
+                    ),
+                    wait(1000).then(() => 'not-settled')
+                ]);
+                assert.strictEqual(result, 'DOC9');
+
+                const docs = await c.find().exec();
+                assert.strictEqual(docs.length, 1);
+                assert.strictEqual(docs[0].primary, doc.primary);
+
+                // the write queue must still work afterwards
+                const afterDoc = await doc.getLatest().incrementalPatch({ firstName: 'foobar' });
+                assert.strictEqual(afterDoc.firstName, 'foobar');
+                const stored = await c.findOne(doc.primary).exec(true);
+                assert.strictEqual(stored.firstName, 'foobar');
+                c.database.close();
+            });
         });
     });
-    describeParallel('.toJSON()', () => {
+    describe('.toJSON()', () => {
         it('should get the documents data as json', async () => {
             const c = await humansCollection.create(1);
             const doc: any = await c.findOne().exec();
@@ -848,7 +1325,7 @@ describe('rx-document.test.js', () => {
             db.close();
         });
     });
-    describeParallel('.toMutableJSON()', () => {
+    describe('.toMutableJSON()', () => {
         it('should be able to mutate the output', async () => {
             const c = await humansCollection.create(1);
             const doc = await c.findOne().exec(true);
@@ -886,8 +1363,128 @@ describe('rx-document.test.js', () => {
 
             c.database.close();
         });
+        it('should not reject the valid writes of a batch when another write of the same document is invalid', async () => {
+            const db = await createRxDatabase<{ human: RxCollection<HumanDocumentType>; }>({
+                name: randomToken(10),
+                storage: wrappedValidateAjvStorage({
+                    storage: config.storage.getStorage()
+                })
+            });
+            await db.addCollections({
+                human: {
+                    schema: schemas.human
+                }
+            });
+            const c = db.human;
+            const doc = await c.insert(schemaObjects.humanData());
+
+            // all three writes are queued together and end up in the same batch
+            const results = await Promise.allSettled([
+                doc.incrementalPatch({ firstName: 'valid1' }),
+                // invalid because of the maximum of the age field
+                doc.incrementalPatch({ age: 9999 }),
+                doc.incrementalPatch({ lastName: 'valid2' })
+            ]);
+            assert.strictEqual(results[0].status, 'fulfilled');
+            assert.strictEqual(results[1].status, 'rejected');
+            assert.strictEqual(results[2].status, 'fulfilled');
+
+            const after = await c.findOne(doc.primary).exec(true);
+            assert.strictEqual(after.firstName, 'valid1');
+            assert.strictEqual(after.lastName, 'valid2');
+            assert.strictEqual(after.age, doc.age);
+
+            // the queue must still work afterwards
+            const patched = await after.incrementalPatch({ firstName: 'valid3' });
+            assert.strictEqual(patched.firstName, 'valid3');
+
+            db.close();
+        });
+        /**
+         * @link https://github.com/pubkey/rxdb/issues/9234
+         */
+        it('should not write the document when the modifier throws after a conflict', async () => {
+            /**
+             * Key compression returns fresh, non-frozen document states on conflicts.
+             * With the plain memory storage in dev-mode, the frozen state would hide the bug.
+             */
+            const db = await createRxDatabase<{ human: RxCollection<HumanDocumentType>; }>({
+                name: randomToken(10),
+                storage: wrappedKeyCompressionStorage({
+                    storage: config.storage.getStorage()
+                })
+            });
+            await db.addCollections({
+                human: {
+                    schema: enableKeyCompression(schemas.human)
+                }
+            });
+            const c = db.human;
+            await c.insert(schemaObjects.humanData());
+            const staleDoc = await c.findOne().exec(true);
+
+            // another write makes the state of staleDoc outdated
+            const currentDoc = await staleDoc.incrementalPatch({ firstName: 'changed' });
+            const revBefore = currentDoc.revision;
+
+            const emitted: any[] = [];
+            const sub = c.$.subscribe(ev => emitted.push(ev));
+
+            /**
+             * The modifier only allows the write while the document is unchanged.
+             * On the stale state it passes, the write conflicts and
+             * the modifier is run again on the current state where it throws.
+             */
+            let modifierCalls = 0;
+            await AsyncTestUtil.assertThrows(
+                () => staleDoc.incrementalModify((docData) => {
+                    modifierCalls++;
+                    // partially modify the document before throwing
+                    docData.lastName = 'partial';
+                    if (docData.firstName === 'changed') {
+                        throw new Error('refuse');
+                    }
+                    docData.lastName = 'foobar';
+                    return docData;
+                }),
+                'Error',
+                'refuse'
+            );
+            assert.strictEqual(modifierCalls, 2);
+
+            /**
+             * The incremental write queue processes one batch after another,
+             * so when the next write has finished, a wrongly written
+             * revision of the refused write would already be stored.
+             * The batch also contains a failing modifier which must not affect the successful one.
+             */
+            const results = await Promise.allSettled([
+                currentDoc.incrementalModify((docData) => {
+                    docData.lastName = 'partial';
+                    throw new Error('refuse');
+                }),
+                currentDoc.incrementalModify((docData) => {
+                    docData.age = 42;
+                    return docData;
+                })
+            ]);
+            assert.strictEqual(results[0].status, 'rejected');
+            assert.strictEqual(results[1].status, 'fulfilled');
+
+            const after = await c.findOne(staleDoc.primary).exec(true);
+            assert.strictEqual(
+                getHeightOfRevision(after.revision),
+                getHeightOfRevision(revBefore) + 1
+            );
+            assert.strictEqual(after.age, 42);
+            assert.strictEqual(after.lastName, currentDoc.lastName);
+            assert.strictEqual(emitted.length, 1);
+
+            sub.unsubscribe();
+            db.close();
+        });
     });
-    describeParallel('Proxy', () => {
+    describe('Proxy', () => {
         describe('get', () => {
             it('top-value', async () => {
                 const c = await humansCollection.create(1);
@@ -1091,9 +1688,67 @@ describe('rx-document.test.js', () => {
 
                 db.close();
             });
+            it('should return the values of data keys that end with an underscore or a dollar sign', async () => {
+                type MetaDocType = {
+                    id: string;
+                    meta: {
+                        user_: string;
+                        price$: number;
+                        total$$: number;
+                        obj_: {
+                            y: number;
+                        };
+                    };
+                };
+                const db = await createRxDatabase<{ todos: RxCollection<MetaDocType>; }>({
+                    name: randomToken(10),
+                    storage: config.storage.getStorage(),
+                });
+                const cols = await db.addCollections({
+                    todos: {
+                        schema: {
+                            version: 0,
+                            primaryKey: 'id',
+                            type: 'object',
+                            properties: {
+                                id: {
+                                    type: 'string',
+                                    maxLength: 100
+                                },
+                                meta: {
+                                    type: 'object'
+                                }
+                            },
+                            required: ['id', 'meta']
+                        }
+                    }
+                });
+                const meta = {
+                    user_: 'alice',
+                    price$: 5,
+                    total$$: 7,
+                    obj_: {
+                        y: 1
+                    }
+                };
+                const doc = await cols.todos.insert({
+                    id: 'todo1',
+                    meta
+                });
+
+                assert.strictEqual(doc.meta.user_, 'alice');
+                assert.strictEqual(doc.meta.price$, 5);
+                assert.strictEqual(doc.meta.total$$, 7);
+                assert.deepStrictEqual(doc.meta.obj_, { y: 1 });
+                assert.strictEqual(doc.meta.obj_.y, 1);
+                assert.deepStrictEqual(JSON.parse(JSON.stringify(doc.get('meta'))), meta);
+                assert.deepStrictEqual(Object.assign({}, doc.meta), meta);
+
+                db.close();
+            });
         });
     });
-    describeParallel('issues', () => {
+    describe('issues', () => {
         it('#66 - insert -> remove -> upsert does not give new state', async () => {
             const c = await humansCollection.createPrimary(0);
             const docData = schemaObjects.simpleHumanData();
@@ -1398,6 +2053,42 @@ describe('rx-document.test.js', () => {
 
             // clean up afterwards
             db.close();
+        });
+    });
+    describe('RxDocument.$ startWith stale data bug', () => {
+        if (isFastMode()) {
+            return;
+        }
+        it('$ observable should emit the latest document state even when subscribed after an update', async () => {
+            const c = await humansCollection.create(1);
+            const doc = await c.findOne().exec(true);
+            const initialName = doc.firstName;
+
+            // Step 1: Create the observable reference (captures startWith value eagerly)
+            const obs = doc.$;
+
+            // Step 2: Update the document AFTER creating the observable but BEFORE subscribing
+            await doc.incrementalPatch({ firstName: 'UpdatedAfterObsCreation' });
+
+            // Step 3: Subscribe to the previously created observable
+            const emissions: string[] = [];
+            const sub = obs.subscribe((d: any) => {
+                emissions.push(d.firstName);
+            });
+            await promiseWait(100);
+
+            // The subscriber should see the LATEST state ('UpdatedAfterObsCreation'),
+            // not the stale state from when the observable was created.
+            const lastEmission = emissions[emissions.length - 1];
+            assert.strictEqual(
+                lastEmission,
+                'UpdatedAfterObsCreation',
+                'Expected last emission to be the updated name but got: ' +
+                JSON.stringify(emissions) + ' (initial was ' + initialName + ')'
+            );
+
+            sub.unsubscribe();
+            c.database.close();
         });
     });
 });

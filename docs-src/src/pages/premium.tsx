@@ -1,681 +1,262 @@
-import useDocusaurusContext from '@docusaurus/useDocusaurusContext';
 import Layout from '@theme/Layout';
 import Head from '@docusaurus/Head';
 
 import React, { useEffect } from 'react';
-import { CollectionsOfDatabase, RxDatabase, RxLocalDocument, deepEqual, ensureNotFalsy } from '../../../plugins/core';
-import {
-    PackageName,
-    calculatePriceFromFormValueDoc
-} from '../components/price-calculator';
 import useIsBrowser from '@docusaurus/useIsBrowser';
-// import {
-//     Select
-// } from 'antd';
-import { distinctUntilChanged, map } from 'rxjs';
+import { NON_PREMIUM_COLLECTION_LIMIT, PRICE_CORPORATE_YEARLY, PRICE_PRO_MONTHLY, PRICE_PRO_PLUS_MONTHLY } from '../constants';
 import { triggerTrackingEvent } from '../components/trigger-event';
-import { IframeFormModal } from '../components/modal';
-import { Button } from '../components/button';
+import { PricingTiers } from '../components/pricing-tiers';
+import { Faq, FaqItem } from '../components/faq';
+import { CheckedList } from '../components/checked-list';
+import { PartnerTrophy } from '../components/trophy';
+import { PERFORMANCE_BROWSER_DEXIE, PERFORMANCE_BROWSER_INDEXEDDB, PERFORMANCE_OPFS_WORKER } from '../components/performance-data';
+import { OFFER_RETURN_POLICY, offerShippingDetails } from '../components/offer-structured-data';
 
-export type FormValueDocData = {
-    developers: number;
-    homeCountry?: string;
-    companySize?: number;
-    packages: PackageName[];
-    price?: number;
-    formSubmitted: boolean;
+
+
+
+/**
+ * The Pro tiers show a monthly price but are only sold as annual licenses,
+ * which the billingDuration of one year expresses.
+ */
+function monthlyBilledAnnually(price: number) {
+    return {
+        '@type': 'UnitPriceSpecification',
+        'price': String(price),
+        'priceCurrency': 'USD',
+        'unitCode': 'MON',
+        'referenceQuantity': {
+            '@type': 'QuantitativeValue',
+            'value': 1,
+            'unitCode': 'MON',
+        },
+        'billingDuration': 'P1Y',
+    };
+}
+
+/**
+ * Product structured data for the premium plugins so search
+ * engines can show price-annotated results for this page.
+ * The prices come from the same constants as the visible
+ * pricing tiers, so the markup cannot go out of sync.
+ */
+const PRODUCT_JSON_LD = {
+    '@context': 'https://schema.org',
+    '@type': 'Product',
+    'name': 'RxDB Premium Plugins',
+    'description': 'Commercial RxDB plugins with better performance, a smaller build size, flexible storage engines and secure encryption for production workloads.',
+    'image': 'https://rxdb.info/files/logo/logo.svg',
+    'url': 'https://rxdb.info/premium/',
+    'brand': {
+        '@type': 'Brand',
+        'name': 'RxDB',
+    },
+    'offers': [
+        {
+            '@type': 'Offer',
+            'name': 'Free',
+            'description': 'Open-source core under the Apache 2.0 license. Includes the RxDB core, replication, schema validation and migration, the default storages and up to ' + NON_PREMIUM_COLLECTION_LIMIT + ' open collections in parallel. No signup, no key.',
+            'price': '0',
+            'priceCurrency': 'USD',
+            'url': 'https://rxdb.info/premium/',
+            'availability': 'https://schema.org/InStock',
+            'hasMerchantReturnPolicy': OFFER_RETURN_POLICY,
+            'shippingDetails': offerShippingDetails('USD'),
+        },
+        {
+            '@type': 'Offer',
+            'name': 'Pro',
+            'description': 'Starting price per month, billed annually. Unlimited developers. Everything in Free plus the OPFS, IndexedDB, SQLite and Filesystem storages, WebCrypto encryption and fulltext search.',
+            'price': String(PRICE_PRO_MONTHLY),
+            'priceCurrency': 'USD',
+            'priceSpecification': monthlyBilledAnnually(PRICE_PRO_MONTHLY),
+            'url': 'https://rxdb.info/premium/',
+            'availability': 'https://schema.org/InStock',
+            'hasMerchantReturnPolicy': OFFER_RETURN_POLICY,
+            'shippingDetails': offerShippingDetails('USD'),
+        },
+        {
+            '@type': 'Offer',
+            'name': 'Pro Plus',
+            'description': 'Starting price per month, billed annually. Unlimited developers. Everything in Pro plus the Worker, SharedWorker, Sharding and Memory-Mapped storages, the localStorage meta optimizer, the query optimizer, RxServer adapters for Fastify and Koa, and the logger plugin.',
+            'price': String(PRICE_PRO_PLUS_MONTHLY),
+            'priceCurrency': 'USD',
+            'priceSpecification': monthlyBilledAnnually(PRICE_PRO_PLUS_MONTHLY),
+            'url': 'https://rxdb.info/premium/',
+            'availability': 'https://schema.org/InStock',
+            'hasMerchantReturnPolicy': OFFER_RETURN_POLICY,
+            'shippingDetails': offerShippingDetails('USD'),
+        },
+        {
+            '@type': 'Offer',
+            'name': 'Corporate',
+            'description': 'Per year. Unlimited developers. Everything in Pro Plus plus consulting sessions, architecture review, a named engineer, source code access, a private support channel, code review, migration help and priority bug fixes.',
+            'price': String(PRICE_CORPORATE_YEARLY),
+            'priceCurrency': 'USD',
+            'priceSpecification': {
+                '@type': 'UnitPriceSpecification',
+                'price': String(PRICE_CORPORATE_YEARLY),
+                'priceCurrency': 'USD',
+                'unitCode': 'ANN',
+                'referenceQuantity': {
+                    '@type': 'QuantitativeValue',
+                    'value': 1,
+                    'unitCode': 'ANN',
+                },
+            },
+            'url': 'https://rxdb.info/premium/',
+            'availability': 'https://schema.org/InStock',
+            'hasMerchantReturnPolicy': OFFER_RETURN_POLICY,
+            'shippingDetails': offerShippingDetails('USD'),
+        },
+    ],
 };
-export const FORM_VALUE_DOCUMENT_ID = 'premium-price-form';
 
 
-export const TEAM_SIZES = [
-    1,
-    3,
-    6,
-    12,
-    24,
-    30
+const BENCHMARK_METRICS = [
+    { title: 'Insert 500 documents (bulk)', key: 'insert-documents-500' },
+    { title: 'Find 3000 documents by query', key: 'find-by-query' },
+] as const;
+
+const BENCHMARK_STORAGES = [
+    { label: 'Dexie.js (free)', data: PERFORMANCE_BROWSER_DEXIE, premium: false },
+    { label: 'IndexedDB (Pro)', data: PERFORMANCE_BROWSER_INDEXEDDB, premium: true },
+    { label: 'OPFS (Pro)', data: PERFORMANCE_OPFS_WORKER, premium: true },
 ];
 
-let formValueDocPromiseCache: Promise<RxLocalDocument<RxDatabase<CollectionsOfDatabase, any, any, any>, FormValueDocData>>;
-
-function getFormValueDoc() {
-    if (!formValueDocPromiseCache) {
-        formValueDocPromiseCache = (async () => {
-            const dbModule = await import('../components/database.module');
-            const database = await dbModule.getDatabase();
-            let formValueDoc = await database.getLocal<FormValueDocData>(FORM_VALUE_DOCUMENT_ID);
-            if (!formValueDoc) {
-                formValueDoc = await database.upsertLocal<FormValueDocData>(FORM_VALUE_DOCUMENT_ID, {
-                    formSubmitted: false,
-                    developers: TEAM_SIZES[1],
-                    packages: [
-                        'browser'
-                    ]
-                });
-            }
-            return formValueDoc;
-        })();
-    }
-    return formValueDocPromiseCache;
+/**
+ * Compares the free Dexie.js storage with the premium browser storages.
+ * Uses the same measurements as the charts on the storage performance page.
+ */
+function PremiumBenchmark() {
+    return <div className="premium-bench">
+        <div className="bench-title">Browser storage performance</div>
+        <div className="bench-sub">time in milliseconds (lower is better)</div>
+        {BENCHMARK_METRICS.map(metric => {
+            const max = Math.max(...BENCHMARK_STORAGES.map(storage => storage.data[metric.key]));
+            return <div key={metric.key}>
+                <div className="bench-group">{metric.title}</div>
+                {BENCHMARK_STORAGES.map(storage => (
+                    <div key={storage.label} className={'bench-row' + (storage.premium ? ' premium' : '')}>
+                        <span className="label">{storage.label}</span>
+                        <span><div className="bar" style={{ width: Math.max(2, (storage.data[metric.key] / max) * 100) + '%' }} /></span>
+                        <span className="ms">{storage.data[metric.key]} ms</span>
+                    </div>
+                ))}
+            </div>;
+        })}
+        <div className="bench-foot"><a href="/rx-storage-performance.html" target="_blank">See all storage benchmarks</a></div>
+    </div>;
 }
-
-
-
-
-
-function PackageCheckbox(props: {
-    packageName: PackageName;
-    formValue?: FormValueDocData;
-    onToggle: () => void;
-}) {
-    return <input
-        name={'package-' + props.packageName}
-        type="checkbox"
-        className="package-checkbox"
-        checked={props.formValue?.packages.includes(props.packageName) ? true : false}
-        readOnly
-        onClick={() => {
-            triggerTrackingEvent('calculate_premium_price', 3, 1, true);
-            props.onToggle();
-        }}
-    />;
-}
-
 
 export default function Premium() {
-    const { siteConfig } = useDocusaurusContext();
     const isBrowser = useIsBrowser();
-    // const [homeCountry, setHomeCountry] = React.useState<string | null>(null);
-    // const [homeCountryInitial, setHomeCountryInitial] = React.useState<string | null>(null);
-
     const [initDone, setInitDone] = React.useState<boolean>(false);
-    const [formValue, setFormValue] = React.useState<FormValueDocData>(null);
-
-
-
 
     useEffect(() => {
         if (!isBrowser) {
             return;
         }
 
-
         if (initDone) {
             return;
         }
         setInitDone(true);
-        if (isBrowser) {
-            triggerTrackingEvent('open_pricing_page', 1);
-        }
-
-        (async () => {
-            // load previous form data
-            const formValueDoc = await getFormValueDoc();
+        triggerTrackingEvent('open_pricing_page', 1);
+    }, [isBrowser, initDone]);
 
 
-            formValueDoc.$.pipe(
-                map((d: RxLocalDocument<RxDatabase<CollectionsOfDatabase, any, any, any>, FormValueDocData>) => d._data.data),
-                distinctUntilChanged(deepEqual)
-            ).subscribe((data: FormValueDocData) => {
-                console.log('XXX new data:');
-                console.dir(data);
-
-                setFormValue(data);
-
-                // setHomeCountryInitial(formValueDoc._data.data.homeCountry);
-                // setHomeCountry(formValueDoc._data.data.homeCountry);
-                // setToInput('company-size', formValueDoc._data.data.companySize);
-                // // setToInput('project-amount', formValueDoc._data.data.projectAmount);
-                // // setToInput('license-period', formValueDoc._data.data.licensePeriod);
-
-                // console.log('################# setDevelopers() ' + formValueDoc._data.data.developers);
-                // setDevelopers(formValueDoc._data.data.developers);
-                // setToInput('developer-count', formValueDoc._data.data.developers);
-
-
-                // Object.keys(PACKAGE_PRICE).forEach(packageName => {
-                //     setToInput('package-' + packageName, formValueDoc._data.data.packages.includes(packageName as any));
-                // });
-
-                // auto-submit form
-                // submitCalculator(false);
-                recalculatePrice();
-
-            });
-        })();
-    });
-
-    // for dialog
-    const [open, setOpen] = React.useState(false);
-    const handleOpenDialog = () => {
-        triggerTrackingEvent('open_premium_submit_popup', 20, 1);
-        setOpen(true);
-    };
-    const handleClose = () => {
-        setOpen(false);
-    };
-
-
-    async function recalculatePrice() {
-        const formValueDoc = await getFormValueDoc();
-        const priceResult = calculatePriceFromFormValueDoc(formValueDoc);
-        console.log('priceResult:');
-        console.log(JSON.stringify(priceResult, null, 4));
-
-
-        const $priceCalculatorResult = ensureNotFalsy(document.getElementById('price-calculator-result'));
-        const $priceCalculatorResultPerMonth = ensureNotFalsy(document.getElementById('total-per-project-per-month'));
-        const $priceCalculatorResultPerYear = ensureNotFalsy(document.getElementById('total-per-project-per-year'));
-        // const $priceCalculatorResultPerYear = ensureNotFalsy(document.getElementById('total-per-year'));
-        // const $priceCalculatorResultTotal = ensureNotFalsy(document.getElementById('total-price'));
-        const setPrice = (pricePerYear: number) => {
-            console.log('setPrice:');
-            console.dir(pricePerYear);
-            $priceCalculatorResultPerMonth.innerHTML = Math.ceil(pricePerYear / 12).toString();
-            $priceCalculatorResultPerYear.innerHTML = Math.ceil(pricePerYear).toString();
-            // (element as any).href = getConverterUrl(Math.ceil(price));
-        };
-        // const pricePerYear: number = (priceResult.totalPrice / priceCalculationInput.licensePeriod);
-        setPrice(priceResult.totalPrice);
-        // if (priceCalculationInput.projectAmount !== 'infinity') {
-        //     setPrice($priceCalculatorResultPerMonth, pricePerYear / parseInt(priceCalculationInput.projectAmount, 10) / 12);
-        // } else {
-        //     setPrice($priceCalculatorResultPerMonth, 0);
-        // }
-        // setPrice($priceCalculatorResultPerYear, pricePerYear);
-        // setPrice($priceCalculatorResultTotal, priceResult.totalPrice);
-
-        /**
-         * Save the input
-         * so we have to not re-insert manually on page reload.
-         */
-
-        // const database = await getDatabase();
-        // console.log('uipsert local developers: ' + developers);
-        // await database.upsertLocal<FormValueDocData>(FORM_VALUE_DOCUMENT_ID, {
-        //     developers: developers,
-        //     companySize: formData['company-size'] as any,
-        //     // projectAmount: formData['project-amount'] as any,
-        //     // licensePeriod: formData['license-period'] as any,
-        //     // homeCountry: homeCountryObject.name,
-        //     packages,
-        //     price: priceResult.totalPrice,
-        //     formSubmitted: false
-        // });
-
-
-        $priceCalculatorResult.style.display = 'block';
-    }
-
-
-    function togglePackage(name: PackageName) {
-        return getFormValueDoc().then(doc => doc.incrementalModify(d => {
-            if (d.packages.includes(name)) {
-                d.packages = d.packages.filter(p => p !== name);
-            } else {
-                d.packages.push(name);
-            }
-            return d;
-        }));
-    }
 
     return (
         <>
             <Head>
                 <body className="homepage" />
                 <link rel="canonical" href="/premium/" />
+                <script type="application/ld+json">
+                    {JSON.stringify(PRODUCT_JSON_LD)}
+                </script>
             </Head>
 
             <Layout
-                title={`Premium Plugins - ${siteConfig.title}`}
+                title={'RxDB for Professionals'}
                 description="RxDB plugins for professionals. FAQ, pricing and license"
             >
                 <main>
-                    <div className="block first">
-                        <div className="content centered">
-
-                            <h2>
-                                RxDB <b>Premium</b>
-                            </h2>
-
-                            <p style={{ width: '80%' }}>
-                                RxDB's Premium plugins offer advanced features and performance improvements designed for businesses and professionals.
-                                They are ideal for commercial or critical projects, providing <a href="/rx-storage-performance.html" target="_blank">better performance</a>, a smaller build size, flexible storage engines, secure encryption and other features.
-                            </p>
-                            {/* <p style={{ width: '80%' }}>
-                                While most of RxDB is <b>open source</b>, RxDB's Premium plugins offer advanced features and performance improvements designed for businesses and professionals.
-                                They are ideal for commercial or critical projects, providing <a href="/rx-storage-performance.html" target="_blank">better performance</a>, flexible storage engines,
-                                {' '}<a href="https://rxdb.info/encryption.html" target="_blank">secure encryption</a> and other features.
-                            </p>
-                            <p style={{ width: '80%' }}>
-                                By purchasing these plugins, you get powerful tools while supporting RxDB's long-term development.
-                            </p> */}
-                        </div>
-                    </div>
-
-                    <div className="block dark" id="price-calculator-block">
-                        <div className="content centered">
-                            <h2>
-                                Price Calculator
-                            </h2>
-                            <div className="price-calculator">
-                                <div className="price-calculator-inner">
-                                    <form id="price-calculator-form">
-                                        {/*
-                                        <div className="field">
-                                            <label htmlFor="home-country">Company Home Country:</label>
-                                            <div className="input">
-                                                <Select
-                                                    id="home-country"
-                                                    style={{ width: '100%' }}
-                                                    popupMatchSelectWidth
-                                                    optionFilterProp="value"
-                                                    showSearch={true}
-                                                    placeholder="Company Home Country"
-                                                    value={homeCountry ? homeCountry : homeCountryInitial}
-                                                    onChange={(value) => {
-                                                        if (value !== homeCountry) {
-                                                            setHomeCountry(value);
-                                                        }
-                                                    }}
-                                                >
-                                                    {
-                                                        AVERAGE_FRONT_END_DEVELOPER_SALARY_BY_COUNTRY
-                                                            .sort((a, b) => a.name >= b.name ? 1 : -1)
-                                                            .map((country, idx) => {
-                                                                return <Select.Option key={idx} value={country.name}>{country.name}</Select.Option>;
-                                                            })
-                                                    }
-                                                </Select>
-                                            </div>
-                                        </div>
-                                        <br />
-                                        <div className="clear"></div>
-                                        <div className="field">
-                                            <label htmlFor="company-size">Company Size:</label>
-                                            <div className="input">
-                                                <input
-                                                    type="number"
-                                                    name="company-size"
-                                                    min={1}
-                                                    max={1000000}
-                                                    required={true}
-                                                    onKeyDown={() => {
-                                                        const ev = ensureNotFalsy(event) as any;
-                                                        return ev.keyCode !== 69 && ev.keyCode !== 189 && ev.keyCode !== 190;
-                                                    }}
-                                                    placeholder="Company Size"
-                                                />
-                                                <div className="suffix">employee(s)</div>
-                                            </div>
-                                        </div>
-                                        */}
-                                        {/* <div className="field">
-                                            <label htmlFor="project-amount">Project Amount:</label>
-                                            <div className="input">
-                                                <select name="project-amount" id="project-amount" required={true}
-                                                    defaultValue={1}
-                                                >
-                                                    <option value={1}>
-                                                        1
-                                                    </option>
-                                                    <option value={2}>2</option>
-                                                    <option value="infinity">Infinity</option>
-                                                </select>
-                                                <div className="suffix">project(s)</div>
-                                            </div>
-                                        </div> */}
-                                        {/* <div className="field">
-                                            <label
-                                                htmlFor="developer-count"
-                                            >Team Size:</label>
-                                            <div className="input">
-                                                <Select
-                                                    id="developer-count"
-                                                    style={{ width: '100%' }}
-                                                    popupMatchSelectWidth
-                                                    optionFilterProp="value"
-                                                    value={formValue?.developers ? formValue?.developers : 1}
-                                                    onChange={(value) => {
-                                                        getFormValueDoc().then(doc => doc.incrementalModify(d => {
-                                                            d.developers = value;
-                                                            return d;
-                                                        }));
-                                                    }}
-                                                >
-                                                    {
-                                                        TEAM_SIZES
-                                                            .map((nr, idx) => {
-                                                                return <Select.Option key={idx} value={nr}>up to {nr} developer{nr === 1 ? '' : 's'}</Select.Option>;
-                                                            })
-                                                    }
-                                                </Select>
-                                                <div className="clear"></div>
-                                                <br />
-                                                <span>&#9432; As a developer, we count everyone who stores the <b>rxdb-premium</b> npm package on their device, not only the ones who directly develop with RxDB.</span>
-                                            </div>
-                                        </div> */}
-                                        <div className="packages">
-                                            <h3>Choose your Packages</h3>
-                                            <div className="package">
-                                                <div className="package-inner">
-                                                    <PackageCheckbox packageName='browser' onToggle={() => togglePackage('browser')} formValue={formValue} />
-                                                    <h4>Browser Package</h4>
-                                                    <ul>
-                                                        <li>
-                                                            <a href="/rx-storage-opfs.html" target="_blank">
-                                                                RxStorage OPFS
-                                                            </a>
-                                                        </li>
-                                                        <li>
-                                                            <a href="/rx-storage-indexeddb.html" target="_blank">
-                                                                RxStorage IndexedDB
-                                                            </a>
-                                                        </li>
-                                                        <li>
-                                                            <a href="/rx-storage-worker.html" target="_blank">
-                                                                RxStorage Worker
-                                                            </a>
-                                                        </li>
-                                                        <li>
-                                                            <a href="/encryption.html" target="_blank">
-                                                                WebCrypto Encryption
-                                                            </a>
-                                                        </li>
-                                                    </ul>
-                                                </div>
-                                            </div>
-                                            <div className="package">
-                                                <div className="package-inner">
-                                                    <PackageCheckbox packageName='native' onToggle={() => togglePackage('native')} formValue={formValue} />
-                                                    <h4>Native Package</h4>
-                                                    <ul>
-                                                        <li>
-                                                            <a href="/rx-storage-sqlite.html" target="_blank">
-                                                                RxStorage SQLite
-                                                            </a>
-                                                        </li>
-                                                        <li>
-                                                            <a
-                                                                href="/rx-storage-filesystem-node.html"
-                                                                target="_blank"
-                                                            >
-                                                                RxStorage Filesystem Node
-                                                            </a>
-                                                        </li>
-                                                        <li>
-                                                            <a
-                                                                href="/rx-storage-filesystem-expo.html"
-                                                                target="_blank"
-                                                            >
-                                                                RxStorage Filesystem Expo
-                                                            </a>
-                                                        </li>
-                                                    </ul>
-                                                </div>
-                                            </div>
-                                            <div className="package">
-                                                <div className="package-inner">
-                                                    <PackageCheckbox packageName='performance' onToggle={() => togglePackage('performance')} formValue={formValue} />
-                                                    <h4>Performance Package</h4>
-                                                    <ul>
-                                                        <li>
-                                                            <a href="/rx-storage-sharding.html" target="_blank">
-                                                                RxStorage Sharding
-                                                            </a>
-                                                        </li>
-                                                        <li>
-                                                            <a href="/rx-storage-memory-mapped.html" target="_blank">
-                                                                RxStorage Memory Mapped
-                                                            </a>
-                                                        </li>
-                                                        <li>
-                                                            <a href="/query-optimizer.html" target="_blank">
-                                                                Query Optimizer
-                                                            </a>
-                                                        </li>
-                                                        <li>
-                                                            <a
-                                                                href="/rx-storage-localstorage-meta-optimizer.html"
-                                                                target="_blank"
-                                                            >
-                                                                RxStorage Localstorage Meta Optimizer
-                                                            </a>
-                                                        </li>
-                                                        <li>
-                                                            <a href="/rx-storage-shared-worker.html" target="_blank">
-                                                                RxStorage Shared Worker
-                                                            </a>
-                                                        </li>
-                                                    </ul>
-                                                </div>
-                                            </div>
-                                            <div className="package">
-                                                <div className="package-inner">
-                                                    <PackageCheckbox packageName='server' onToggle={() => togglePackage('server')} formValue={formValue} />
-                                                    <h4>Server Package</h4>
-                                                    <ul>
-                                                        <li>
-                                                            <a href="/rx-server.html" target="_blank">
-                                                                RxServer Adapter Fastify
-                                                            </a>
-                                                        </li>
-                                                        <li>
-                                                            <a href="/rx-server.html" target="_blank">
-                                                                RxServer Adapter Koa
-                                                            </a>
-                                                        </li>
-                                                    </ul>
-                                                </div>
-                                            </div>
-                                            <div className="package">
-                                                <div className="package-inner">
-                                                    <input
-                                                        name="package-utilities"
-                                                        type="checkbox"
-                                                        className="package-checkbox"
-                                                        defaultChecked={true}
-                                                        disabled={true}
-                                                    />
-                                                    <h4>
-                                                        Utilities Package <b>(always included)</b>
-                                                    </h4>
-                                                    <ul>
-                                                        <li>
-                                                            <a href="/logger.html" target="_blank">
-                                                                Logger
-                                                            </a>
-                                                        </li>
-                                                        <li>
-                                                            <a href="/fulltext-search.html" target="_blank">
-                                                                Fulltext Search
-                                                            </a>
-                                                        </li>
-                                                    </ul>
-                                                </div>
-                                            </div>
-                                            <div className="clear" />
-                                            {/* <h3>Other Options:</h3> */}
-                                            {/* <div className="package bg-gradient-left-top">
-                                                <div className="package-inner">
-                                                    <input
-                                                        name="package-sourcecode"
-                                                        type="checkbox"
-                                                        className="package-checkbox"
-                                                    />
-                                                    <h4>Source Code access</h4>
-                                                    <p>
-                                                        Get read access to the unminified plain source code of all
-                                                        purchased packages.
-                                                        <br />
-                                                    </p>
-                                                </div>
-                                            </div> */}
-                                            {/* <div className="package bg-gradient-left-top">
-                                                <div className="package-inner">
-                                                    <input
-                                                        name="package-perpetual"
-                                                        type="checkbox"
-                                                        className="package-checkbox"
-                                                    />
-                                                    <h4>Perpetual license</h4>
-                                                    <p>
-                                                        With the perpetual license option, you can still use the
-                                                        plugins even after the license is expired. But you will no
-                                                        longer get any updates from newer RxDB versions.
-                                                        <br />
-                                                    </p>
-                                                </div>
-                                            </div> */}
-                                            {/* <div className="package bg-gradient-left-top">
-                                                <div className="package-inner">
-                                                    <h4>Increase license period</h4>
-                                                    <p>
-                                                        The default license period is one year. We can do a longer
-                                                        license period to safe time on both sides by not having to
-                                                        go through the licensing process each single year. By
-                                                        choosing a license period of 2 years, you get a 10%
-                                                        discount. With a 3 year license the discount is 20%.
-                                                        <br />
-                                                    </p>
-                                                    <div className="field">
-                                                        <div
-                                                            className="input"
-                                                            style={{ float: 'left', width: '100%' }}
-                                                        >
-                                                            <div className="prefix">License period </div>
-                                                            <select
-                                                                name="license-period"
-                                                                id="license-period"
-                                                                required={true}
-                                                                defaultValue={1}
-                                                            >
-                                                                <option value={1}>
-                                                                    1
-                                                                </option>
-                                                                <option value={2}>2 (10% discount)</option>
-                                                                <option value={3}>3 (20% discount)</option>
-                                                            </select>
-                                                            <div className="suffix">year(s)</div>
-                                                        </div>
-                                                        <div className="clear" />
-                                                    </div>
-                                                    <p />
-                                                </div>
-                                            </div> */}
-                                            <div className="clear" />
-                                        </div>
-                                        {/* <div
-                                            className="button"
-                                            id="price-calculator-submit"
-                                            style={{
-                                            }}
-                                            onClick={() => recalculatePrice(true)}
-                                        >
-                                            Calculate Price
-                                        </div> */}
-                                    </form>
+                    <div className="block first hero dark" style={{
+                        background: 'linear-gradient(to bottom, rgba(15, 23, 42, 0.8), #05060a)',
+                        paddingBottom: 90
+                    }}>
+                        <div className="content">
+                            <h1 style={{ textAlign: 'center' }}>
+                                RxDB for <b>Professionals</b>
+                            </h1>
+                            <div className="inner">
+                                <div className="half left">
+                                    <p style={{ marginTop: 0, marginBottom: 0 }} className='centered-mobile-p'>
+                                        The core of RxDB is free and open-source.
+                                        The Pro and Pro Plus tiers add commercial plugins with <a href="/rx-storage-performance.html" target="_blank">better performance</a>, a smaller build size, flexible storage engines, and secure encryption for production workloads.
+                                        The Corporate tier adds consulting sessions with the RxDB maintainer.
+                                    </p>
+                                    <CheckedList className='centered-mobile padding-right-20-0' style={{
+                                        paddingTop: 35,
+                                        paddingLeft: 0,
+                                        paddingBottom: 0,
+                                        maxWidth: 400
+                                    }}>
+                                        <>Faster <b>Storages</b> for every runtime</>
+                                        <>Smaller <b>build size</b></>
+                                        <>WebCrypto <b>Encryption</b></>
+                                        <>Unlimited <b>developers</b> per license</>
+                                    </CheckedList>
                                 </div>
-                            </div>
-                            <div className="price-calculator" id="price-calculator-result" style={{ marginBottom: 90, display: 'none' }}>
-                                <div className="price-calculator-inner">
-                                    <h4>Calculated Price:</h4>
-                                    <div className="inner">
-                                        <span className="price-label">&euro;</span>
-                                        <span id="total-per-project-per-month">XX</span>
-                                        <span className="per-month">/month</span>
-                                        <span className='clear'></span>
-                                    </div>
-                                    <div className="inner">
-                                        (billed yearly: <span id="total-per-project-per-year"></span> &euro;)
-                                    </div>
-                                    <br />
-                                    <div className='clear'></div>
-                                    <Button
-                                        primary
-                                        style={{
-                                            width: '100%'
-                                        }}
-                                        onClick={handleOpenDialog}
-                                    >Buy Now »</Button>
-                                    <div style={{
-                                        fontSize: '70%',
-                                        textAlign: 'center',
-                                        marginTop: 16
-                                    }}>If you have any questions, see the FAQ below or fill out the <b
-                                        style={{
-                                            color: 'white',
-                                            textDecoration: 'underline',
-                                            cursor: 'pointer'
-                                        }}
-                                        onClick={handleOpenDialog}
-                                    >Buy-Now Form</b> to get in contact.</div>
-                                    {/* <div className="button" onClick={handleOpenDialog}>Ask questions</div> */}
-                                    <div className='clear'></div>
+                                <div className="half right premium-bench-half">
+                                    <PremiumBenchmark />
                                 </div>
                             </div>
                         </div>
                     </div>
 
-                    <div className="block" id="faq">
+                    <PartnerTrophy
+                        href="https://www.mongodb.com/company/blog/innovation/from-local-global-scalable-edge-apps-rxdb"
+                        title="MongoDB"
+                        imgUrl="/files/icons/mongodb-icon.svg"
+                    />
+
+                    <div className="block trophy-before trophy-after" id="pricing">
+                        <div className="content centered">
+                            <h2 style={{ textAlign: 'center' }}>
+                                Pick your <b>Plan</b>
+                            </h2>
+                            <PricingTiers />
+                        </div>
+                    </div>
+
+                    <PartnerTrophy
+                        href="https://supabase.com/partners/integrations/rxdb"
+                        title="Supabase"
+                        imgUrl="/files/icons/supabase.svg"
+                    />
+
+                    <div className="block dark trophy-before" id="faq">
                         <div className="content centered premium-faq">
-                            <h2>
-                                F.A.Q. <b>(click to toggle)</b>
+                            <h2 style={{ textAlign: 'center' }}>
+                                Frequently Asked <b>Questions</b>
                             </h2>
+                            <Faq>
                             {
                                 /**
                                  * IMPORTANT: It is a bad practice to "justify" for the price. We sell a B2B
                                  * tool and of course it is more expensive than a consumer netflix abo.
                                  */
                             }
-                            <details>
-                                <summary>What is the process for making a purchase?</summary>
+                            <FaqItem question="What is the process for making a purchase?">
                                 <ul>
-                                    <li>Fill out the <b
-                                        style={{
-                                            color: 'white',
-                                            textDecoration: 'underline',
-                                            cursor: 'pointer'
-                                        }}
-                                        onClick={handleOpenDialog}
-                                    >Buy now form</b>.</li>
-                                    <li>You will get a license agreement that you can sign online.</li>
-                                    <li>You will get an invoice via stripe.com.</li>
-                                    <li>After payment you get the access token that you can use to add the Premium plugins to your project with <a href="https://www.npmjs.com/package/rxdb-premium" target="_blank">these instructions</a>.</li>
+                                    <li>Fill out the form by clicking one of the buttons above.</li>
+                                    <li>You will receive a license agreement to sign via email.</li>
+                                    <li>You will receive an invoice to pay.</li>
+                                    <li>You will receive an access token to add the Premium plugins to your project following <a href="https://www.npmjs.com/package/rxdb-premium" target="_blank">these instructions</a>.</li>
                                 </ul>
-                            </details>
-
-                            <details>
-                                <summary>Do I need the Premium Plugins?</summary>
-                                RxDB Core is open source and many use cases can be implemented with the Open Core part of
-                                RxDB. There are many{' '}
-                                <a href="/rx-storage.html" target="_blank">
-                                    RxStorage
-                                </a>{' '}
-                                options and all core plugins that are required for replication, schema
-                                validation, encryption and so on, are totally free. As soon as your
-                                application is more than a side project you can consider using the premium plugins as an easy way
-                                to improve your applications performance and reduce the build size.
-                                <br />
-                                The main benefit of the Premium Plugins is <b>performance</b>. The
-                                Premium RxStorage implementations have a better performance so reading
-                                and writing data is much faster especially on low-end devices. You can
-                                find a performance comparison{' '}
-                                <a href="/rx-storage-performance.html" target="_blank">
-                                    here
-                                </a>
-                                . Also there are additional Premium Plugins that can be used to further
-                                optimize the performance of your application like the{' '}
-                                <a href="/query-optimizer.html" target="_blank">
-                                    Query Optimizer
-                                </a>{' '}
-                                or the{' '}
-                                <a href="/rx-storage-sharding.html" target="_blank">
-                                    Sharding
-                                </a>{' '}
-                                plugin.
-                            </details>
+                            </FaqItem>
                             {/* <details>
                                 <summary>Why is it not for free?</summary>
                                 The development of RxDB started in 2016 and after all these years it
@@ -691,8 +272,7 @@ export default function Premium() {
                                 that RxDB is a <b>future proof</b> tech stack to build on which lets
                                 RxDB stand out compared to similar technologies.
                             </details> */}
-                            <details>
-                                <summary>Can I get a free trial period?</summary>
+                            <FaqItem question="Can I get a free trial period?">
                                 <ul>
                                     <li>
                                         We do not currently offer a free trial. Instead, we encourage you to
@@ -706,7 +286,7 @@ export default function Premium() {
                                         Premium licenses are provided on an <b>annual basis</b>.
                                     </li>
                                 </ul>
-                            </details>
+                            </FaqItem>
                             {/* <details>
                                 <summary>Why is it not cheaper?</summary>
                                 The price of the Premium Plugins is chosen in way that ensures that
@@ -717,13 +297,11 @@ export default function Premium() {
                                 to do that and rely on the traditional client-server stack. So RxDB
                                 cannot be sold to that many people which increases the price.
                             </details> */}
-                            <details>
-                                <summary>Can I install/build the premium plugins in my CI?</summary>
+                            <FaqItem question="Can I install/build the premium plugins in my CI?">
                                 Yes, you can safely install and use the Premium Plugins in your CI
                                 without additional payment.
-                            </details>
-                            <details>
-                                <summary>Which payment methods are accepted?</summary>
+                            </FaqItem>
+                            <FaqItem question="Which payment methods are accepted?">
                                 <b>Stripe.com</b> is used as payment processor so most known payment
                                 options like credit card, PayPal, SEPA transfer and others are
                                 available. A list of all options can be found{' '}
@@ -735,7 +313,7 @@ export default function Premium() {
                                     here
                                 </a>
                                 .
-                            </details>
+                            </FaqItem>
                             {/* <details>
                                 <summary>Can I get a discount?</summary>
                                 Discounts are provided for people that have made a significant
@@ -750,61 +328,26 @@ export default function Premium() {
                                 </a>{' '}
                                 to get 2 years access to the Premium Plugins.
                             </details> */}
-                            <details>
-                                <summary>
-                                    Is there any tracking code inside of the premium plugins?
-                                </summary>
+                            <FaqItem question="Is there any tracking code inside of the premium plugins?">
                                 No, the premium plugins themself do not contain any tracking code. When
                                 you build your application with RxDB and deploy it to production, it
                                 will not make requests from your users to any RxDB server.
-                            </details>
-                            <details>
-                                <summary>
-                                    Can I add more Premium Packages later if I've already purchased some?
-                                </summary>
-                                Yes! You can upgrade or add additional Premium Packages at any time.
-                                When you decide to purchase more, we'll calculate a fair upgrade price,
-                                meaning you only pay the difference between your existing purchase and the new package total.
+                            </FaqItem>
+                            <FaqItem question="Can I upgrade to a higher tier later?">
+                                Yes! You can upgrade to a higher tier at any time.
+                                When you decide to upgrade, we'll calculate a fair upgrade price,
+                                meaning you only pay the difference between your existing tier and the new tier.
                                 <br />
-                                Your previous payments are fully credited, so you never pay twice for the same plugins.
-                            </details>
-                            <details>
-                                <summary>Can I get a discount?</summary>
-                                There are multiple ways to get a discount:
-                                <ul>
-                                    <li>
-                                        <h5>Contribute to the RxDB github repository</h5>
-                                        <p>If you have made significant contributions to the RxDB github repository, you can apply for a discount depending on your contribution.</p>
-                                    </li>
-                                    <li>
-                                        <h5>Get 25% off by writing about how you use RxDB</h5>
-                                        <p>
-                                            On your company/project website, publish an article/blogpost about how you use RxDB in your project.
-                                            Include how your setup looks like,
-                                            how you use RxDB in that setup and what problems you had and how did you overcome them.
-                                            You also need to link to the RxDB website or documentation pages.
-                                        </p>
-                                    </li>
-                                    <li>
-                                        <h5>Be active in the RxDB community</h5>
-                                        <p>If you are active in the RxDB community and discord channel by helping others out or creating educational content like videos and tutorials, feel free to apply for a discount.</p>
-                                    </li>
-                                    <li>
-                                        <h5>Solve one of the free-premium-tasks</h5>
-                                        <p>
-                                            For private personal projects there is the
-                                            option to solve one of the
-                                            {' '}<a
-                                                href="https://github.com/pubkey/rxdb/blob/master/orga/premium-tasks.md"
-                                                target="_blank"
-                                            >
-                                                Premium Tasks
-                                            </a>{' '}
-                                            to get a free 2 years access to the Premium Plugins.
-                                        </p>
-                                    </li>
-                                </ul>
-                            </details>
+                                Your previous payments are fully credited towards the new license.
+                            </FaqItem>
+                            <FaqItem question="Can I get a discount?">
+                                We only offer discounts to developers who publicly speak about RxDB or are technical influencers.
+                                If you give talks at conferences, create educational content for a large audience, or can otherwise help spread the word about RxDB, please reach out to discuss a potential discount.
+                            </FaqItem>
+                            <FaqItem question="Why do I have to pay taxes?">
+                                Taxation depends on your country and entity type. We recommend that you add a correct address and, importantly, your Tax ID when filling out the form.
+                            </FaqItem>
+                            </Faq>
                         </div>
                     </div>
 
@@ -828,23 +371,19 @@ export default function Premium() {
                             </BrowserOnly>
                         </div>
                     </div> */}
+                    {/* Commented out: the "RxDB Premium Plugins Overview" section was confusing for users.
                     <div className="block dark">
                         <div className="content centered">
                             <h2>
                                 RxDB Premium Plugins <b>Overview</b>
                             </h2>
-                            {/* <p style={{ width: '80%' }}>
-                                RxDB's premium plugins offer advanced features and optimizations that enhance application <b>performance</b>{' '}
-                                and are backed by dedicated support and regular updates. Using the premium plugins is recommended for users
-                                that use RxDB in a professional context.
-                            </p> */}
                             <div className="premium-blocks">
                                 <a href="/rx-storage-indexeddb.html" target="_blank">
                                     <div className="premium-block hover-shadow-middle bg-gradient-right-top">
                                         <div className="premium-block-inner">
                                             <h4>RxStorage IndexedDB</h4>
                                             <p>
-                                                A storage for browsers based on <b>IndexedDB</b>. Has the best latency on writes and smallest build size.
+                                                A storage for browsers based on <b>IndexedDB</b>. It is the most reliable browser storage and has the smallest build size.
                                             </p>
                                         </div>
                                     </div>
@@ -1014,7 +553,7 @@ export default function Premium() {
                             </div>
                         </div>
                     </div>
-                    <BuyFormDialog open={open} onClose={handleClose} />
+                    */}
                 </main>
             </Layout >
         </>
@@ -1023,14 +562,3 @@ export default function Premium() {
 // function getConverterUrl(price: number) {
 //     return 'https://www.xe.com/en/currencyconverter/convert/?Amount=' + price + '&From=EUR&To=USD';
 // }
-
-
-// components
-function BuyFormDialog({ onClose, open }) {
-    return <IframeFormModal
-        onClose={onClose}
-        open={open}
-        iframeUrl='https://webforms.pipedrive.com/f/ccHQ5wi8dHxdFgcxEnRfXaXv2uTGnLNwP4tPAGO3hgSFan8xa5j7Kr3LH5OXzWQo2T'
-        eventId='buy_form'
-    />;
-}

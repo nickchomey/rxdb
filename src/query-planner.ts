@@ -1,6 +1,11 @@
 import { countUntilNotMatching } from './plugins/utils/index.ts';
 import { newRxError } from './rx-error.ts';
 import { getSchemaByObjectPath } from './rx-schema-helper.ts';
+import { getStringLengthOfIndexNumber } from './custom-index.ts';
+import {
+    INDEX_MAX,
+    INDEX_MIN
+} from './query-planner-bounds.ts';
 import type {
     FilledMangoQuery,
     MangoQuerySelector,
@@ -11,18 +16,16 @@ import type {
     RxQueryPlanerOpts
 } from './types/index.d.ts';
 
-export const INDEX_MAX = String.fromCharCode(65535);
+export {
+    INDEX_MAX,
+    INDEX_MIN
+};
 
 /**
- * Do not use -Infinity here because it would be
- * transformed to null on JSON.stringify() which can break things
- * when the query plan is sent to the storage as json.
- * @link https://stackoverflow.com/a/16644751
- * Notice that for IndexedDB IDBKeyRange we have
- * to transform the value back to -Infinity
- * before we can use it in IDBKeyRange.bound.
+ * The biggest single character string that is sorted
+ * before all strings that start with INDEX_MAX.
  */
-export const INDEX_MIN = Number.MIN_SAFE_INTEGER;
+const INDEX_MAX_LOWER_BOUND = String.fromCharCode(65534);
 
 /**
  * Returns the query plan which contains
@@ -52,19 +55,36 @@ export function getQueryPlan<RxDocType>(
      * because their selector operators specify that in all cases all matching docs
      * would have the same value.
      * For example the boolean field _deleted or enum fields.
+     * Same goes for string and number fields that are matched with $eq
+     * to a string or number value.
+     * @performance Not having these fields in the compare strings
+     * makes it possible to use the index order as sort order
+     * so that the storage does not have to re-sort the results.
      */
     const sortIrrelevevantFields = new Set();
     Object.keys(selector).forEach(fieldName => {
         const schemaPart = getSchemaByObjectPath(schema, fieldName);
+        const fieldSelector = (selector as any)[fieldName];
         if (
-            schemaPart &&
-            (
-                schemaPart.type === 'boolean' ||
-                schemaPart.enum
-            ) &&
-            Object.prototype.hasOwnProperty.call((selector as any)[fieldName], '$eq')
+            !schemaPart ||
+            !Object.prototype.hasOwnProperty.call(fieldSelector, '$eq')
+        ) {
+            return;
+        }
+        if (
+            schemaPart.type === 'boolean' ||
+            schemaPart.enum
         ) {
             sortIrrelevevantFields.add(fieldName);
+        } else if (
+            schemaPart.type === 'string' ||
+            schemaPart.type === 'number' ||
+            schemaPart.type === 'integer'
+        ) {
+            const eqValueType = typeof fieldSelector.$eq;
+            if (eqValueType === 'string' || eqValueType === 'number') {
+                sortIrrelevevantFields.add(fieldName);
+            }
         }
     });
 
@@ -84,7 +104,11 @@ export function getQueryPlan<RxDocType>(
     indexes.forEach((index) => {
         let inclusiveEnd = true;
         let inclusiveStart = true;
+        let hasIndexMaxSelectorValue = false;
+        let hasValueOfOtherType = false;
+        let rangeIsEmpty = false;
         const opts: RxQueryPlanerOpts[] = index.map(indexField => {
+            const schemaPart = getSchemaByObjectPath(schema, indexField);
             const matcher = (selector as any)[indexField];
             const operators = matcher ? Object.keys(matcher) : [];
 
@@ -104,10 +128,40 @@ export function getQueryPlan<RxDocType>(
                 operators.forEach(operator => {
                     if (LOGICAL_OPERATORS.has(operator)) {
                         const operatorValue = matcher[operator];
+                        if (
+                            schemaPart &&
+                            operatorValue !== null &&
+                            typeof operatorValue !== getJsTypeOfSchemaType(schemaPart.type)
+                        ) {
+                            hasValueOfOtherType = true;
+                        }
                         const partialOpts = getMatcherQueryOpts(operator, operatorValue);
                         matcherOpts = Object.assign(matcherOpts, partialOpts);
+                    } else if (operator === '$in') {
+                        const partialOpts = getInQueryRangeOpts(matcher[operator]);
+                        if (partialOpts) {
+                            matcherOpts = Object.assign(matcherOpts, partialOpts);
+                        }
                     }
                 });
+
+                /**
+                 * A selector value that is equal to INDEX_MAX cannot be
+                 * told apart from the "no bound" marker in the query plan.
+                 * As upper bound the marker already spans all values.
+                 * As lower bound the next smaller string is used instead.
+                 * The range is then wider than the selector,
+                 * so the query matcher has to filter the results.
+                 */
+                if (matcherOpts.startKey === INDEX_MAX) {
+                    matcherOpts.startKey = INDEX_MAX_LOWER_BOUND;
+                    matcherOpts.inclusiveStart = true;
+                    hasIndexMaxSelectorValue = true;
+                }
+                if (matcherOpts.endKey === INDEX_MAX) {
+                    matcherOpts.inclusiveEnd = true;
+                    hasIndexMaxSelectorValue = true;
+                }
             }
 
             // fill missing attributes
@@ -124,6 +178,49 @@ export function getQueryPlan<RxDocType>(
                 matcherOpts.inclusiveEnd = true;
             }
 
+            /**
+             * A query value can be any number, also one that is outside
+             * of the schema minimum/maximum or between two steps of the
+             * index precision. getNumberIndexString() cannot represent
+             * these values, so a lower bound is moved up and an upper bound
+             * is moved down to the next representable value, which is then inclusive.
+             * When no representable value is left between the bounds, the range is empty.
+             */
+            if (
+                schemaPart &&
+                (schemaPart.type === 'number' || schemaPart.type === 'integer') &&
+                typeof schemaPart.minimum === 'number' &&
+                typeof schemaPart.maximum === 'number' &&
+                typeof schemaPart.multipleOf === 'number'
+            ) {
+                const startKey = matcherOpts.startKey;
+                const endKey = matcherOpts.endKey;
+                const hasStart = typeof startKey === 'number' && startKey !== INDEX_MIN;
+                const hasEnd = typeof endKey === 'number' && endKey !== INDEX_MIN;
+                if (hasStart || hasEnd) {
+                    const parsedLengths = getStringLengthOfIndexNumber(schemaPart);
+                    let start = parsedLengths.minimum;
+                    let end = parsedLengths.maximum;
+                    if (hasStart) {
+                        start = Math.max(start, roundToIndexStep(parsedLengths, startKey as number, Math.ceil));
+                        if (start !== startKey) {
+                            matcherOpts.startKey = start;
+                            matcherOpts.inclusiveStart = true;
+                        }
+                    }
+                    if (hasEnd) {
+                        end = Math.min(end, roundToIndexStep(parsedLengths, endKey as number, Math.floor));
+                        if (end !== endKey) {
+                            matcherOpts.endKey = end;
+                            matcherOpts.inclusiveEnd = true;
+                        }
+                    }
+                    if (start > end) {
+                        rangeIsEmpty = true;
+                    }
+                }
+            }
+
             if (inclusiveStart && !matcherOpts.inclusiveStart) {
                 inclusiveStart = false;
             }
@@ -135,8 +232,19 @@ export function getQueryPlan<RxDocType>(
         });
 
 
-        const startKeys = opts.map(opt => opt.startKey);
-        const endKeys = opts.map(opt => opt.endKey);
+        /**
+         * When the number bounds of one field cannot match any value,
+         * no document matches the query. The bounds of the other fields
+         * of a compound index would still span documents, so the plan
+         * gets a range that is empty for every index and every storage:
+         * it starts after the highest key and ends before the lowest key.
+         */
+        if (rangeIsEmpty) {
+            inclusiveStart = false;
+            inclusiveEnd = false;
+        }
+        const startKeys = rangeIsEmpty ? index.map(() => INDEX_MAX) : opts.map(opt => opt.startKey);
+        const endKeys = rangeIsEmpty ? index.map(() => INDEX_MIN) : opts.map(opt => opt.endKey);
 
         /**
          * Compute the index compare string once per index,
@@ -157,9 +265,17 @@ export function getQueryPlan<RxDocType>(
             inclusiveEnd,
             inclusiveStart,
             sortSatisfiedByIndex: !hasDescSorting && optimalSortIndexCompareString === indexCompareString,
-            selectorSatisfiedByIndex: isSelectorSatisfiedByIndex(index, query.selector, startKeys, endKeys)
+            selectorSatisfiedByIndex: rangeIsEmpty || (
+                !hasIndexMaxSelectorValue &&
+                !hasValueOfOtherType &&
+                isSelectorSatisfiedByIndex(index, query.selector, startKeys, endKeys)
+            )
         };
-        const quality = rateQueryPlan(
+        /**
+         * A plan with an empty range reads no documents,
+         * so no other index can be better.
+         */
+        const quality = rangeIsEmpty ? Infinity : rateQueryPlan(
             schema,
             query,
             queryPlan
@@ -185,6 +301,30 @@ export function getQueryPlan<RxDocType>(
     }
 
     return currentBestQueryPlan;
+}
+
+/**
+ * Rounds a query value that lies between two steps of the index precision
+ * to the next step with the given rounding function.
+ * A value is a step when it is the same number as the step
+ * that is nearest to it, like 1.1 for a multipleOf of 0.1.
+ * A value like 0.1 + 0.2 is not a step because it is
+ * bigger than 0.3, so it is rounded like any other value.
+ */
+function roundToIndexStep(
+    parsedLengths: ReturnType<typeof getStringLengthOfIndexNumber>,
+    value: number,
+    round: (value: number) => number
+): number {
+    const multiplier = parsedLengths.multiplier;
+    const scaled = value * multiplier;
+    return Math.round(scaled) / multiplier === value ?
+        value :
+        round(scaled) / multiplier;
+}
+
+function getJsTypeOfSchemaType(schemaType: any): string {
+    return schemaType === 'integer' ? 'number' : schemaType;
 }
 
 export const LOGICAL_OPERATORS = new Set(['$eq', '$gt', '$gte', '$lt', '$lte']);
@@ -231,7 +371,10 @@ export function isSelectorSatisfiedByIndex(
         let lastUpperLogicOp: string | undefined;
 
         for (const op of operationKeys) {
-            if (!LOGICAL_OPERATORS.has(op)) {
+            if (
+                !LOGICAL_OPERATORS.has(op) ||
+                (operation as any)[op] === null
+            ) {
                 return false;
             }
             if (LOWER_BOUND_LOGICAL_OPERATORS.has(op)) {
@@ -308,6 +451,54 @@ export function isSelectorSatisfiedByIndex(
     return true;
 }
 
+/**
+ * $in can use an index by scanning the range between the
+ * smallest and the largest of the given values.
+ * That range can contain non-matching documents, so the
+ * selector is never satisfied by the index alone and the
+ * query matcher must still filter the results.
+ * Only homogeneous arrays of strings or finite numbers are
+ * used because min/max is not defined across mixed types.
+ * @link https://github.com/pubkey/rxdb/issues/8631
+ */
+export function getInQueryRangeOpts(
+    operatorValue: any
+): Partial<RxQueryPlanerOpts> | undefined {
+    if (
+        !Array.isArray(operatorValue) ||
+        operatorValue.length === 0
+    ) {
+        return undefined;
+    }
+    const valueType = typeof operatorValue[0];
+    if (valueType !== 'string' && valueType !== 'number') {
+        return undefined;
+    }
+    let min = operatorValue[0];
+    let max = operatorValue[0];
+    for (let i = 0; i < operatorValue.length; i++) {
+        const value = operatorValue[i];
+        if (
+            typeof value !== valueType ||
+            (valueType === 'number' && !isFinite(value))
+        ) {
+            return undefined;
+        }
+        if (value < min) {
+            min = value;
+        }
+        if (value > max) {
+            max = value;
+        }
+    }
+    return {
+        startKey: min,
+        endKey: max,
+        inclusiveStart: true,
+        inclusiveEnd: true
+    };
+}
+
 export function getMatcherQueryOpts(
     operator: string,
     operatorValue: any
@@ -367,7 +558,7 @@ export function rateQueryPlan<RxDocType>(
     const nonMinKeyCount = countUntilNotMatching(queryPlan.startKeys, keyValue => keyValue !== INDEX_MIN && keyValue !== INDEX_MAX);
     addQuality(nonMinKeyCount * pointsPerMatchingKey);
 
-    const nonMaxKeyCount = countUntilNotMatching(queryPlan.startKeys, keyValue => keyValue !== INDEX_MAX && keyValue !== INDEX_MIN);
+    const nonMaxKeyCount = countUntilNotMatching(queryPlan.endKeys, keyValue => keyValue !== INDEX_MAX && keyValue !== INDEX_MIN);
     addQuality(nonMaxKeyCount * pointsPerMatchingKey);
 
     const equalKeyCount = countUntilNotMatching(queryPlan.startKeys, (keyValue, idx) => {

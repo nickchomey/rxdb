@@ -1,7 +1,7 @@
 ---
-title: RxDB Dexie.js Database - Fast, Reactive, Sync with Any Backend
+title: Dexie.js RxStorage - Store RxDB Data in IndexedDB with Dexie.js
 slug: rx-storage-dexie.html
-description: Use Dexie.js to power RxDB in the browser. Enjoy quick setup, Dexie addons, and reliable storage for small apps or prototypes.
+description: Dexie.js is a wrapper library around IndexedDB. The Dexie.js RxStorage runs RxDB on top of it and adds schemas, reactive queries and sync with any backend. It is free and fits prototypes and small apps.
 image: /headers/rx-storage-dexie.jpg
 ---
 
@@ -9,19 +9,20 @@ import { PerformanceChart } from '@site/src/components/performance-chart';
 import { PERFORMANCE_DATA_BROWSER, PERFORMANCE_METRICS } from '@site/src/components/performance-data';
 
 import {Steps} from '@site/src/components/steps';
+import {Faq, FaqItem} from '@site/src/components/faq';
+import { HeadlineWithIcon } from '@site/src/components/headline-with-icon';
 
-# RxStorage Dexie.js
+# <HeadlineWithIcon h1 icon={<img src="/files/icons/dexie.svg" alt="Dexie.js" />}>RxStorage Dexie.js</HeadlineWithIcon>
 
 To store the data inside of and [RxDB Database](./rx-database.md) in IndexedDB in the [browser](./articles/browser-database.md), you can use the [Dexie.js](https://github.com/dexie/Dexie.js) based [RxStorage](./rx-storage.md). Dexie.js is a minimal wrapper around IndexedDB and the Dexie.js RxStorage wraps that again to use it for an RxDB database in the browser. For side projects and prototypes that run in a browser, you should use the dexie RxStorage as a default.
 
 ## Dexie.js vs IndexedDB Storage
 
-While Dexie.js [RxStorage](./rx-storage.md) can be used for free, most professional projects should switch to our **premium [IndexedDB RxStorage](./rx-storage-indexeddb.md) 👑** in production:
+While Dexie.js [RxStorage](./rx-storage.md) can be used for free, most professional projects should switch to our **premium [IndexedDB RxStorage](./rx-storage-indexeddb.md) <PremiumIcon />** in production:
 
 - It is faster and reduces build size by up to **36%**.
 - It has a way [better performance](./rx-storage-performance.md) on reads and writes.
-- It stores attachments data as binary instead of base64 which reduces used space by 33%.
-- It does not use a [Batched Cursor](./slow-indexeddb.md#batched-cursor) or [custom indexes](./slow-indexeddb.md#custom-indexes) which makes queries slower compared to the [IndexedDB RxStorage](./rx-storage-indexeddb.md).
+- It uses a [Batched Cursor](./slow-indexeddb.md#batched-cursor) and [custom indexes](./slow-indexeddb.md#custom-indexes), which the Dexie.js RxStorage does not use. This makes queries faster.
 - It supports **non-required indexes** which is [not possible](https://github.com/pubkey/rxdb/pull/6643#issuecomment-2505310082) with Dexie.js.
 - It runs in a **WAL-like mode** (similar to SQLite) for faster writes and improved responsiveness.
 - It support the [Storage Buckets API](./rx-storage-indexeddb.md#storage-buckets)
@@ -38,7 +39,7 @@ import { getRxStorageDexie } from 'rxdb/plugins/storage-dexie';
 
 ### Create a Database
 ```ts
-const db = await createRxDatabase({
+const myDatabase = await createRxDatabase({
     name: 'exampledb',
     storage: getRxStorageDexie()
 });
@@ -55,14 +56,13 @@ import { createRxDatabase } from 'rxdb/plugins/core';
 import { getRxStorageDexie } from 'rxdb/plugins/storage-dexie';
 
 //> npm install fake-indexeddb --save
-const fakeIndexedDB = require('fake-indexeddb');
-const fakeIDBKeyRange = require('fake-indexeddb/lib/FDBKeyRange');
+import { indexedDB, IDBKeyRange } from 'fake-indexeddb';
 
-const db = await createRxDatabase({
+const myDatabase = await createRxDatabase({
     name: 'exampledb',
     storage: getRxStorageDexie({
-        indexedDB: fakeIndexedDB,
-        IDBKeyRange: fakeIDBKeyRange
+        indexedDB,
+        IDBKeyRange
     })
 });
 
@@ -70,10 +70,10 @@ const db = await createRxDatabase({
 
 ## Using Dexie Addons
 
-Dexie.js has its own plugin system with [many plugins](https://dexie.org/docs/DerivedWork#known-addons) for encryption, replication or other use cases. With the Dexie.js `RxStorage` you can use the same plugins by passing them to the `getRxStorageDexie()` function.
+Dexie.js has its own plugin system with [many plugins](https://dexie.org/docs/DerivedWork#known-addons) for [encryption](./encryption.md), replication or other use cases. With the Dexie.js `RxStorage` you can use the same plugins by passing them to the `getRxStorageDexie()` function.
 
 ```ts
-const db = await createRxDatabase({
+const myDatabase = await createRxDatabase({
     name: 'exampledb',
     storage: getRxStorageDexie({
         addons: [ /* Your Dexie.js plugins */ ]
@@ -134,7 +134,7 @@ const storage = getRxStorageDexie({
 #### Create an RxDB Database
 
 ```ts
-const db = await createRxDatabase({
+const myDatabase = await createRxDatabase({
   name: 'mydb',
   storage
 });
@@ -163,7 +163,7 @@ import { createRxDatabase } from 'rxdb/plugins/core';
 #### Create an RxDB Database with the Dexie Storage
 
 ```ts
-const db = await createRxDatabase({
+const myDatabase = await createRxDatabase({
   name: 'mydb',
   storage: getRxStorageDexie()
 });
@@ -172,8 +172,8 @@ const db = await createRxDatabase({
 #### Add a Collection
 
 ```ts
-await db.addCollections({
-    humans: {
+await myDatabase.addCollections({
+    todos: {
         schema: {
             version: 0,
             type: 'object',
@@ -181,9 +181,9 @@ await db.addCollections({
             properties: {
                 id: { type: 'string', maxLength: 100 },
                 name: { type: 'string' },
-                age: { type: 'number' }
-              },
-            required: ['id', 'name']
+                done: { type: 'boolean', default: false }
+            },
+            required: ['id', 'name', 'done']
         }
     }
 });
@@ -194,9 +194,9 @@ await db.addCollections({
 ```ts
 const replicationState = replicateCouchDB({
   replicationIdentifier: 'my-couchdb-replication',
-  collection: db.humans,
+  collection: myDatabase.todos,
   // The URL to your CouchDB endpoint
-  url: 'http://example.com/db/humans'
+  url: 'http://example.com/db/todos'
 });
 ```
 
@@ -208,7 +208,7 @@ Dexie.js offers a feature called `liveQuery` which automatically updates query r
 
 ## Disabling the non-premium console log
 
-We want to be transparent with our community, and you'll notice a console message when using the free Dexie.js based RxStorage implementation. This message serves to inform you about the availability of faster storage solutions within our [👑 Premium Plugins](/premium/). We understand that this might be a minor inconvenience, and we sincerely apologize for that. However, maintaining and improving RxDB requires substantial resources, and our premium users help us ensure its sustainability. If you find value in RxDB and wish to remove this message, we encourage you to explore our premium storage options, which are optimized for professional use and production environments. Thank you for your understanding and support.
+We want to be transparent with our community, and you'll notice a console message when using the free Dexie.js based RxStorage implementation. This message serves to inform you about the availability of faster storage solutions within our [<PremiumIcon /> Premium Plugins](/premium/). We understand that this might be a minor inconvenience, and we sincerely apologize for that. However, maintaining and improving RxDB requires substantial resources, and our premium users help us ensure its sustainability. If you find value in RxDB and wish to remove this message, we encourage you to explore our premium storage options, which are optimized for professional use and production environments. Thank you for your understanding and support.
 
 If you already have premium access and want to use the Dexie.js [RxStorage](./rx-storage.md) without the log, you can call the `setPremiumFlag()` function to disable the log.
 
@@ -225,8 +225,10 @@ The performance of the Dexie.js RxStorage is good enough for most use cases but 
 
 ## FAQ
 
-<details>
-<summary>What is Dexie.js and what advantages does it offer over raw IndexedDB?</summary>
+<Faq>
+<FaqItem question="What is Dexie.js and what advantages does it offer over raw IndexedDB?">
 
 Dexie.js is a minimalist, Promise-based wrapper engineered specifically to resolve the notoriously complex callback-driven API of standard IndexedDB. It offers significant advantages over raw IndexedDB by providing an intuitive chainable query API, a far simpler database schema definition process, and extremely robust transaction management. However, Dexie lacks advanced querying capabilities found in Document-oriented NoSQL databases, such as deep-nested JSON querying and comprehensive MongoDB-style selectors. **[RxDB](./rx-database.md)**, which can use Dexie securely as its underlying storage engine, compensates for these limitations by providing a fully reactive advanced NoSQL query engine, robust cross-platform offline replication protocols, and built-in field encryption features that Dexie inherently lacks.
-</details>
+
+</FaqItem>
+</Faq>

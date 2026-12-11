@@ -5,14 +5,12 @@ description: Unleash the power of embedded databases with RxDB. Explore real-tim
 image: /headers/embedded-database.jpg
 ---
 
+import {Faq, FaqItem} from '@site/src/components/faq';
+
 # Using RxDB as an Embedded Database
 In modern UI applications, efficient data storage is a crucial aspect for seamless user experiences. One powerful solution for achieving this is by utilizing an embedded database. In this article, we will explore the concept of an embedded database and delve into the benefits of using [RxDB](https://rxdb.info/) as an embedded database in UI applications. We will also discuss why RxDB stands out as a robust choice for real-time applications with embedded database functionality.
 
-<center>
-    <a href="https://rxdb.info/">
-        <img src="../files/logo/rxdb_javascript_database.svg" alt="JavaScript Embedded Database" width="220" />
-    </a>
-</center>
+<RxdbLogo alt="JavaScript Embedded Database" />
 
 ## What is an Embedded Database?
 An embedded database refers to a client-side database system that is integrated directly within an application. It is designed to operate within the client environment, such as a web browser or a [mobile](./mobile-database.md) app. This approach eliminates the need for a separate database server and allows the database to run locally on the client device.
@@ -20,7 +18,7 @@ An embedded database refers to a client-side database system that is integrated 
 ## Embedded Database in UI Applications
 In the context of UI applications, an embedded database serves as a local data storage solution. It enables applications to efficiently manage data, facilitate real-time updates, and enhance performance. Let's explore some of the benefits of using an embedded database compared to a traditional server database:
 
-- Replicating the database state becomes easier: Implementing real-time data synchronization and replication is simpler with an embedded database compared to complex REST routes. The embedded nature allows for efficient replication of the database state across multiple instances of the application.
+- Replicating the database state becomes easier: Implementing real-time data synchronization and [replication](../replication.md) is simpler with an embedded database compared to complex REST routes. The embedded nature allows for efficient replication of the database state across multiple instances of the application.
 - Using the database for caching: An embedded database can be utilized for caching frequently accessed data. This caching mechanism enhances performance and reduces the need for repeated network requests, resulting in faster data retrieval.
 - Building real-time applications is easier with local data: By leveraging local data storage, real-time applications can easily update the user interface in response to data changes. This approach simplifies the development of real-time features and enhances the responsiveness of the application.
 - Store local data with [encryption](../encryption.md): Embedded databases, like RxDB, offer the ability to store local data with encryption. This ensures that sensitive information remains protected even when stored locally on the client device.
@@ -47,12 +45,33 @@ RxDB is a JavaScript-based embedded database that offers numerous advantages for
 - Flexible Storage Layer and Cross-Platform Compatibility: RxDB provides a flexible storage layer that can be reused across various platforms, including [Electron.js](../electron-database.md), [React Native](../react-native-database.md), hybrid apps (via Capacitor.js), and browsers. This cross-platform compatibility simplifies development and enables code reuse across different environments.
 - Replication Algorithm for Backend Compatibility: RxDB's replication algorithm is open-source and can be made compatible with various backend solutions, such as self-hosted servers, Firebase, [CouchDB](../replication-couchdb.md), NATS, WebSockets, and more. This flexibility allows developers to choose their preferred backend infrastructure while benefiting from RxDB's embedded database capabilities.
 
-<center>
-    <a href="https://rxdb.info/">
-        <img src="../files/logo/rxdb_javascript_database.svg" alt="JavaScript Embedded Database" width="220" />
-    </a>
-</center>
+<RxdbLogo alt="JavaScript Embedded Database" />
 
+
+## FAQ
+
+<Faq>
+<FaqItem question="What is an embedded database?">
+
+An embedded database runs inside the process of the application instead of as a separate server. The application calls it through a library, and the data is stored in local files or in the storage of the runtime. SQLite, LevelDB, and RxDB are embedded databases. PostgreSQL and MongoDB are client-server databases.
+
+</FaqItem>
+<FaqItem question="What is the difference between an embedded database and a client-server database?">
+
+A client-server database runs as its own process and is reached over a network connection, so many applications can share it. An embedded database has no network hop and needs no installation, but it serves one application on one device. To share the data between devices, an embedded database needs a sync layer, like the RxDB [Sync Engine](../replication.md).
+
+</FaqItem>
+<FaqItem question="Which embedded database can I use in Node.js?">
+
+SQLite is available in Node.js through the built-in `node:sqlite` module and through libraries like `better-sqlite3`. LevelDB is a key-value option. RxDB runs in [Node.js](../nodejs-database.md) with the [Filesystem Node](../rx-storage-filesystem-node.md), [SQLite](../rx-storage-sqlite.md), or [memory](../rx-storage-memory.md) storage, and stores JSON documents with a schema.
+
+</FaqItem>
+<FaqItem question="Is there an embedded NoSQL database for JavaScript?">
+
+Yes. RxDB is an embedded NoSQL database that stores JSON documents and runs in browsers, Node.js, Electron, React Native, and Capacitor with the same API. Queries use the MongoDB-style Mango syntax and can be [observed](../rx-query.md).
+
+</FaqItem>
+</Faq>
 
 ## Follow Up
 To further explore [RxDB](https://rxdb.info/) and leverage its capabilities as an embedded database, the following resources can be helpful:

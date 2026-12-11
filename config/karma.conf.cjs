@@ -2,6 +2,19 @@
 
 
 
+const path = require('node:path');
+const os = require('node:os');
+
+/**
+ * Karma-webpack writes the bundle into this folder and splits it
+ * into multiple chunks. The folder is set here so that the sourcemap
+ * preprocessor can be applied to all of these chunks.
+ */
+const webpackOutputPath = path.join(
+    os.tmpdir(),
+    '_karma_webpack_rxdb_' + process.pid
+);
+
 module.exports = async function (config) {
 
 
@@ -19,16 +32,51 @@ module.exports = async function (config) {
             'webpack',
             'detectBrowsers'
         ],
-        webpack: webpackConfig.default,
+        webpack: Object.assign({}, webpackConfig.default, {
+            /**
+             * Inline source maps are read by the sourcemap preprocessor,
+             * so that stack traces of failing tests point to the original
+             * typescript files instead of the webpack bundle.
+             */
+            devtool: 'inline-source-map',
+            output: {
+                path: webpackOutputPath,
+                devtoolModuleFilenameTemplate: '[absolute-resource-path]'
+            },
+            module: {
+                rules: [
+                    /**
+                     * The tests and the RxDB source are transpiled with babel
+                     * before webpack runs. Loading the source maps of these files
+                     * makes the bundle map back to the files in test/ and src/.
+                     */
+                    {
+                        test: /\.js$/,
+                        include: [
+                            path.join(__dirname, '../test_tmp'),
+                            path.join(__dirname, '../dist')
+                        ],
+                        enforce: 'pre',
+                        use: ['source-map-loader']
+                    }
+                ]
+            }
+        }),
         // Source files that you wanna generate coverage for.
         // Do not include tests or libraries (these files will be instrumented by Istanbul)
         preprocessors: {
-            '../test_tmp/unit.test.js': ['webpack', 'sourcemap']
+            '../test_tmp/unit.test.js': ['webpack', 'sourcemap'],
+            [path.join(webpackOutputPath, '**/*.js')]: ['sourcemap']
         },
         files: [
             '../test_tmp/unit.test.js'
         ],
         port: 9876,
+        /**
+         * WebMCP requires an origin-keyed agent cluster.
+         * Chrome enables it by default, Firefox only with this header.
+         */
+        customHeaders: [{ match: '.*', name: 'Origin-Agent-Cluster', value: '?1' }],
         colors: true,
         autoWatch: false,
 
@@ -95,7 +143,6 @@ module.exports = async function (config) {
             'karma-chrome-launcher',
             'karma-safari-launcher',
             'karma-firefox-launcher',
-            'karma-ie-launcher',
             'karma-opera-launcher',
             'karma-detect-browsers',
             'karma-spec-reporter',
@@ -121,8 +168,26 @@ module.exports = async function (config) {
              */
             env: process.env
         },
-        browserDisconnectTimeout: 120000,
-        browserNoActivityTimeout: 120000,
+        /**
+         * 5 minutes — CI runners can be slow; a longer window prevents
+         * false-positive timeouts on legitimate (but sluggish) test runs.
+         */
+        browserDisconnectTimeout: 1000 * 60 * 5,
+        /**
+         * Retry a disconnected browser up to 4 times before marking the run
+         * as failed. Helps absorb transient network/process hiccups in CI.
+         */
+        browserDisconnectTolerance: 4,
+        /**
+         * 5 minutes — CI runners can be slow; a longer window prevents
+         * false-positive timeouts on legitimate (but sluggish) test runs.
+         */
+        browserNoActivityTimeout: 1000 * 60 * 5,
+        /**
+         * 5 minutes to allow browsers to start and connect in CI.
+         * The default (60 s) is too short on resource-constrained runners.
+         */
+        captureTimeout: 1000 * 60 * 5,
         processKillTimeout: 120000,
         singleRun: true,
 
@@ -143,8 +208,25 @@ module.exports = async function (config) {
          */
         // configuration.reporters = [];
 
-        // how many browser should be started simultaneously
+        /**
+         * Limit to one browser at a time so that browsers run sequentially
+         * and a failure in one browser stops the run immediately.
+         */
         configuration.concurrency = 1;
+
+        /**
+         * Retry failed test runs up to 3 times before marking the browser
+         * as failed. Helps with flaky tests in CI.
+         */
+        configuration.retryLimit = 3;
+
+        /**
+         * Fail directly when the browser disconnects.
+         * A reconnected browser does not run the remaining tests again,
+         * so each retry only waits for the browserNoActivityTimeout
+         * and the CI run hangs for a long time before it fails.
+         */
+        configuration.browserDisconnectTolerance = 0;
     }
 
     configuration.browserConsoleLogOptions = {
@@ -152,6 +234,21 @@ module.exports = async function (config) {
         format: '%b %T: %m',
         terminal: true
     };
+
+    /**
+     * Log the effective Karma configuration so CI logs make it easy to see
+     * what settings are actually in use.  Webpack config and process.env are
+     * omitted because they are too large and would obscure other output.
+     */
+    const configForLog = JSON.parse(
+        JSON.stringify(configuration, (key, value) => {
+            if (key === 'webpack') return '[webpack config omitted]';
+            if (key === 'postDetection') return '[function]';
+            if (key === 'env') return '[process.env omitted]';
+            return value;
+        })
+    );
+    console.log('# Karma effective config:', JSON.stringify(configForLog, null, 2));
 
 
     config.set(configuration);

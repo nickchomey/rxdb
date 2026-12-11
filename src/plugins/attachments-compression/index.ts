@@ -51,9 +51,24 @@ export const DEFAULT_COMPRESSIBLE_TYPES: string[] = [
 ];
 
 /**
+ * Normalizes a MIME type by lowercasing it and stripping any
+ * RFC 2045 parameters (everything after the first ';'), e.g.
+ * 'application/json; charset=utf-8' -> 'application/json'.
+ */
+function normalizeMimeType(mimeType: string): string {
+    const semicolonIndex = mimeType.indexOf(';');
+    const withoutParams = semicolonIndex === -1 ? mimeType : mimeType.slice(0, semicolonIndex);
+    return withoutParams.trim().toLowerCase();
+}
+
+/**
  * Checks if a given MIME type should be compressed,
  * based on a list of type patterns. Supports wildcard suffix matching
  * (e.g., 'text/*' matches 'text/plain', 'text/html', etc.).
+ *
+ * RFC 2045 parameters on the MIME type (e.g. '; charset=utf-8') are
+ * stripped before matching, so 'application/json; charset=utf-8'
+ * matches the 'application/json' pattern.
  *
  * Deterministic: same type + same pattern list = same answer.
  * No byte-level inspection needed.
@@ -62,9 +77,9 @@ export function isCompressibleType(
     mimeType: string,
     compressibleTypes: string[]
 ): boolean {
-    const lower = mimeType.toLowerCase();
+    const lower = normalizeMimeType(mimeType);
     for (const pattern of compressibleTypes) {
-        const lowerPattern = pattern.toLowerCase();
+        const lowerPattern = normalizeMimeType(pattern);
         if (lowerPattern.endsWith('/*')) {
             // 'text/*' -> 'text/', so startsWith matches all subtypes
             const prefix = lowerPattern.slice(0, -1);
@@ -112,6 +127,13 @@ export async function decompressBlob(
 const COMPRESSED_DIGEST_PREFIX = 'c-';
 
 /**
+ * Blobs that were created by compressBlob() in modifyToStorage().
+ * RxDB can send the same write row to the storage again, for example
+ * after a conflict, and the data of such a row must not be compressed twice.
+ */
+const COMPRESSED_BLOBS = new WeakSet<Blob>();
+
+/**
  * A RxStorage wrapper that compresses attachment data on writes
  * and decompresses the data on reads.
  *
@@ -150,8 +172,12 @@ export function wrappedAttachmentsCompressionStorage<Internals, InstanceCreation
                                 return;
                             }
                             const attachmentWriteData = attachment as RxAttachmentWriteData;
-                            if (isCompressibleType(attachmentWriteData.type, compressibleTypes)) {
+                            if (
+                                isCompressibleType(attachmentWriteData.type, compressibleTypes) &&
+                                !COMPRESSED_BLOBS.has(attachmentWriteData.data)
+                            ) {
                                 attachmentWriteData.data = await compressBlob(mode, attachmentWriteData.data);
+                                COMPRESSED_BLOBS.add(attachmentWriteData.data);
                                 /**
                                  * Prefix the digest to signal that this attachment is compressed.
                                  * This is intentional: the stored digest is 'c-' + hash(originalData),
@@ -165,6 +191,17 @@ export function wrappedAttachmentsCompressionStorage<Internals, InstanceCreation
                                 if (!attachmentWriteData.digest.startsWith(COMPRESSED_DIGEST_PREFIX)) {
                                     attachmentWriteData.digest = COMPRESSED_DIGEST_PREFIX + attachmentWriteData.digest;
                                 }
+                            } else if (
+                                !COMPRESSED_BLOBS.has(attachmentWriteData.data) &&
+                                attachmentWriteData.digest.startsWith(COMPRESSED_DIGEST_PREFIX)
+                            ) {
+                                /**
+                                 * The data is stored uncompressed, so the digest must not
+                                 * have the prefix, otherwise getAttachmentData() would decompress it.
+                                 * This happens when a schema migration writes an attachment
+                                 * that was compressed in the old schema but is not in the new one.
+                                 */
+                                attachmentWriteData.digest = attachmentWriteData.digest.substring(COMPRESSED_DIGEST_PREFIX.length);
                             }
                         })
                     );

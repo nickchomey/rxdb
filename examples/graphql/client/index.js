@@ -39,6 +39,9 @@ addRxPlugin(RxDBQueryBuilderPlugin);
 import { RxDBLeaderElectionPlugin } from 'rxdb/plugins/leader-election';
 addRxPlugin(RxDBLeaderElectionPlugin);
 
+import { RxDBCleanupPlugin } from 'rxdb/plugins/cleanup';
+addRxPlugin(RxDBCleanupPlugin);
+
 
 import {
     GRAPHQL_PORT,
@@ -170,6 +173,7 @@ async function run() {
     if (doSync()) {
         heroesList.innerHTML = 'Start replication..';
         const replicationState = replicateGraphQL({
+            replicationIdentifier: 'my-graphql-replication',
             collection: db.hero,
             url: syncUrls,
             headers: {

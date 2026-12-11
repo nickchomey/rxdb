@@ -1,6 +1,6 @@
 import assert from 'assert';
 
-import config, { describeParallel } from './config.ts';
+import config from './config.ts';
 import {
     addRxPlugin,
     randomToken,
@@ -12,6 +12,7 @@ import {
     RxJsonSchema,
     ensureNotFalsy,
     shuffleArray,
+    randomNumber,
     now,
     getSingleDocument,
     parseRevision,
@@ -32,10 +33,12 @@ import {
     PreparedQuery,
     RxDocumentData,
     RxDocumentWriteData,
+    BulkWriteRow,
     RxStorageBulkWriteResponse,
     RxStorageChangeEvent,
     RxStorageInstance,
     prepareQuery,
+    normalizeMangoQuery,
     getChangedDocumentsSince,
     stripMetaDataFromDocument,
     getWrittenDocumentsFromBulkWriteResponse
@@ -44,7 +47,7 @@ import {
     getCompressionStateByRxJsonSchema
 } from '../../plugins/key-compression/index.mjs';
 import { RxDBQueryBuilderPlugin } from '../../plugins/query-builder/index.mjs';
-import { defaultHashSha256 } from '../../plugins/utils/index.mjs';
+import { defaultHashSha256, errorToPlainJson } from '../../plugins/utils/index.mjs';
 import {
     clone,
     randomString,
@@ -169,7 +172,7 @@ declare type NestedDoc = {
 
 const testContext = 'rx-storage-implementations.test.ts';
 
-describeParallel('rx-storage-implementations.test.ts (implementation: ' + config.storage.name + ')', () => {
+describe('rx-storage-implementations.test.ts (implementation: ' + config.storage.name + ')', () => {
     describe('RxStorageInstance', () => {
         describe('creation', () => {
             it('open and close', async () => {
@@ -1121,6 +1124,174 @@ describeParallel('rx-storage-implementations.test.ts (implementation: ' + config
                 assert.strictEqual(error.status, 409);
                 storageInstance.close();
             });
+            /**
+             * The schema migration and the replication push
+             * run multiple bulkWrite() calls in parallel.
+             * @link https://github.com/pubkey/rxdb/issues/9145
+             */
+            it('#9145 must persist all documents of parallel bulkWrite() calls with multiInstance: false', async () => {
+                const storageInstance = await config.storage.getStorage().createStorageInstance<TestDocType>({
+                    databaseInstanceToken: randomToken(10),
+                    databaseName: randomToken(12),
+                    collectionName: randomToken(12),
+                    schema: getPseudoSchemaForVersion<TestDocType>(0, 'key'),
+                    options: {},
+                    multiInstance: false,
+                    devMode: true
+                });
+
+                /**
+                 * Run a read first so that storages which cache
+                 * their internal state already have it initialized,
+                 * like it is the case when the migration writes.
+                 */
+                await storageInstance.findDocumentsById(['foobar'], false);
+
+                const batchAmount = 5;
+                const docsPerBatch = 50;
+                const allIds: string[] = [];
+                const results = await Promise.all(
+                    new Array(batchAmount).fill(0).map((_v, batchNr) => {
+                        const writeRows = new Array(docsPerBatch).fill(0).map((_v2, i) => {
+                            const key = 'b' + batchNr + '-d' + (i + '').padStart(3, '0');
+                            allIds.push(key);
+                            const document: RxDocumentWriteData<TestDocType> = {
+                                key,
+                                value: 'value-' + key,
+                                _deleted: false,
+                                _attachments: {},
+                                _rev: EXAMPLE_REVISION_1,
+                                _meta: {
+                                    lwt: now()
+                                }
+                            };
+                            return { document };
+                        });
+                        return storageInstance.bulkWrite(writeRows, testContext);
+                    })
+                );
+                results.forEach(result => assert.deepStrictEqual(result.error, []));
+
+                const found = await storageInstance.findDocumentsById(allIds, false);
+                assert.strictEqual(found.length, batchAmount * docsPerBatch);
+
+                await storageInstance.close();
+            });
+            it('parallel conflicting updates from two instances on the same collection must result in exactly one success and one conflict per document', async () => {
+                const databaseName = randomToken(12);
+                const collectionName = randomToken(12);
+                const storage = config.storage.getStorage();
+                const createInstance = () => storage.createStorageInstance<TestDocType>({
+                    databaseInstanceToken: randomToken(10),
+                    databaseName,
+                    collectionName,
+                    schema: getPseudoSchemaForVersion<TestDocType>(0, 'key'),
+                    options: {},
+                    multiInstance: true,
+                    devMode: true
+                });
+                const instanceA = await createInstance();
+                const instanceB = await createInstance();
+
+                const docIds = new Array(10).fill(0).map((_v, i) => 'doc-' + i);
+                const insertResult = await instanceA.bulkWrite(
+                    docIds.map(key => ({
+                        document: {
+                            key,
+                            value: 'initial',
+                            _deleted: false,
+                            _attachments: {},
+                            _rev: EXAMPLE_REVISION_1,
+                            _meta: {
+                                lwt: now()
+                            }
+                        }
+                    })),
+                    testContext
+                );
+                assert.deepStrictEqual(insertResult.error, []);
+                const previousDocs = await instanceB.findDocumentsById(docIds, true);
+                assert.strictEqual(previousDocs.length, docIds.length);
+
+                const getUpdateRows = (value: string): BulkWriteRow<TestDocType>[] => previousDocs.map(previous => ({
+                    previous,
+                    document: Object.assign({}, previous, {
+                        value,
+                        _rev: EXAMPLE_REVISION_2,
+                        _meta: {
+                            lwt: now()
+                        }
+                    })
+                }));
+                const [resultA, resultB] = await Promise.all([
+                    instanceA.bulkWrite(getUpdateRows('a'), testContext),
+                    instanceB.bulkWrite(getUpdateRows('b'), testContext)
+                ]);
+
+                const conflictIdsA = resultA.error.map(err => {
+                    assert.strictEqual(err.status, 409);
+                    return err.documentId;
+                });
+                const conflictIdsB = resultB.error.map(err => {
+                    assert.strictEqual(err.status, 409);
+                    return err.documentId;
+                });
+                assert.strictEqual(
+                    conflictIdsA.length + conflictIdsB.length,
+                    docIds.length
+                );
+
+                const docsAfter = await instanceA.findDocumentsById(docIds, true);
+                docsAfter.forEach(doc => {
+                    const expectedValue = conflictIdsA.includes(doc.key) ? 'b' : 'a';
+                    assert.strictEqual(doc.value, expectedValue, doc.key);
+                });
+
+                await instanceA.close();
+                await instanceB.close();
+            });
+            it('must store a document that is inserted as already deleted', async () => {
+                const storageInstance = await config.storage.getStorage().createStorageInstance<TestDocType>({
+                    databaseInstanceToken: randomToken(10),
+                    databaseName: randomToken(12),
+                    collectionName: randomToken(12),
+                    schema: getTestDataSchema(),
+                    options: {},
+                    multiInstance: false,
+                    devMode: true
+                });
+                const emitted: EventBulk<RxStorageChangeEvent<TestDocType>, any>[] = [];
+                const sub = storageInstance.changeStream().subscribe(eventBulk => emitted.push(eventBulk));
+
+                const deletedDoc = getWriteData({ key: 'deleted', _deleted: true });
+                const writeResult = await storageInstance.bulkWrite([
+                    { document: deletedDoc },
+                    { document: getWriteData({ key: 'other' }) }
+                ], testContext);
+                assert.deepStrictEqual(writeResult.error, []);
+
+                const found = await storageInstance.findDocumentsById(['deleted'], true);
+                assert.strictEqual(found.length, 1);
+                assert.strictEqual(found[0]._deleted, true);
+                assert.deepStrictEqual(await storageInstance.findDocumentsById(['deleted'], false), []);
+
+                const changed = await getChangedDocumentsSince(storageInstance, 10);
+                assert.deepStrictEqual(changed.documents.map(d => d.key).sort(), ['deleted', 'other']);
+
+                const insertAgainResult = await storageInstance.bulkWrite([{
+                    document: getWriteData({ key: 'deleted', _rev: EXAMPLE_REVISION_2 })
+                }], testContext);
+                assert.strictEqual(insertAgainResult.error.length, 1);
+                assert.strictEqual(insertAgainResult.error[0].status, 409);
+
+                assert.deepStrictEqual(
+                    flattenEvents(emitted).map(event => event.documentId),
+                    ['other']
+                );
+
+                sub.unsubscribe();
+                await storageInstance.remove();
+            });
         });
         describe('.prepareQuery()', () => {
             it('must not crash', () => {
@@ -1455,6 +1626,77 @@ describeParallel('rx-storage-implementations.test.ts (implementation: ' + config
             });
         });
         describe('.query()', () => {
+            it('should find the documents by the primary key when the primary key is _id', async () => {
+                type IdDocType = { _id: string; value: string; };
+                const schema = fillWithDefaultSettings<IdDocType>({
+                    version: 0,
+                    type: 'object',
+                    primaryKey: '_id',
+                    properties: {
+                        _id: {
+                            type: 'string',
+                            maxLength: 100
+                        },
+                        value: {
+                            type: 'string'
+                        }
+                    },
+                    required: ['_id', 'value']
+                });
+                const storageInstance = await config.storage.getStorage().createStorageInstance<IdDocType>({
+                    databaseInstanceToken: randomToken(10),
+                    databaseName: randomToken(12),
+                    collectionName: randomToken(12),
+                    schema,
+                    options: {},
+                    multiInstance: false,
+                    devMode: true
+                });
+                const lwt = now();
+                const insertResult = await storageInstance.bulkWrite(
+                    ['a', 'b', 'c'].map(id => ({
+                        document: {
+                            _id: id,
+                            value: id,
+                            _deleted: false,
+                            _attachments: {},
+                            _rev: EXAMPLE_REVISION_1,
+                            _meta: { lwt }
+                        }
+                    })),
+                    testContext
+                );
+                assert.deepStrictEqual(insertResult.error, []);
+
+                const gtResult = await storageInstance.query(prepareQuery(schema, {
+                    selector: { _id: { $gt: 'a' }, _deleted: false },
+                    sort: [{ _id: 'asc' }],
+                    skip: 0
+                }));
+                assert.deepStrictEqual(gtResult.documents.map(d => d._id), ['b', 'c']);
+
+                const orResult = await storageInstance.query(prepareQuery(schema, {
+                    selector: { $or: [{ _id: 'a' }, { _id: 'c' }], _deleted: false },
+                    sort: [{ _id: 'asc' }],
+                    skip: 0
+                }));
+                assert.deepStrictEqual(orResult.documents.map(d => d._id), ['a', 'c']);
+
+                // all documents have the same lwt, so the checkpoint iteration depends on the _id
+                const seen: string[] = [];
+                let checkpoint: any;
+                while (true) {
+                    const changes = await getChangedDocumentsSince(storageInstance, 1, checkpoint);
+                    if (changes.documents.length === 0) {
+                        break;
+                    }
+                    seen.push(...changes.documents.map(d => d._id));
+                    checkpoint = changes.checkpoint;
+                }
+                assert.deepStrictEqual(seen, ['a', 'b', 'c']);
+
+                await storageInstance.remove();
+            });
             it('should find all documents', async () => {
                 const storageInstance = await config.storage
                     .getStorage()
@@ -1790,6 +2032,180 @@ describeParallel('rx-storage-implementations.test.ts (implementation: ' + config
 
                 storageInstance.remove();
             });
+            it('should return the correct documents when sorting by a non-indexed field with skip and limit', async function () {
+                /**
+                 * Storages that use fake-indexeddb walk a cursor over every
+                 * document, which is slow on deno, so the mocha default timeout
+                 * is not enough.
+                 */
+                this.timeout(60 * 1000);
+                type TopKDoc = {
+                    id: string;
+                    category: string;
+                    score: number;
+                    name: string;
+                    nested: {
+                        value: number;
+                    };
+                };
+                const schema: RxJsonSchema<RxDocumentData<TopKDoc>> = fillWithDefaultSettings({
+                    version: 0,
+                    primaryKey: 'id',
+                    type: 'object',
+                    properties: {
+                        id: {
+                            type: 'string',
+                            maxLength: 100
+                        },
+                        category: {
+                            type: 'string',
+                            maxLength: 20
+                        },
+                        score: {
+                            type: 'number',
+                            minimum: 0,
+                            maximum: 1000,
+                            multipleOf: 1
+                        },
+                        name: {
+                            type: 'string',
+                            maxLength: 100
+                        },
+                        nested: {
+                            type: 'object',
+                            properties: {
+                                value: {
+                                    type: 'number'
+                                }
+                            },
+                            required: ['value']
+                        }
+                    },
+                    indexes: [
+                        ['category', 'id']
+                    ],
+                    required: [
+                        'id',
+                        'category',
+                        'score',
+                        'name',
+                        'nested'
+                    ]
+                });
+                const storageInstance = await config.storage
+                    .getStorage()
+                    .createStorageInstance<TopKDoc>({
+                        databaseInstanceToken: randomToken(10),
+                        databaseName: randomToken(12),
+                        collectionName: randomToken(12),
+                        schema,
+                        options: {},
+                        multiInstance: false,
+                        devMode: true
+                    });
+
+                const docsAmount = isFastMode() ? 100 : 200;
+                const docData: RxDocumentWriteData<TopKDoc>[] = new Array(docsAmount)
+                    .fill(0)
+                    .map(() => ({
+                        id: randomString(10),
+                        category: ['a', 'b', 'c'][randomNumber(0, 2)],
+                        score: randomNumber(0, 50),
+                        name: randomString(2),
+                        nested: {
+                            value: randomNumber(0, 10)
+                        },
+                        _deleted: false,
+                        _attachments: {},
+                        _rev: EXAMPLE_REVISION_1,
+                        _meta: {
+                            lwt: now()
+                        }
+                    }));
+                const writeRows = docData.map(d => ({ document: d }));
+                const writeResponse = await storageInstance.bulkWrite(
+                    writeRows,
+                    testContext
+                );
+                assert.deepStrictEqual(writeResponse.error, []);
+                const docs = getWrittenDocumentsFromBulkWriteResponse(
+                    'id',
+                    writeRows,
+                    writeResponse
+                );
+
+                const queries: FilledMangoQuery<TopKDoc>[] = [
+                    {
+                        selector: {},
+                        sort: [{ score: 'desc' }, { id: 'asc' }],
+                        skip: 0,
+                        limit: 10
+                    },
+                    {
+                        selector: {},
+                        sort: [{ score: 'asc' }, { id: 'asc' }],
+                        skip: 25,
+                        limit: 10
+                    },
+                    {
+                        selector: { category: 'b' },
+                        sort: [{ name: 'asc' }, { id: 'asc' }],
+                        skip: 3,
+                        limit: 7
+                    },
+                    {
+                        selector: { category: { $in: ['a', 'c'] } },
+                        sort: [{ score: 'desc' }, { name: 'asc' }, { id: 'asc' }],
+                        skip: 0,
+                        limit: 1
+                    },
+                    {
+                        selector: {},
+                        sort: [{ 'nested.value': 'desc' }, { id: 'desc' }],
+                        skip: 10,
+                        limit: 20
+                    },
+                    {
+                        selector: {},
+                        sort: [{ score: 'asc' }, { id: 'asc' }],
+                        skip: docsAmount - 5,
+                        limit: 10
+                    },
+                    {
+                        selector: {},
+                        sort: [{ score: 'asc' }, { id: 'asc' }],
+                        skip: 0,
+                        limit: 0
+                    },
+                    {
+                        selector: {},
+                        sort: [{ score: 'asc' }, { id: 'asc' }],
+                        skip: 4
+                    }
+                ];
+                for (const query of queries) {
+                    const preparedQuery = prepareQuery(
+                        storageInstance.schema,
+                        query
+                    );
+                    const docsViaQuery = (await storageInstance.query(preparedQuery)).documents;
+                    const queryMatcher = getQueryMatcher(storageInstance.schema, query);
+                    const sortComparator = getSortComparator(storageInstance.schema, query);
+                    const sorted = shuffleArray(docs)
+                        .filter(doc => queryMatcher(doc))
+                        .sort(sortComparator);
+                    const expected = typeof query.limit === 'number'
+                        ? sorted.slice(query.skip, query.skip + query.limit)
+                        : sorted.slice(query.skip);
+                    assert.deepStrictEqual(
+                        docsViaQuery.map(d => stripMetaDataFromDocument(d)),
+                        expected.map(d => stripMetaDataFromDocument(d)),
+                        'query ' + JSON.stringify(query)
+                    );
+                }
+
+                storageInstance.remove();
+            });
             it('should be able to search over a nested object', async () => {
                 const schema = getNestedDocSchema();
                 const storageInstance = await config.storage
@@ -1950,6 +2366,166 @@ describeParallel('rx-storage-implementations.test.ts (implementation: ' + config
 
                 storageInstance.remove();
             });
+            it('should query and count with an internal index of a single field', async () => {
+                const internalIndexesVariants: string[][] = [['key'], ['value']];
+                for (const internalIndex of internalIndexesVariants) {
+                    const schema: RxJsonSchema<RxDocumentData<TestDocType>> = fillWithDefaultSettings({
+                        version: 0,
+                        type: 'object',
+                        primaryKey: 'key',
+                        properties: {
+                            key: {
+                                type: 'string',
+                                maxLength: 100
+                            },
+                            value: {
+                                type: 'string',
+                                maxLength: 100
+                            }
+                        },
+                        required: [
+                            'key',
+                            'value'
+                        ],
+                        internalIndexes: [internalIndex]
+                    });
+                    const storageInstance = await config.storage
+                        .getStorage()
+                        .createStorageInstance<TestDocType>({
+                            databaseInstanceToken: randomToken(10),
+                            databaseName: randomToken(12),
+                            collectionName: randomToken(12),
+                            schema,
+                            options: {},
+                            multiInstance: false,
+                            devMode: true
+                        });
+                    await storageInstance.bulkWrite(
+                        [
+                            { document: getWriteData({ key: 'a', value: 'a' }) },
+                            { document: getWriteData({ key: 'b', value: 'b' }) },
+                            { document: getWriteData({ key: 'c', value: 'c' }) }
+                        ],
+                        testContext
+                    );
+                    const preparedQuery = prepareQuery<TestDocType>(
+                        schema,
+                        normalizeMangoQuery<RxDocumentData<TestDocType>>(
+                            schema,
+                            {
+                                selector: {
+                                    [internalIndex[0]]: {
+                                        $gt: 'a'
+                                    }
+                                }
+                            }
+                        )
+                    );
+                    assert.deepStrictEqual(preparedQuery.queryPlan.index, internalIndex);
+
+                    const queryResult = await storageInstance.query(preparedQuery);
+                    assert.deepStrictEqual(queryResult.documents.map(d => d.key), ['b', 'c']);
+                    const countResult = await storageInstance.count(preparedQuery);
+                    assert.strictEqual(countResult.count, 2);
+
+                    await storageInstance.remove();
+                }
+            });
+            it('must return the same amount as query().documents.length with skip and limit', async () => {
+                type AgeDocType = { id: string; age: number; };
+                const schema = fillWithDefaultSettings<AgeDocType>({
+                    version: 0,
+                    primaryKey: 'id',
+                    type: 'object',
+                    properties: {
+                        id: { type: 'string', maxLength: 100 },
+                        age: {
+                            type: 'integer',
+                            minimum: 0,
+                            maximum: 150,
+                            multipleOf: 1
+                        }
+                    },
+                    required: ['id', 'age'],
+                    indexes: ['age']
+                });
+                const storageInstance = await config.storage
+                    .getStorage()
+                    .createStorageInstance<AgeDocType>({
+                        databaseInstanceToken: randomToken(10),
+                        databaseName: randomToken(12),
+                        collectionName: randomToken(12),
+                        schema,
+                        options: {},
+                        multiInstance: false,
+                        devMode: true
+                    });
+                await storageInstance.bulkWrite(
+                    new Array(10).fill(0).map((_, i) => ({
+                        document: {
+                            id: 'doc-' + i,
+                            age: 20 + i,
+                            _deleted: false,
+                            _attachments: {},
+                            _rev: EXAMPLE_REVISION_1,
+                            _meta: { lwt: now() }
+                        }
+                    })),
+                    testContext
+                );
+
+                const selectors: { selector: any; satisfiedByIndex: boolean; }[] = [
+                    {
+                        selector: { _deleted: { $eq: false }, age: { $gte: 20 } },
+                        satisfiedByIndex: true
+                    },
+                    {
+                        selector: { _deleted: { $eq: false }, age: { $gte: 20 }, id: { $regex: '^doc-' } },
+                        satisfiedByIndex: false
+                    }
+                ];
+                const skipAndLimits: { skip?: number; limit?: number; expected: number; }[] = [
+                    { expected: 10 },
+                    { limit: 3, expected: 3 },
+                    { limit: 0, expected: 0 },
+                    { limit: 20, expected: 10 },
+                    { skip: 8, expected: 2 },
+                    { skip: 3, limit: 4, expected: 4 },
+                    { skip: 8, limit: 4, expected: 2 },
+                    { skip: 10, expected: 0 },
+                    { skip: 15, limit: 3, expected: 0 }
+                ];
+                for (const { selector, satisfiedByIndex } of selectors) {
+                    for (const { skip, limit, expected } of skipAndLimits) {
+                        const mangoQuery: any = {
+                            selector,
+                            sort: [
+                                { _deleted: 'asc' },
+                                { age: 'asc' },
+                                { id: 'asc' }
+                            ]
+                        };
+                        if (typeof skip === 'number') {
+                            mangoQuery.skip = skip;
+                        }
+                        if (typeof limit === 'number') {
+                            mangoQuery.limit = limit;
+                        }
+                        const preparedQuery = prepareQuery<AgeDocType>(
+                            schema,
+                            normalizeMangoQuery(schema, mangoQuery)
+                        );
+                        assert.strictEqual(preparedQuery.queryPlan.selectorSatisfiedByIndex, satisfiedByIndex);
+                        const queryResult = await storageInstance.query(preparedQuery);
+                        const countResult = await storageInstance.count(preparedQuery);
+                        const info = JSON.stringify({ satisfiedByIndex, skip, limit });
+                        assert.strictEqual(queryResult.documents.length, expected, 'query ' + info);
+                        assert.strictEqual(countResult.count, expected, 'count ' + info);
+                    }
+                }
+
+                storageInstance.remove();
+            });
         });
         describe('.findDocumentsById()', () => {
             it('should find the documents', async () => {
@@ -1986,6 +2562,77 @@ describeParallel('rx-storage-implementations.test.ts (implementation: ' + config
                     stripMetaDataFromDocument(foundDoc),
                     stripMetaDataFromDocument(docData)
                 );
+
+                storageInstance.remove();
+            });
+            it('should find the documents when the primary key is _id', async () => {
+                type IdDocType = { _id: string; value: string; };
+                const storageInstance = await config.storage.getStorage().createStorageInstance<IdDocType>({
+                    databaseInstanceToken: randomToken(10),
+                    databaseName: randomToken(12),
+                    collectionName: randomToken(12),
+                    schema: fillWithDefaultSettings({
+                        version: 0,
+                        type: 'object',
+                        primaryKey: '_id',
+                        properties: {
+                            _id: {
+                                type: 'string',
+                                maxLength: 100
+                            },
+                            value: {
+                                type: 'string'
+                            }
+                        },
+                        required: ['_id', 'value']
+                    }),
+                    options: {},
+                    multiInstance: false,
+                    devMode: true
+                });
+
+                const docData: RxDocumentData<IdDocType> = {
+                    _id: 'foobar',
+                    value: 'barfoo',
+                    _deleted: false,
+                    _attachments: {},
+                    _rev: EXAMPLE_REVISION_1,
+                    _meta: {
+                        lwt: now()
+                    }
+                };
+                const insertResult = await storageInstance.bulkWrite(
+                    [{
+                        document: docData
+                    }],
+                    testContext
+                );
+                assert.deepStrictEqual(insertResult.error, []);
+
+                const found = await storageInstance.findDocumentsById(['foobar'], false);
+                assert.strictEqual(found.length, 1);
+                assert.deepStrictEqual(
+                    stripMetaDataFromDocument(found[0]),
+                    stripMetaDataFromDocument(docData)
+                );
+
+                // an update must find the previous document state
+                const updateResult = await storageInstance.bulkWrite(
+                    [{
+                        previous: docData,
+                        document: Object.assign({}, docData, {
+                            value: 'updated',
+                            _rev: EXAMPLE_REVISION_2,
+                            _meta: {
+                                lwt: now()
+                            }
+                        })
+                    }],
+                    testContext
+                );
+                assert.deepStrictEqual(updateResult.error, []);
+                const foundAfterUpdate = await storageInstance.findDocumentsById(['foobar'], false);
+                assert.strictEqual(foundAfterUpdate[0].value, 'updated');
 
                 storageInstance.remove();
             });
@@ -2391,8 +3038,97 @@ describeParallel('rx-storage-implementations.test.ts (implementation: ' + config
 
                 storageInstance.remove();
             });
+            it('with a limit of 1 must return the documents in the order of their writes', async () => {
+                const storageInstance = await config.storage.getStorage().createStorageInstance<TestDocType>({
+                    databaseInstanceToken: randomToken(10),
+                    databaseName: randomToken(12),
+                    collectionName: randomToken(12),
+                    schema: getTestDataSchema(),
+                    options: {},
+                    multiInstance: false,
+                    devMode: true
+                });
+                const writtenKeys: string[] = [];
+                for (let i = 0; i < 20; i++) {
+                    const key = 'doc-' + randomToken(10);
+                    writtenKeys.push(key);
+                    const result = await storageInstance.bulkWrite([{ document: getWriteData({ key }) }], testContext);
+                    assert.deepStrictEqual(result.error, []);
+                }
+
+                const iteratedKeys: string[] = [];
+                let checkpoint: any;
+                while (true) {
+                    const result = await getChangedDocumentsSince(storageInstance, 1, checkpoint);
+                    if (result.documents.length === 0) {
+                        break;
+                    }
+                    assert.strictEqual(result.documents.length, 1);
+                    iteratedKeys.push(result.documents[0].key);
+                    checkpoint = result.checkpoint;
+                }
+                assert.deepStrictEqual(iteratedKeys, writtenKeys);
+
+                await storageInstance.remove();
+            });
         });
         describe('.changeStream()', () => {
+            it('should emit the event bulks of one big bulkWrite() in the order of their writes', async () => {
+                const schema: RxJsonSchema<RxDocumentData<{ key: string; }>> = config.storage.hasAttachments ? Object.assign(
+                    getPseudoSchemaForVersion<{ key: string; }>(0, 'key'),
+                    { attachments: {} }
+                ) : getPseudoSchemaForVersion<{ key: string; }>(0, 'key');
+                const storageInstance = await config.storage.getStorage().createStorageInstance<{ key: string; }>({
+                    databaseInstanceToken: randomToken(10),
+                    databaseName: randomToken(12),
+                    collectionName: randomToken(12),
+                    schema,
+                    options: {},
+                    multiInstance: false,
+                    devMode: true
+                });
+                const emittedLwtsByBulk: number[][] = [];
+                const sub = storageInstance.changeStream().subscribe(eventBulk => {
+                    emittedLwtsByBulk.push(eventBulk.events.map(event => event.documentData._meta.lwt));
+                });
+                const startLwt = now();
+                const docAmount = config.storage.name === 'sqlite-trial' ? 400 : 4100;
+                const writeRows: BulkWriteRow<{ key: string; }>[] = new Array(docAmount).fill(0).map((_v, i) => ({
+                    document: {
+                        key: 'doc' + (i + '').padStart(5, '0'),
+                        _deleted: false,
+                        _attachments: {},
+                        _rev: EXAMPLE_REVISION_1,
+                        _meta: {
+                            lwt: startLwt + i
+                        }
+                    }
+                }));
+                if (config.storage.hasAttachments) {
+                    const attachmentBlob = createBlob(randomString(50000), 'text/plain');
+                    const digest = await defaultHashSha256(attachmentBlob);
+                    for (let i = 0; i < 20; i++) {
+                        writeRows[i].document._attachments = {
+                            foo: {
+                                length: attachmentBlob.size,
+                                data: attachmentBlob,
+                                type: 'text/plain',
+                                digest
+                            }
+                        };
+                    }
+                }
+                await storageInstance.bulkWrite(writeRows, testContext);
+                await waitUntil(() => emittedLwtsByBulk.flat().length === docAmount);
+                let newestEmittedLwt = 0;
+                emittedLwtsByBulk.forEach(lwts => {
+                    assert.ok(Math.min(...lwts) > newestEmittedLwt);
+                    newestEmittedLwt = Math.max(...lwts);
+                });
+
+                sub.unsubscribe();
+                await storageInstance.remove();
+            });
             it('should emit exactly one event on write', async () => {
                 const storageInstance = await config.storage.getStorage().createStorageInstance<TestDocType>({
                     databaseInstanceToken: randomToken(10),
@@ -2623,6 +3359,31 @@ describeParallel('rx-storage-implementations.test.ts (implementation: ' + config
                 sub.unsubscribe();
                 storageInstance.remove();
             });
+            it('a subscriber of the changeStream() must not get events that were emitted before it subscribed', async () => {
+                const storageInstance = await config.storage.getStorage().createStorageInstance<TestDocType>({
+                    databaseInstanceToken: randomToken(10),
+                    databaseName: randomToken(12),
+                    collectionName: randomToken(12),
+                    schema: getTestDataSchema(),
+                    options: {},
+                    multiInstance: false,
+                    devMode: true
+                });
+                const changeStream$ = storageInstance.changeStream();
+                const emittedFirst: EventBulk<RxStorageChangeEvent<TestDocType>, any>[] = [];
+                const firstSub = changeStream$.subscribe(eventBulk => emittedFirst.push(eventBulk));
+                await storageInstance.bulkWrite([{ document: getWriteData() }], testContext);
+                await waitUntil(() => emittedFirst.length === 1);
+
+                const emittedLate: EventBulk<RxStorageChangeEvent<TestDocType>, any>[] = [];
+                const lateSub = changeStream$.subscribe(eventBulk => emittedLate.push(eventBulk));
+                await wait(isFastMode() ? 50 : 200);
+                assert.strictEqual(emittedLate.length, 0, 'must not replay an old event');
+
+                firstSub.unsubscribe();
+                lateSub.unsubscribe();
+                await storageInstance.remove();
+            });
         });
         describe('attachments', () => {
             if (!config.storage.hasAttachments) {
@@ -2802,6 +3563,192 @@ describeParallel('rx-storage-implementations.test.ts (implementation: ' + config
                     throw new Error('first change missing');
                 }
                 assert.strictEqual(firstChange.key, 'foobar');
+
+                sub.unsubscribe();
+                storageInstance.remove();
+            });
+            it('should reject the whole bulkWrite() when a new attachment has no data', async () => {
+                const storageInstance = await config.storage.getStorage().createStorageInstance<TestDocType>({
+                    databaseInstanceToken: randomToken(10),
+                    databaseName: randomToken(12),
+                    collectionName: randomToken(12),
+                    schema: Object.assign(
+                        getPseudoSchemaForVersion<TestDocType>(0, 'key'),
+                        {
+                            attachments: {}
+                        }
+                    ),
+                    options: {},
+                    multiInstance: false,
+                    devMode: true
+                });
+                const emitted: EventBulk<RxStorageChangeEvent<any>, any>[] = [];
+                const sub = storageInstance.changeStream().subscribe(x => {
+                    emitted.push(x);
+                });
+
+                const dataBlob = createBlob('aaaaaaaaaa', 'text/plain');
+                const digest = await defaultHashSha256(dataBlob);
+                const getStubWriteData = (key: string): RxDocumentWriteData<TestDocType> => ({
+                    key,
+                    value: 'one',
+                    _rev: EXAMPLE_REVISION_1,
+                    _deleted: false,
+                    _meta: {
+                        lwt: now()
+                    },
+                    _attachments: {
+                        withData: {
+                            length: dataBlob.size,
+                            data: dataBlob,
+                            type: 'text/plain',
+                            digest
+                        },
+                        stubOne: {
+                            length: dataBlob.size,
+                            type: 'text/plain',
+                            digest
+                        },
+                        stubTwo: {
+                            length: dataBlob.size,
+                            type: 'text/plain',
+                            digest
+                        }
+                    }
+                });
+
+                const validDocument = (key: string): RxDocumentWriteData<TestDocType> => ({
+                    key,
+                    value: 'one',
+                    _rev: EXAMPLE_REVISION_1,
+                    _deleted: false,
+                    _meta: {
+                        lwt: now()
+                    },
+                    _attachments: {}
+                });
+                const assertRejectsWithAT5 = async (
+                    rows: BulkWriteRow<TestDocType>[],
+                    documentId: string
+                ) => {
+                    let thrown: any;
+                    try {
+                        await storageInstance.bulkWrite(rows, testContext);
+                    } catch (err) {
+                        thrown = err;
+                    }
+                    assert.ok(thrown, 'bulkWrite() must reject');
+                    /**
+                     * Storages that run in another process, like the remote storage,
+                     * rethrow the error with the serialized RxError in the message.
+                     */
+                    const errorText = JSON.stringify(errorToPlainJson(thrown));
+                    ['AT5', documentId, 'stubOne'].forEach(part => {
+                        assert.ok(errorText.includes(part), 'error must contain ' + part + ': ' + errorText);
+                    });
+                };
+
+                // insert where the wrong row is the only row of the write
+                await assertRejectsWithAT5(
+                    [{ document: getStubWriteData('insert-only') }],
+                    'insert-only'
+                );
+
+                // insert together with valid rows before and after the wrong row
+                await assertRejectsWithAT5(
+                    [
+                        { document: validDocument('valid-before') },
+                        { document: getStubWriteData('insert-mixed') },
+                        { document: validDocument('valid-after') }
+                    ],
+                    'insert-mixed'
+                );
+
+                // nothing was written and no event was emitted
+                const docsAfterInserts = await storageInstance.findDocumentsById(
+                    ['insert-only', 'insert-mixed', 'valid-before', 'valid-after'],
+                    true
+                );
+                assert.deepStrictEqual(docsAfterInserts, []);
+                await wait(isFastMode() ? 50 : 200);
+                assert.deepStrictEqual(flattenEvents(emitted), []);
+
+                // update that adds an attachment without data, together with a valid insert
+                const insertResult = await storageInstance.bulkWrite(
+                    [{ document: validDocument('existing') }],
+                    testContext
+                );
+                assert.deepStrictEqual(insertResult.error, []);
+                const previous = ensureNotFalsy(await getSingleDocument(storageInstance, 'existing'));
+                await assertRejectsWithAT5(
+                    [
+                        { document: validDocument('valid-with-update') },
+                        {
+                            previous,
+                            document: {
+                                key: 'existing',
+                                value: 'two',
+                                _rev: EXAMPLE_REVISION_2,
+                                _deleted: false,
+                                _meta: {
+                                    lwt: now()
+                                },
+                                _attachments: {
+                                    stubOne: {
+                                        length: dataBlob.size,
+                                        type: 'text/plain',
+                                        digest
+                                    }
+                                }
+                            }
+                        }
+                    ],
+                    'existing'
+                );
+
+                // the storage must only contain the unchanged valid insert
+                const docsInStorage = await storageInstance.findDocumentsById(
+                    ['insert-only', 'insert-mixed', 'valid-before', 'valid-after', 'valid-with-update', 'existing'],
+                    true
+                );
+                assert.deepStrictEqual(docsInStorage.map(d => d.key), ['existing']);
+                assert.strictEqual(docsInStorage[0].value, 'one');
+                assert.deepStrictEqual(docsInStorage[0]._attachments, {});
+
+                await waitUntil(() => flattenEvents(emitted).length >= 1);
+                await wait(isFastMode() ? 50 : 200);
+                assert.deepStrictEqual(
+                    flattenEvents(emitted).map(event => event.operation + ':' + event.documentId),
+                    ['INSERT:existing']
+                );
+
+                // a write that runs in parallel to a rejected write must succeed
+                const [, parallelWrite] = await Promise.all([
+                    assertRejectsWithAT5(
+                        [
+                            { document: validDocument('valid-before-parallel') },
+                            { document: getStubWriteData('insert-parallel') }
+                        ],
+                        'insert-parallel'
+                    ),
+                    storageInstance.bulkWrite(
+                        [{ document: validDocument('parallel') }],
+                        testContext
+                    )
+                ]);
+                assert.deepStrictEqual(parallelWrite.error, []);
+
+                // the storage instance must still accept writes
+                const writeAfter = await storageInstance.bulkWrite(
+                    [{ document: validDocument('after-errors') }],
+                    testContext
+                );
+                assert.deepStrictEqual(writeAfter.error, []);
+                const docsAfterParallel = await storageInstance.findDocumentsById(
+                    ['valid-before-parallel', 'insert-parallel', 'parallel', 'after-errors'],
+                    true
+                );
+                assert.deepStrictEqual(docsAfterParallel.map(d => d.key).sort(), ['after-errors', 'parallel']);
 
                 sub.unsubscribe();
                 storageInstance.remove();
@@ -3147,6 +4094,14 @@ describeParallel('rx-storage-implementations.test.ts (implementation: ' + config
                 const doc = mustBeThereButDeleted[0];
                 assert.ok(doc._deleted);
 
+                /**
+                 * cleanup(0) only removes documents with a lwt below the now() of the storage.
+                 * The storage can use another instance of now() with its own sub-millisecond counter
+                 * (like the premium storages in the integration tests), so wait until the
+                 * deletion time is in the past.
+                 */
+                await waitUntil(() => Date.now() > doc._meta.lwt);
+
                 // clean up the deleted document
                 while (!await storageInstance.cleanup(0)) { }
 
@@ -3164,6 +4119,137 @@ describeParallel('rx-storage-implementations.test.ts (implementation: ' + config
                     true
                 );
                 assert.ok(nonDeletedDoc[0]);
+
+                await storageInstance.remove();
+            });
+            it('should clean up all deleted documents when multiple are deleted', async () => {
+                const storageInstance = await config.storage.getStorage().createStorageInstance<TestDocType>({
+                    databaseInstanceToken: randomToken(10),
+                    databaseName: randomToken(12),
+                    collectionName: randomToken(12),
+                    schema: getPseudoSchemaForVersion<TestDocType>(0, 'key'),
+                    options: {},
+                    multiInstance: false,
+                    devMode: true
+                });
+
+                const docCount = 5;
+                const docIds: string[] = [];
+
+                /**
+                 * Insert multiple documents.
+                 */
+                const insertRows = new Array(docCount).fill(0).map((_, idx) => {
+                    const id = 'doc-' + idx;
+                    docIds.push(id);
+                    return {
+                        document: {
+                            key: id,
+                            value: 'val-' + idx,
+                            _rev: EXAMPLE_REVISION_1,
+                            _deleted: false,
+                            _meta: {
+                                lwt: now()
+                            },
+                            _attachments: {}
+                        }
+                    };
+                });
+                await storageInstance.bulkWrite(insertRows, testContext);
+
+                /**
+                 * Delete all of them.
+                 */
+                const deleteRows = insertRows.map((row) => ({
+                    previous: row.document,
+                    document: Object.assign({}, row.document, {
+                        _rev: EXAMPLE_REVISION_2,
+                        _deleted: true,
+                        _meta: {
+                            lwt: now()
+                        }
+                    })
+                }));
+                const deleteResult = await storageInstance.bulkWrite(deleteRows, testContext);
+                assert.deepStrictEqual(deleteResult.error, [], 'all deletes must succeed');
+
+                /**
+                 * cleanup(0) only removes documents with a lwt below the now() of the storage.
+                 * The storage can use another instance of now() with its own sub-millisecond counter
+                 * (like the premium storages in the integration tests), so wait until the
+                 * deletion time is in the past.
+                 */
+                const maxDeletedLwt = Math.max(...deleteRows.map(row => row.document._meta.lwt));
+                await waitUntil(() => Date.now() > maxDeletedLwt);
+
+                /**
+                 * Run cleanup(0) to remove all deleted docs.
+                 */
+                while (!await storageInstance.cleanup(0)) { }
+
+                /**
+                 * All deleted documents must be gone.
+                 */
+                const remainingDocs = await storageInstance.findDocumentsById(
+                    docIds,
+                    true
+                );
+                assert.deepStrictEqual(
+                    remainingDocs,
+                    [],
+                    'all deleted documents must be cleaned up, but found ' + remainingDocs.length
+                );
+
+                await storageInstance.remove();
+            });
+            it('should clean up all deleted documents when there are more than fit into one cleanup batch', async () => {
+                const storageInstance = await config.storage.getStorage().createStorageInstance<TestDocType>({
+                    databaseInstanceToken: randomToken(10),
+                    databaseName: randomToken(12),
+                    collectionName: randomToken(12),
+                    schema: getPseudoSchemaForVersion<TestDocType>(0, 'key'),
+                    options: {},
+                    multiInstance: false,
+                    devMode: true
+                });
+
+                const docCount = 150;
+                const insertRows = new Array(docCount).fill(0).map((_, idx) => ({
+                    document: {
+                        key: 'doc-' + idx,
+                        value: 'val-' + idx,
+                        _rev: EXAMPLE_REVISION_1,
+                        _deleted: false,
+                        _meta: {
+                            lwt: now()
+                        },
+                        _attachments: {}
+                    }
+                }));
+                await storageInstance.bulkWrite(insertRows, testContext);
+                const deleteRows = insertRows.map((row) => ({
+                    previous: row.document,
+                    document: Object.assign({}, row.document, {
+                        _rev: EXAMPLE_REVISION_2,
+                        _deleted: true,
+                        _meta: {
+                            lwt: now()
+                        }
+                    })
+                }));
+                const deleteResult = await storageInstance.bulkWrite(deleteRows, testContext);
+                assert.deepStrictEqual(deleteResult.error, []);
+
+                const maxDeletedLwt = Math.max(...deleteRows.map(row => row.document._meta.lwt));
+                await waitUntil(() => Date.now() > maxDeletedLwt);
+
+                while (!await storageInstance.cleanup(0)) { }
+
+                const remainingDocs = await storageInstance.findDocumentsById(
+                    insertRows.map(row => row.document.key),
+                    true
+                );
+                assert.strictEqual(remainingDocs.length, 0);
 
                 await storageInstance.remove();
             });
@@ -3218,6 +4304,107 @@ describeParallel('rx-storage-implementations.test.ts (implementation: ' + config
                 assert.deepStrictEqual(deleteResult.error, []);
 
                 while (!await storageInstance.cleanup(0)) { }
+
+                await storageInstance.remove();
+            });
+            it('must insert the document when the previous document of a write was purged by cleanup', async () => {
+                type DocType = { key: string; value: string; };
+                const schema = fillWithDefaultSettings<DocType>({
+                    version: 0,
+                    primaryKey: 'key',
+                    type: 'object',
+                    properties: {
+                        key: { type: 'string', maxLength: 100 },
+                        value: { type: 'string', maxLength: 100 }
+                    },
+                    required: ['key', 'value'],
+                    indexes: ['value']
+                });
+                const storageInstance = await config.storage.getStorage().createStorageInstance<DocType>({
+                    databaseInstanceToken: randomToken(10),
+                    databaseName: randomToken(12),
+                    collectionName: randomToken(12),
+                    schema,
+                    options: {},
+                    multiInstance: false,
+                    devMode: true
+                });
+                const getDoc = (key: string, value: string, deleted: boolean, rev: string): RxDocumentData<DocType> => ({
+                    key,
+                    value,
+                    _deleted: deleted,
+                    _rev: rev,
+                    _meta: { lwt: now() },
+                    _attachments: {}
+                });
+
+                const insertedA = getDoc('a', 'a1', false, EXAMPLE_REVISION_1);
+                await storageInstance.bulkWrite([
+                    { document: insertedA },
+                    { document: getDoc('b', 'b1', false, EXAMPLE_REVISION_1) },
+                    { document: getDoc('c', 'c1', false, EXAMPLE_REVISION_1) }
+                ], testContext);
+                const deletedA = getDoc('a', 'a1', true, EXAMPLE_REVISION_2);
+                await storageInstance.bulkWrite([{ document: deletedA, previous: insertedA }], testContext);
+                await waitUntil(() => Date.now() > deletedA._meta.lwt);
+                while (!await storageInstance.cleanup(0)) { }
+                assert.deepStrictEqual(await storageInstance.findDocumentsById(['a'], true), []);
+
+                const writeResult = await storageInstance.bulkWrite([
+                    { document: getDoc('a', 'z1', false, EXAMPLE_REVISION_3), previous: deletedA }
+                ], testContext);
+                assert.deepStrictEqual(writeResult.error, []);
+
+                const query = prepareQuery<DocType>(schema, {
+                    selector: {},
+                    sort: [{ value: 'asc' }, { key: 'asc' }],
+                    skip: 0
+                });
+                const result = await storageInstance.query(query);
+                assert.deepStrictEqual(result.documents.map(d => d.key), ['b', 'c', 'a']);
+                assert.strictEqual((await storageInstance.count(query)).count, 3);
+
+                const docA = (await storageInstance.findDocumentsById(['a'], false))[0];
+                assert.strictEqual(docA.value, 'z1');
+                const updateResult = await storageInstance.bulkWrite([
+                    { document: getDoc('a', 'a2', false, EXAMPLE_REVISION_4), previous: docA }
+                ], testContext);
+                assert.deepStrictEqual(updateResult.error, []);
+                const resultAfterUpdate = await storageInstance.query(query);
+                assert.deepStrictEqual(resultAfterUpdate.documents.map(d => d.key), ['a', 'b', 'c']);
+
+                await storageInstance.remove();
+            });
+            it('should keep all documents when a later write has an older _meta.lwt', async () => {
+                const storageInstance = await config.storage.getStorage().createStorageInstance<TestDocType>({
+                    databaseInstanceToken: randomToken(10),
+                    databaseName: randomToken(12),
+                    collectionName: randomToken(12),
+                    schema: getPseudoSchemaForVersion<TestDocType>(0, 'key'),
+                    options: {},
+                    multiInstance: false,
+                    devMode: true
+                });
+
+                const olderLwt = now();
+                const newerLwt = now();
+                const docs = [
+                    getWriteData({ key: 'a', value: 'written first with the newer lwt', _meta: { lwt: newerLwt } }),
+                    getWriteData({ key: 'b', value: 'written second', _meta: { lwt: olderLwt } })
+                ];
+                for (const document of docs) {
+                    const writeResult = await storageInstance.bulkWrite([{ document }], testContext);
+                    assert.deepStrictEqual(writeResult.error, []);
+                    await storageInstance.findDocumentsById([document.key], true);
+                }
+
+                while (!await storageInstance.cleanup(0)) { }
+
+                const found = await storageInstance.findDocumentsById(['a', 'b'], true);
+                assert.deepStrictEqual(
+                    found.map(doc => doc.value).sort(),
+                    docs.map(doc => doc.value).sort()
+                );
 
                 await storageInstance.remove();
             });
@@ -3376,10 +4563,15 @@ describeParallel('rx-storage-implementations.test.ts (implementation: ' + config
         }
         it('should update the state on the other instance', async () => {
             const instances = await getMultiInstanceRxStorageInstance();
+            const emittedA: EventBulk<RxStorageChangeEvent<TestDocType>, any>[] = [];
+            const emittedB: EventBulk<RxStorageChangeEvent<TestDocType>, any>[] = [];
+            const subA = instances.a.changeStream().subscribe(ev => emittedA.push(ev));
+            const subB = instances.b.changeStream().subscribe(ev => emittedB.push(ev));
 
             await instances.a.bulkWrite([{
                 document: getWriteData({ key: 'a' })
             }], testContext);
+            await waitUntil(() => emittedA.length === 1 && emittedB.length === 1);
             await instances.b.bulkWrite([{
                 document: getWriteData({ key: 'b' })
             }], testContext);
@@ -3403,6 +4595,15 @@ describeParallel('rx-storage-implementations.test.ts (implementation: ' + config
             assert.ok(resultB[0]);
             assert.ok(resultB[1]);
 
+            await waitUntil(() => emittedA.length === 2 && emittedB.length === 2);
+            assert.deepStrictEqual(
+                JSON.stringify(emittedA, null, 4),
+                JSON.stringify(emittedB, null, 4)
+            );
+            assert.strictEqual(emittedA.length, 2);
+
+            subA.unsubscribe();
+            subB.unsubscribe();
             await instances.a.close();
             await instances.b.close();
         });

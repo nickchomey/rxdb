@@ -26,9 +26,9 @@ The PouchDB RxStorage [is removed from RxDB](./rx-storage-pouchdb.md) and can no
 Please always ensure that your pouchdb adapter-version is the same as `pouchdb-core` in the [rxdb package.json](https://github.com/pubkey/rxdb/blob/master/package.json). Otherwise, you might have strange problems.
 
 
-# Any environment
+## Any environment
 
-## Memory
+### Memory
 In any environment, you can use the memory-adapter. It stores the data in the javascript runtime memory. This means it is not persistent and the data is lost when the process terminates.
 
 Use this adapter when:
@@ -51,13 +51,14 @@ const database = await createRxDatabase({
 });
 ```
 
-## Memdown
+### Memdown
 With RxDB you can also use adapters that implement [abstract-leveldown](https://github.com/Level/abstract-leveldown) like the memdown-adapter.
 
 ```js
 // npm install memdown --save
 // npm install pouchdb-adapter-leveldb --save
-addPouchPlugin(require('pouchdb-adapter-leveldb')); // leveldown adapters need the leveldb plugin to work
+// leveldown adapters need the leveldb plugin
+addPouchPlugin(require('pouchdb-adapter-leveldb'));
 
 const memdown = require('memdown');
 
@@ -68,10 +69,10 @@ const database = await createRxDatabase({
 ```
 
 
-# Browser
+## Browser
 
 
-## IndexedDB
+### IndexedDB
 
 The IndexedDB adapter stores the data inside of [IndexedDB](https://developer.mozilla.org/en-US/docs/Web/API/IndexedDB_API) use this in browsers environments as default.
 
@@ -85,7 +86,7 @@ const database = await createRxDatabase({
 });
 ```
 
-## IndexedDB
+### IndexedDB
 
 A reimplementation of the indexeddb adapter which uses native secondary indexes. Should have a much better performance but can behave [different on some edge cases](https://github.com/pouchdb/pouchdb/tree/master/packages/node_modules/pouchdb-adapter-indexeddb#differences-between-couchdb-and-pouchdbs-find-implementations-under-indexeddb).
 
@@ -103,7 +104,7 @@ const database = await createRxDatabase({
 });
 ```
 
-## Websql
+### Websql
 
 This adapter stores the data inside of websql. It has a different performance behavior. [Websql is deprecated](https://softwareengineering.stackexchange.com/questions/220254/why-is-web-sql-database-deprecated). You should not use the websql adapter unless you have a really good reason.
 
@@ -117,16 +118,17 @@ const database = await createRxDatabase({
 });
 ```
 
-# NodeJS
+## NodeJS
 
-## leveldown
+### leveldown
 
 This adapter uses a [LevelDB C++ binding](https://github.com/Level/leveldown) to store that data on the filesystem. It has the best performance compared to other filesystem adapters. This adapter can **not** be used when multiple nodejs-processes access the same filesystem folders for storage.
 
 ```js
 // npm install leveldown --save
 // npm install pouchdb-adapter-leveldb --save
-addPouchPlugin(require('pouchdb-adapter-leveldb')); // leveldown adapters need the leveldb plugin to work
+// leveldown adapters need the leveldb plugin
+addPouchPlugin(require('pouchdb-adapter-leveldb'));
 const leveldown = require('leveldown');
 
 const database = await createRxDatabase({
@@ -141,7 +143,7 @@ const database = await createRxDatabase({
 });
 ```
 
-## Node-Websql
+### Node-Websql
 
 This adapter uses the [node-websql](https://github.com/nolanlawson/node-websql)-shim to store data on the filesystem. Its advantages are that it does not need a leveldb build and it can be used when multiple nodejs-processes use the same database-files.
 
@@ -161,9 +163,9 @@ const database = await createRxDatabase({
 });
 ```
 
-# React-Native
+## React-Native
 
-## react-native-sqlite
+### react-native-sqlite
 
 Uses ReactNative SQLite as storage. Claims to be much faster than the asyncstorage adapter.
 To use it, you have to do some steps from [this tutorial](https://dev.to/craftzdog/hacking-pouchdb-to-use-on-react-native-1gjh).
@@ -173,7 +175,7 @@ First install `pouchdb-adapter-react-native-sqlite` and `react-native-sqlite-2`.
 npm install pouchdb-adapter-react-native-sqlite react-native-sqlite-2
 ```
 
-Then you have to [link](https://facebook.github.io/react-native/docs/linking-libraries-ios) the library.
+Then you have to [link](https://reactnative.dev/docs/linking-libraries-ios) the library.
 ```bash
 react-native link react-native-sqlite-2
 ```
@@ -218,9 +220,9 @@ const database = await createRxDatabase({
 });
 ```
 
-## asyncstorage
+### asyncstorage
 
-Uses react-native's [asyncstorage](https://facebook.github.io/react-native/docs/asyncstorage).
+Uses react-native's [asyncstorage](https://reactnative.dev/docs/asyncstorage).
 
 :::note
 There are [known problems](https://github.com/pubkey/rxdb/issues/2286) with this adapter and it is **not** recommended to use it.
@@ -236,12 +238,13 @@ const database = await createRxDatabase({
 });
 ```
 
-## asyncstorage-down
+### asyncstorage-down
 A leveldown adapter that stores on asyncstorage.
 
 ```js
 // npm install pouchdb-adapter-asyncstorage-down --save
-addPouchPlugin(require('pouchdb-adapter-leveldb')); // leveldown adapters need the leveldb plugin to work
+// leveldown adapters need the leveldb plugin
+addPouchPlugin(require('pouchdb-adapter-leveldb'));
 
 const asyncstorageDown = require('asyncstorage-down');
 
@@ -251,9 +254,9 @@ const database = await createRxDatabase({
 });
 ```
 
-# Cordova / Phonegap / Capacitor
+## Cordova / Phonegap / Capacitor
 
-## cordova-sqlite
+### cordova-sqlite
 
 Uses cordova's global `cordova.sqlitePlugin`. It can be used with cordova and [capacitor](./capacitor-database.md).
 
@@ -262,10 +265,13 @@ Uses cordova's global `cordova.sqlitePlugin`. It can be used with cordova and [c
 addPouchPlugin(require('pouchdb-adapter-cordova-sqlite'));
 
 /**
- * In capacitor/cordova you have to wait until all plugins are loaded and 'window.sqlitePlugin'
- * can be accessed.
- * This function waits until document deviceready is called which ensures that everything is loaded.
- * @link https://cordova.apache.org/docs/de/latest/cordova/events/events.deviceready.html
+ * In capacitor/cordova you have to wait until
+ * all plugins are loaded and
+ * 'window.sqlitePlugin' can be accessed.
+ * This function waits until document deviceready
+ * is called which ensures everything is loaded.
+ * @link https://cordova.apache.org/docs/de/
+ * latest/cordova/events/events.deviceready.html
  */
 export function awaitCapacitorDeviceReady(): Promise<void> {
     return new Promise(res => {
@@ -286,7 +292,8 @@ async function getDatabase(){
             'cordova-sqlite',
             // pouch settings are passed as second parameter
             {
-                // for ios devices, the cordova-sqlite adapter needs to know where to save the data.
+                // for ios, cordova-sqlite needs
+                // to know where to save data.
                 iosDatabaseLocation: 'Library'
             }
         )

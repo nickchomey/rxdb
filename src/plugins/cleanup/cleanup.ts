@@ -1,9 +1,9 @@
 import type { RxCleanupPolicy, RxCollection } from '../../types/index.d.ts';
 import { PROMISE_RESOLVE_TRUE, getFromMapOrCreate } from '../../plugins/utils/index.ts';
-import { REPLICATION_STATE_BY_COLLECTION } from '../replication/index.ts';
-import { DEFAULT_CLEANUP_POLICY } from './cleanup-helper.ts';
+import { REPLICATION_STATE_BY_COLLECTION, getWaitingForLeadership } from '../replication/index.ts';
+import { DEFAULT_CLEANUP_POLICY, awaitReplicationInSyncOrCanceled } from './cleanup-helper.ts';
 import { runAsyncPluginHooks } from '../../hooks.ts';
-import { filter, firstValueFrom } from 'rxjs';
+import { firstValueFrom, race } from 'rxjs';
 
 /**
  * Even on multiple databases,
@@ -53,7 +53,17 @@ export async function initialCleanupWait(collection: RxCollection, cleanupPolicy
     }
 
     if (collection.database.multiInstance && cleanupPolicy.waitForLeadership) {
-        await collection.database.waitForLeadership();
+        /**
+         * The leadership promise of a non-leader can stay pending forever,
+         * so the callback must be removable when the collection is closed.
+         */
+        await new Promise<void>(res => {
+            const waiting = getWaitingForLeadership(collection.database);
+            waiting.add(res);
+            collection.onClose.push(() => {
+                waiting.delete(res);
+            });
+        });
     }
 }
 
@@ -63,7 +73,7 @@ export async function initialCleanupWait(collection: RxCollection, cleanupPolicy
 export async function cleanupRxCollection(
     rxCollection: RxCollection,
     cleanupPolicy: RxCleanupPolicy
-) {
+): Promise<boolean> {
     const rxDatabase = rxCollection.database;
     const storageInstance = rxCollection.storageInstance;
 
@@ -79,13 +89,13 @@ export async function cleanupRxCollection(
             await Promise.all(
                 replicationStates.map(replicationState => {
                     if (!replicationState.isStopped()) {
-                        return replicationState.awaitInSync();
+                        return awaitReplicationInSyncOrCanceled(replicationState);
                     }
                 })
             );
         }
         if (rxCollection.closed) {
-            return;
+            return false;
         }
         RXSTORAGE_CLEANUP_QUEUE = RXSTORAGE_CLEANUP_QUEUE
             .then(async () => {
@@ -110,8 +120,7 @@ export async function cleanupRxCollection(
                     }
                 }
 
-                const hasFalse = (await Promise.all(allDone)).find(v => !v);
-                return !hasFalse;
+                return (await Promise.all(allDone)).every(v => v);
             });
         isDone = await RXSTORAGE_CLEANUP_QUEUE;
     }
@@ -119,6 +128,7 @@ export async function cleanupRxCollection(
         collectionName: rxCollection.name,
         databaseName: rxDatabase.name
     });
+    return isDone;
 }
 
 export async function runCleanupAfterDelete(
@@ -132,7 +142,12 @@ export async function runCleanupAfterDelete(
          * So instead we just wait for any write event and then we anyway throttle
          * the calls with the promiseWait() below.
          */
-        await firstValueFrom(rxCollection.eventBulks$).catch(() => { });
+        await firstValueFrom(
+            race(rxCollection.eventBulks$, rxCollection.closed$)
+        ).catch(() => { });
+        if (rxCollection.closed) {
+            return;
+        }
 
         await rxCollection.promiseWait(cleanupPolicy.runEach);
         if (rxCollection.closed) {

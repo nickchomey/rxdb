@@ -104,7 +104,7 @@ export const ERROR_MESSAGES = {
         message: 'RxQuery.sort(): does not work because key is not defined in the schema',
         cause: 'The field used for sorting is not defined in the schema.',
         fix: 'Add the field to the schema or sort by a different field.',
-        docs: 'https://rxdb.info/rx-query.html?console=errors&code=QU5#sort'
+        docs: 'https://rxdb.info/rx-query-examples.html?console=errors&code=QU5#sorting'
     },
     QU6: {
         message: 'RxQuery.limit(): cannot be called on .findOne()',
@@ -122,7 +122,7 @@ export const ERROR_MESSAGES = {
     },
     QU10: {
         message: 'result empty and throwIfMissing: true',
-        cause: 'exec(true) was called but the document was not found.',
+        cause: 'exec(true) or remove(true) was called on a findOne() query but the document was not found.',
         fix: 'Ensure the document exists or do not use the throwIfMissing flag.',
         docs: ''
     },
@@ -145,24 +145,19 @@ export const ERROR_MESSAGES = {
         docs: 'https://rxdb.info/rx-schema.html?console=errors&code=QU13'
     },
     QU14: {
-        message: 'Running a count() query in slow mode is now allowed. Either run a count() query with a selector that fully matches an index ' +
+        message: 'Running a count() query in slow mode is not allowed. Either run a count() query with a selector that fully matches an index ' +
             'or set allowSlowCount=true when calling the createRxDatabase',
         cause: 'A count query is running without an index, which is slow.',
         fix: 'Add an index for the query or allow slow count queries.',
-        docs: 'https://rxdb.info/rx-collection.html?console=errors&code=QU14#count'
+        docs: 'https://rxdb.info/rx-query.html?console=errors&code=QU14#count'
     },
-    QU15: {
-        message: 'For count queries it is not allowed to use skip or limit',
-        cause: 'Count queries cannot have a limit or skip.',
-        fix: 'Remove limit and skip from the count query.',
-        docs: ''
-    },
+    // removed in 17.7.0 - QU15: 'For count queries it is not allowed to use skip or limit',
     QU16: {
         message: '$regex queries must be defined by a string, not an RegExp instance. ' +
             'This is because RegExp objects cannot be JSON stringified and also they are mutable which would be dangerous',
         cause: 'RegExp objects are not allowed in queries.',
         fix: 'Use string based regex operators instead.',
-        docs: 'https://rxdb.info/rx-query.html?console=errors&code=QU16#regex'
+        docs: 'https://rxdb.info/rx-query-examples.html?console=errors&code=QU16#regex-queries'
     },
     QU17: {
         message: 'Chained queries cannot be used on findByIds() RxQuery instances',
@@ -181,6 +176,30 @@ export const ERROR_MESSAGES = {
         cause: 'A field in the query is undefined.',
         fix: 'Ensure all fields in the query have valid values.',
         docs: 'https://github.com/pubkey/rxdb/issues/6792?console=errors&code=QU19#issuecomment-2624555824'
+    },
+    QU20: {
+        message: 'Sort fields must not use the bracket notation like foo.bar[3]. Use the dot notation like foo.bar.3 instead.',
+        cause: 'A sort field contains [ or ]. RxDB reads nested fields only with the dot notation, so the bracket notation would not sort by the array element and the result would silently be in a different order.',
+        fix: 'Write array indexes with the dot notation, for example { \'foo.bar.3\': \'asc\' }.',
+        docs: 'https://rxdb.info/rx-query-examples.html?console=errors&code=QU20#sorting'
+    },
+    QU21: {
+        message: 'RxQuery: remove(), patch(), modify(), update() and their incremental variants cannot be used on count() queries',
+        cause: 'The result of a count query is a number, so the query has no documents that can be changed or removed.',
+        fix: 'Use find() with the same selector to change or remove the documents.',
+        docs: 'https://rxdb.info/rx-query.html?console=errors&code=QU21#count'
+    },
+    QU22: {
+        message: 'The query contains a value that cannot be represented in JSON. RxDB queries are JSON, so NaN, Infinity, -Infinity, bigint, functions, symbols, Date, Map, Set and class instances are not allowed.',
+        cause: 'The value at the given path of the query is dropped or changed by JSON.stringify(). Such a query would behave differently depending on the RxStorage and could share a cached RxQuery with a different query.',
+        fix: 'Use only values that are valid JSON: strings, finite numbers, booleans, null, arrays and plain objects. Leave out the limit to get all documents and store dates as strings or numbers.',
+        docs: 'https://rxdb.info/rx-query-examples.html?console=errors&code=QU22#query-rules'
+    },
+    QU23: {
+        message: 'The limit of a query must not be negative.',
+        cause: 'A query was created with a negative limit. There is no result set with a negative amount of documents, so RxDB does not guess what was meant.',
+        fix: 'Use a limit of 0 or more. A limit of 0 returns no documents. Leave out the limit to get all documents. When the limit is calculated, check its boundaries before the query is created, for example with Math.max(0, limit).',
+        docs: 'https://rxdb.info/rx-query.html?console=errors&code=QU23#faq'
     },
 
     // mquery.js
@@ -203,7 +222,7 @@ export const ERROR_MESSAGES = {
         docs: ''
     },
     MQ4: {
-        message: 'Invalid argument. Expected instanceof mquery or plain object',
+        message: 'Invalid argument. Expected instance of mquery or plain object',
         cause: '',
         fix: '',
         docs: ''
@@ -265,9 +284,9 @@ export const ERROR_MESSAGES = {
         docs: 'https://rxdb.info/rx-collection.html?console=errors&code=DB5'
     },
     DB6: {
-        message: 'RxDatabase.addCollections(): another instance created this collection with a different schema. Read thishttps://rxdb.info/rx-schema.html?console=qa#faq ',
+        message: 'RxDatabase.addCollections(): another instance created this collection with a different schema. Read this: https://rxdb.info/rx-schema.html?console=qa#faq',
         cause: 'The schema hash does not match the schema stored in the internal database.',
-        fix: 'If you changed the schema, you must increment the version number. If not, check why the hash is different.',
+        fix: 'If you changed the schema, you must increment the version number. If not, check why the hash is different. During development you can set resetCollectionOnSchemaChange: true when calling createRxDatabase() to delete the stored data of the collection instead.',
         docs: 'https://rxdb.info/rx-schema.html?console=errors&code=DB6#faq'
     },
     // removed in 13.0.0 (now part of the encryption plugin) DB7: 'RxDatabase.addCollections(): schema encrypted but no password given',
@@ -311,6 +330,18 @@ export const ERROR_MESSAGES = {
         cause: 'You tried to use reactivity but no factory was provided.',
         fix: 'Add a reactivity factory (e.g. for React, Vue, Angular) or use a plugin that adds one.',
         docs: 'https://rxdb.info/reactivity.html?console=errors&code=DB14'
+    },
+    DB15: {
+        message: 'The RxDatabase is closed already',
+        cause: 'You called a method on a database after RxDatabase.close() was called.',
+        fix: 'Create a new database instance with createRxDatabase() instead of using the closed one.',
+        docs: 'https://rxdb.info/rx-database.html?console=errors&code=DB15'
+    },
+    DB16: {
+        message: 'resetCollectionOnSchemaChange is only allowed in dev-mode and must never be used in production',
+        cause: 'You used the resetCollectionOnSchemaChange option in a production environment.',
+        fix: 'Remove resetCollectionOnSchemaChange: true or switch to dev-mode.',
+        docs: 'https://rxdb.info/rx-database.html?console=errors&code=DB16'
     },
 
     // rx-collection
@@ -443,6 +474,12 @@ export const ERROR_MESSAGES = {
         fix: 'Ensure the agent queries for the document correctly before trying to delete it.',
         docs: ''
     },
+    WMCP2: {
+        message: 'registerWebMCP(): The WebMCP tools of this collection are already registered at the same registry',
+        cause: 'registerWebMCP() was called a second time for the same database, collection and schema version at the same WebMCP registry. A registry cannot hold two tools with the same name.',
+        fix: 'Call registerWebMCP() only once per collection. To expose the same collection a second time, register the tools at a different registry with the modelContext option.',
+        docs: 'https://rxdb.info/webmcp.html?console=errors&code=WMCP2'
+    },
     CONFLICT: {
         message: 'Document update conflict. When changing a document you must work on the previous revision',
         cause: 'You tried to update a document but the revision you provided is not the latest one.',
@@ -459,7 +496,13 @@ export const ERROR_MESSAGES = {
         message: 'In the open-source version of RxDB, the amount of collections that can exist in parallel is limited to ' + NON_PREMIUM_COLLECTION_LIMIT + '. If you already purchased the premium access, you can remove this limit: https://rxdb.info/rx-collection.html?console=limit#faq',
         cause: 'You have reached the limit of open collections for the free version.',
         fix: 'Reduce the number of open collections or upgrade to premium.',
-        docs: 'https://rxdb.info/premium.html?console=errors&code=COL23'
+        docs: 'https://rxdb.info/premium/?console=errors&code=COL23'
+    },
+    COL25: {
+        message: 'Cannot write to RxCollection while a schema migration is running. Wait for the migration to finish before writing.',
+        cause: 'You tried to insert/upsert/remove or modify a document while the collection is in the middle of a schema migration.',
+        fix: 'Await the migration (e.g. via collection.migratePromise() or by observing collection.getMigrationState().$) before writing.',
+        docs: 'https://rxdb.info/migration-schema.html?console=errors&code=COL25'
     },
     COL24: {
         message: 'inline _attachments must be an array of { id, type, data } objects; the map format is reserved for internal use only',
@@ -489,9 +532,9 @@ export const ERROR_MESSAGES = {
     },
     DOC4: {
         message: 'RxDocument.get$ cannot observe a non-existed field',
-        cause: 'The field you tried to observe is not defined in the schema.',
-        fix: 'Check the field name and schema definition.',
-        docs: ''
+        cause: 'The field you tried to observe is not defined in the schema and is not inside of an object without defined properties.',
+        fix: 'Check the field name and schema definition. To observe fields with dynamic keys, define the parent field as an object without properties, like { type: \'object\' }.',
+        docs: 'https://rxdb.info/rx-document.html?console=errors&code=DOC4#get'
     },
     DOC5: {
         message: 'RxDocument.populate() cannot populate a non-existed field',
@@ -576,31 +619,31 @@ export const ERROR_MESSAGES = {
         message: 'Value of primary key(s) cannot be changed',
         cause: 'You tried to modify the primary key of a document.',
         fix: 'Primary keys are immutable. Create a new document with the new ID instead.',
-        docs: 'https://rxdb.info/rx-schema.html?console=errors&code=DOC19#primary-key'
+        docs: 'https://rxdb.info/rx-schema.html?console=errors&code=DOC19#primarykey'
     },
     DOC20: {
         message: 'PrimaryKey missing',
         cause: 'The document data is missing a primary key.',
         fix: 'Ensure the document has a primary key.',
-        docs: 'https://rxdb.info/rx-schema.html?console=errors&code=DOC20#primary-key'
+        docs: 'https://rxdb.info/rx-schema.html?console=errors&code=DOC20#primarykey'
     },
     DOC21: {
         message: 'PrimaryKey must be equal to PrimaryKey.trim(). It cannot start or end with a whitespace',
         cause: 'The primary key contains leading or trailing whitespace.',
         fix: 'Trim the primary key.',
-        docs: 'https://rxdb.info/rx-schema.html?console=errors&code=DOC21#primary-key'
+        docs: 'https://rxdb.info/rx-schema.html?console=errors&code=DOC21#primarykey'
     },
     DOC22: {
         message: 'PrimaryKey must not contain a linebreak',
         cause: 'The primary key contains newline characters.',
         fix: 'Remove newline characters from the primary key.',
-        docs: 'https://rxdb.info/rx-schema.html?console=errors&code=DOC22#primary-key'
+        docs: 'https://rxdb.info/rx-schema.html?console=errors&code=DOC22#primarykey'
     },
     DOC23: {
         message: 'PrimaryKey must not contain a double-quote ["]',
         cause: 'The primary key contains double quotes.',
         fix: 'Remove double quotes from the primary key.',
-        docs: 'https://rxdb.info/rx-schema.html?console=errors&code=DOC23#primary-key'
+        docs: 'https://rxdb.info/rx-schema.html?console=errors&code=DOC23#primarykey'
     },
     DOC24: {
         message: 'Given document data could not be structured cloned. This happens if you pass non-plain-json data into it, like a Date() object or a Function. ' +
@@ -641,6 +684,12 @@ export const ERROR_MESSAGES = {
         fix: 'Run the storage migration.',
         docs: 'https://rxdb.info/migration-storage.html?console=errors&code=DM5'
     },
+    DM8: {
+        message: 'The migration was canceled before it has finished',
+        cause: 'The database or the collection was closed, or cancel() was called on the RxMigrationState, while the migration was running.',
+        fix: 'Do not close the database or collection while the migration is running. Run the migration again on a new instance to continue it.',
+        docs: 'https://rxdb.info/migration-schema.html?console=errors&code=DM8'
+    },
 
     // plugins/attachments.js
     AT1: {
@@ -667,6 +716,12 @@ export const ERROR_MESSAGES = {
         fix: 'Ensure documents have the _attachments property set.',
         docs: 'https://rxdb.info/rx-attachment.html?console=errors&code=AT4'
     },
+    AT5: {
+        message: 'RxStorageInstance.bulkWrite(): a new attachment has no data',
+        cause: 'A write row adds an attachment that is not in the previous document state and that has no data property. The whole bulkWrite() call fails and none of its documents is written.',
+        fix: 'Send the attachment data as a Blob in the data property when you add a new attachment. Only attachments that are already stored can be passed without data.',
+        docs: 'https://rxdb.info/rx-attachment.html?console=errors&code=AT5'
+    },
 
     // plugins/encryption-crypto-js.js
     EN1: {
@@ -678,7 +733,7 @@ export const ERROR_MESSAGES = {
     EN2: {
         message: 'validatePassword: min-length of password not complied',
         cause: 'The password is too short.',
-        fix: 'Use a longer password (min 12 chars).',
+        fix: 'Use a longer password. The required minimum length is given in the minPassLength parameter of this error.',
         docs: 'https://rxdb.info/encryption.html?console=errors&code=EN2'
     },
     EN3: {
@@ -705,22 +760,34 @@ export const ERROR_MESSAGES = {
         message: 'You must create the collections before you can import their data',
         cause: 'Importing data into a non-existent collection.',
         fix: 'Create the collection before importing.',
-        docs: 'https://rxdb.info/backup.html?console=errors&code=JD1'
+        docs: 'https://rxdb.info/json-import-export.html?console=errors&code=JD1'
     },
     JD2: {
         message: 'RxCollection.importJSON(): the imported json relies on a different schema',
         cause: 'The imported data schema does not match the collection schema.',
         fix: 'Ensure schemas match.',
-        docs: 'https://rxdb.info/backup.html?console=errors&code=JD2'
+        docs: 'https://rxdb.info/json-import-export.html?console=errors&code=JD2'
     },
     JD3: {
         message: 'RxCollection.importJSON(): json.passwordHash does not match the own',
         cause: 'Password mismatch in import.',
         fix: 'Use the same password.',
-        docs: 'https://rxdb.info/backup.html?console=errors&code=JD3'
+        docs: 'https://rxdb.info/json-import-export.html?console=errors&code=JD3'
+    },
+    JD4: {
+        message: 'importJSON(): documents of the dump already exist in the collection and the conflict mode is "abort"',
+        cause: 'importJSON() was called with the conflict mode "abort" and at least one primary key of the dump already exists in the target collection. Nothing was imported.',
+        fix: 'Remove the intersecting documents first or call importJSON() with the conflict mode "skip" or "merge".',
+        docs: 'https://rxdb.info/json-import-export.html?console=errors&code=JD4'
     },
 
     // plugins/leader-election.js
+    LE1: {
+        message: 'RxDatabase.leaderElector(): the database is closed already',
+        cause: 'leaderElector() was called for the first time after the database was closed. A closed database cannot take part in the leader election.',
+        fix: 'Call leaderElector() before the database is closed, or create a new database instance.',
+        docs: 'https://rxdb.info/leader-election.html?console=errors&code=LE1'
+    },
 
     // plugins/local-documents.js
     LD1: {
@@ -741,12 +808,7 @@ export const ERROR_MESSAGES = {
         fix: 'Observe the whole array instead.',
         docs: 'https://rxdb.info/rx-local-document.html?console=errors&code=LD3'
     },
-    LD4: {
-        message: 'cannot observe primary path',
-        cause: 'You tried to observe the primary path of a local document.',
-        fix: 'Observe the document data instead.',
-        docs: 'https://rxdb.info/rx-local-document.html?console=errors&code=LD4'
-    },
+    // removed in 17.7.0 - LD4: 'cannot observe primary path',
     LD5: {
         message: 'RxDocument.set() id cannot be modified',
         cause: 'You tried to modify the ID of a local document.',
@@ -812,9 +874,27 @@ export const ERROR_MESSAGES = {
     },
     RC_PULL: {
         message: 'RxReplication pull handler threw an error - see .errors for more details',
-        cause: 'The pull handler of the replication threw an error.',
-        fix: 'Check the error details in the .errors observable.',
+        cause: 'The pull handler or the pull modifier of the replication threw an error.',
+        fix: 'Check the error details in the .errors observable. A failed pull handler is retried. A throwing pull modifier cancels the replication, fix the modifier and create the replication again.',
         docs: 'https://rxdb.info/replication.html?console=errors&code=RC_PULL'
+    },
+    RC_START: {
+        message: 'RxReplication could not be started - see .errors for more details',
+        cause: 'An error was thrown while the replication was starting, for example while setting up its meta storage.',
+        fix: 'Check the error details in .errors. Calling start() again retries the start.',
+        docs: 'https://rxdb.info/replication.html?console=errors&code=RC_START'
+    },
+    RC_START_CANCELED: {
+        message: 'RxReplication start() was called on a replication that was canceled or removed',
+        cause: 'cancel() or remove() was called on this RxReplicationState, or its collection or database was closed. A canceled replication state can never be started again.',
+        fix: 'Use pause() and start() to stop and resume a replication. To continue after cancel(), call replicateRxCollection() again with the same replicationIdentifier.',
+        docs: 'https://rxdb.info/replication.html?console=errors&code=RC_START_CANCELED'
+    },
+    RC_CANCELED: {
+        message: 'RxReplication was canceled or removed before awaitInSync() or awaitInitialReplication() was done',
+        cause: 'cancel() or remove() was called on this RxReplicationState, or its collection or database was closed, and the method was called with onCancel set to \'reject\'.',
+        fix: 'Do not cancel the replication while you await it, or use the onCancel parameter \'resolve\' or \'pending\'.',
+        docs: 'https://rxdb.info/rx-replication-state.html?console=errors&code=RC_CANCELED'
     },
     RC_STREAM: {
         message: 'RxReplication pull stream$ threw an error - see .errors for more details',
@@ -824,8 +904,8 @@ export const ERROR_MESSAGES = {
     },
     RC_PUSH: {
         message: 'RxReplication push handler threw an error - see .errors for more details',
-        cause: 'The push handler of the replication threw an error.',
-        fix: 'Check the error details in the .errors observable.',
+        cause: 'The push handler or the push modifier of the replication threw an error.',
+        fix: 'Check the error details in the .errors observable. A failed push handler is retried. A throwing push modifier cancels the replication, fix the modifier and create the replication again.',
         docs: 'https://rxdb.info/replication.html?console=errors&code=RC_PUSH'
     },
     RC_PUSH_NO_AR: {
@@ -840,6 +920,12 @@ export const ERROR_MESSAGES = {
         fix: 'Check the network connection and WebRTC configuration.',
         docs: 'https://rxdb.info/replication-webrtc.html?console=errors&code=RC_WEBRTC_PEER'
     },
+    RC_WEBRTC_NOSTR: {
+        message: 'getConnectionHandlerNostr() was called with invalid options',
+        cause: 'No relay url was given or the eventKind is not in the ephemeral range of 20000-29999.',
+        fix: 'Pass at least one relay url and use an eventKind between 20000 and 29999.',
+        docs: 'https://rxdb.info/replication-webrtc.html?console=errors&code=RC_WEBRTC_NOSTR'
+    },
     RC_COUCHDB_1: {
         message: 'replicateCouchDB() url must end with a slash like \'https://example.com/mydatabase/\'',
         cause: 'The CouchDB URL is missing a trailing slash.',
@@ -851,6 +937,12 @@ export const ERROR_MESSAGES = {
         cause: 'The CouchDB endpoint returned an invalid response.',
         fix: 'Check the CouchDB server and the URL.',
         docs: 'https://rxdb.info/replication-couchdb.html?console=errors&code=RC_COUCHDB_2'
+    },
+    RC_COUCHDB_3: {
+        message: 'replicateCouchDB() got an error response from the CouchDB server.',
+        cause: 'The CouchDB server rejected the request or returned a body without the expected format. The status and the CouchDB error body are in the error parameters. A common cause is a primary key that starts with an underscore, which CouchDB reserves and rejects with {"error":"illegal_docid"}.',
+        fix: 'Inspect the status and body parameters. Make sure no primary key starts with an underscore and that the CouchDB user has write access to the database.',
+        docs: 'https://rxdb.info/replication-couchdb.html?console=errors&code=RC_COUCHDB_3'
     },
     RC_OUTDATED: {
         message: 'Outdated client, update required. Replication was canceled',
@@ -870,12 +962,42 @@ export const ERROR_MESSAGES = {
         fix: 'Check server permissions and logs.',
         docs: 'https://rxdb.info/replication.html?console=errors&code=RC_FORBIDDEN'
     },
+    RC_PUSH_AWAIT: {
+        message: 'awaitDocumentPushed() can only be used on a replication that has a push handler.',
+        cause: 'The replication was started with pull only, so documents are never pushed to the server.',
+        fix: 'Only call awaitDocumentPushed() on replications that define a push handler.',
+        docs: 'https://rxdb.info/replication.html?console=errors&code=RC_PUSH_AWAIT'
+    },
+    RC_WEBSOCKET_TIMEOUT: {
+        message: 'RxReplication websocket client could not open the connection in time',
+        cause: 'The websocket server did not accept the connection before the connectionTimeout was reached.',
+        fix: 'Check if the server is reachable. The client retries the connection on its own.',
+        docs: 'https://rxdb.info/replication-websocket.html?console=errors&code=RC_WEBSOCKET_TIMEOUT'
+    },
+    RC_WEBSOCKET_DISCONNECTED: {
+        message: 'RxReplication websocket client lost the connection while waiting for the answer to a request',
+        cause: 'The websocket connection was closed after a pull or push request was sent, so the answer of the server can no longer arrive.',
+        fix: 'Check if the server is reachable. The client reconnects on its own and the replication retries the request.',
+        docs: 'https://rxdb.info/replication-websocket.html?console=errors&code=RC_WEBSOCKET_DISCONNECTED'
+    },
+    RC_WEBSOCKET_COLLECTION: {
+        message: 'RxReplication websocket server got a request for a collection that does not exist',
+        cause: 'The collection name in the request of the client does not match any collection of the database that was given to startWebsocketServer().',
+        fix: 'Add the collection to the server database before clients replicate with it and use the same collection name on the client and the server.',
+        docs: 'https://rxdb.info/replication-websocket.html?console=errors&code=RC_WEBSOCKET_COLLECTION'
+    },
+    RC_WEBSOCKET_REQUEST: {
+        message: 'RxReplication websocket server got an invalid request',
+        cause: 'The method of the request is not one of masterChangesSince, masterWrite, masterChangeStream$ or auth, or the params of the request are not an array.',
+        fix: 'Use replicateWithWebsocketServer() on the client or send requests that match the WebsocketMessageType.',
+        docs: 'https://rxdb.info/replication-websocket.html?console=errors&code=RC_WEBSOCKET_REQUEST'
+    },
 
     // plugins/dev-mode/check-schema.js
     SC1: {
         message: 'fieldnames do not match the regex',
         cause: 'A field name in the schema contains invalid characters.',
-        fix: 'Use only allowed characters (a-z, A-Z, 0-9, _, -).',
+        fix: 'Use only the characters a-z, A-Z, 0-9 and _. The field name must start with a letter and must not end with _.',
         docs: 'https://rxdb.info/rx-schema.html?console=errors&code=SC1'
     },
     SC2: {
@@ -900,7 +1022,7 @@ export const ERROR_MESSAGES = {
         message: 'SchemaCheck: primary can only be defined at top-level',
         cause: 'You defined the primary key in a nested object.',
         fix: 'Move the primary key definition to the top level.',
-        docs: 'https://rxdb.info/rx-schema.html?console=errors&code=SC6#primary-key'
+        docs: 'https://rxdb.info/rx-schema.html?console=errors&code=SC6#primarykey'
     },
     SC7: {
         message: 'SchemaCheck: default-values can only be defined at top-level',
@@ -921,9 +1043,9 @@ export const ERROR_MESSAGES = {
         docs: 'https://rxdb.info/rx-schema.html?console=errors&code=SC10'
     },
     SC11: {
-        message: 'SchemaCheck: schema needs a number >=0 as version',
+        message: 'SchemaCheck: schema needs an integer >=0 as version',
         cause: 'The version field is missing or invalid.',
-        fix: 'Set a valid version number (>=0).',
+        fix: 'Set a valid integer version number (>=0).',
         docs: 'https://rxdb.info/rx-schema.html?console=errors&code=SC11#version'
     },
     // removed in 10.0.0 - SC12: 'SchemaCheck: primary can only be defined once',
@@ -949,7 +1071,7 @@ export const ERROR_MESSAGES = {
         message: 'SchemaCheck: primary must have type: string',
         cause: 'The primary key field has a type other than string.',
         fix: 'Set the primary key type to string.',
-        docs: 'https://rxdb.info/rx-schema.html?console=errors&code=SC16#primary-key'
+        docs: 'https://rxdb.info/rx-schema.html?console=errors&code=SC16#primarykey'
     },
     SC17: {
         message: 'SchemaCheck: top-level fieldname is not allowed. See https://rxdb.info/rx-schema.html?console=toplevel#non-allowed-properties ',
@@ -1028,19 +1150,19 @@ export const ERROR_MESSAGES = {
         message: 'SchemaCheck: primaryKey is required',
         cause: 'The schema is missing a primary key.',
         fix: 'Define a primary key in the schema.',
-        docs: 'https://rxdb.info/rx-schema.html?console=errors&code=SC30#primary-key'
+        docs: 'https://rxdb.info/rx-schema.html?console=errors&code=SC30#primarykey'
     },
     SC32: {
         message: 'SchemaCheck: primary field must have the type string/number/integer',
         cause: 'The primary key field has an invalid type.',
         fix: 'Set the primary key type to string, number, or integer.',
-        docs: 'https://rxdb.info/rx-schema.html?console=errors&code=SC32#primary-key'
+        docs: 'https://rxdb.info/rx-schema.html?console=errors&code=SC32#primarykey'
     },
     SC33: {
         message: 'SchemaCheck: used primary key is not a property in the schema',
         cause: 'The primary key field is not defined in the properties.',
         fix: 'Add the primary key field to the properties.',
-        docs: 'https://rxdb.info/rx-schema.html?console=errors&code=SC33#primary-key'
+        docs: 'https://rxdb.info/rx-schema.html?console=errors&code=SC33#primarykey'
     },
     SC34: {
         message: 'Fields of type string that are used in an index, must have set the maxLength attribute in the schema',
@@ -1076,7 +1198,7 @@ export const ERROR_MESSAGES = {
         message: 'The primary key must have the maxLength attribute set. Ensure you use the dev-mode plugin when developing with RxDB.',
         cause: 'The primary key field is missing the maxLength attribute.',
         fix: 'Set maxLength for the primary key.',
-        docs: 'https://rxdb.info/rx-schema.html?console=errors&code=SC39#primary-key'
+        docs: 'https://rxdb.info/rx-schema.html?console=errors&code=SC39#primarykey'
     },
     SC40: {
         message: '$ref fields in the schema are not allowed. RxDB cannot resolve related schemas because it would have a negative performance impact.' +
@@ -1096,6 +1218,24 @@ export const ERROR_MESSAGES = {
         cause: 'The maxLength is too large (> 2048).',
         fix: 'Reduce the maxLength.',
         docs: 'https://rxdb.info/rx-schema.html?console=errors&code=SC42#indexes'
+    },
+    SC43: {
+        message: 'Encrypted fields must not be nested inside other encrypted fields. When a parent path is encrypted, the whole object at that path is encrypted so specifying child paths is not allowed.',
+        cause: 'An encrypted field is a child of another encrypted field.',
+        fix: 'Remove the child path from the encrypted array. Encrypting the parent path already encrypts all of its children.',
+        docs: 'https://rxdb.info/encryption.html?console=errors&code=SC43'
+    },
+    SC46: {
+        message: 'SchemaCheck: an encrypted field cannot be used in an index',
+        cause: 'The schema has an index that contains a field which is listed in "encrypted" or a path below such a field. The storage only stores the ciphertext, so the index cannot be used for queries or sorting.',
+        fix: 'Remove the field from the indexes or from the encrypted fields of the schema.',
+        docs: 'https://rxdb.info/encryption.html?console=errors&code=SC46'
+    },
+    SC47: {
+        message: 'SchemaCheck: an encrypted field cannot be part of the composite primary key',
+        cause: 'The fields of the composite primary key contain a field which is listed in "encrypted" or a path below such a field. The primary key is stored in plain text, so the value of that field would not be encrypted.',
+        fix: 'Remove the field from the primary key fields or from the encrypted fields of the schema.',
+        docs: 'https://rxdb.info/encryption.html?console=errors&code=SC47'
     },
 
 
@@ -1121,6 +1261,12 @@ export const ERROR_MESSAGES = {
         fix: 'Do not store data that does not match the collections schema',
         docs: 'https://rxdb.info/schema-validation.html?console=errors&code=VD2'
     },
+    VD3: {
+        message: 'No precompiled validator found for the schema hash of the storage instance',
+        cause: 'The validatorBySchemaHash map given to wrappedValidateAjvStandaloneStorage() does not contain a validator for the schema of this collection. This happens when the schema was changed after the validators were compiled or when a schema version is missing.',
+        fix: 'Recompile the validators at build time with getStandaloneValidationSchema() and pass all of them, including the previous schema versions that still have to be migrated.',
+        docs: 'https://rxdb.info/schema-validation.html?console=errors&code=VD3'
+    },
 
     // plugins/in-memory.js
     // removed in 14.0.0 - PouchDB RxStorage is removed IM1: 'InMemory: Memory-Adapter must be added. Use addPouchPlugin(require(\'pouchdb-adapter-memory\'));',
@@ -1131,7 +1277,7 @@ export const ERROR_MESSAGES = {
         message: 'You cannot create collections after calling RxDatabase.server()',
         cause: 'You tried to add a collection after starting the server.',
         fix: 'Add all collections before starting the server.',
-        docs: 'https://rxdb.info/server.html?console=errors&code=S1'
+        docs: 'https://rxdb.info/rx-server.html?console=errors&code=S1'
     },
 
     // plugins/replication-graphql.js
@@ -1149,6 +1295,12 @@ export const ERROR_MESSAGES = {
         docs: 'https://rxdb.info/replication-graphql.html?console=errors&code=GQL3'
     },
     // removed in 13.0.0, use RC_PUSH instead - GQL4: 'GraphQL replication: unknown errors occurred in replication push - see innerErrors for more details',
+    GQL5: {
+        message: 'graphQLSchemaFromRxSchema(): the field has no GraphQL type because it is an object without "properties", an array without a single "items" schema, a field without "type", a field that can only be null, or a union of an object or array with another type',
+        cause: 'A GraphQL type must list all of its fields and each field needs exactly one type. A free-form object, an array without a schema for its items, a field without "type" (for example one that only has "enum") or a "type" list like ["object", "string"] cannot be converted. A "type" list with "null" like ["string", "null"] is supported and becomes a nullable field.',
+        fix: 'Define "properties" for the object, "items" for the array or a single "type" for the field, or exclude the field with ignoreInputKeys and ignoreOutputKeys and write that part of the GraphQL schema by hand.',
+        docs: 'https://rxdb.info/replication-graphql.html?console=errors&code=GQL5'
+    },
 
     // plugins/crdt/
     CRDT1: {
@@ -1193,8 +1345,8 @@ export const ERROR_MESSAGES = {
         docs: 'https://rxdb.info/rx-storage-sqlite.html?console=errors&code=SQL1'
     },
     SQL2: {
-        message: 'The trial version of the SQLite storage is limited to contain 300 documents',
-        cause: 'You reached the document limit of the trial version.',
+        message: 'The trial version of the SQLite storage is limited to contain 500 non-deleted documents',
+        cause: 'You reached the document limit of the trial version. Deleted documents do not count towards this limit.',
         fix: 'Upgrade to the full version.',
         docs: 'https://rxdb.info/rx-storage-sqlite.html?console=errors&code=SQL2'
     },
@@ -1212,6 +1364,18 @@ export const ERROR_MESSAGES = {
         cause: 'The RxDB version of the remote does not match the local version.',
         fix: 'Ensure both sides use the same RxDB version.',
         docs: 'https://rxdb.info/rx-storage-remote.html?console=errors&code=RM1'
+    },
+    RM2: {
+        message: 'The request cannot be answered because the RxDatabase or RxCollection that is exposed by the remote was closed',
+        cause: 'The exposed RxDatabase or RxCollection was closed on the remote side while a client was still connected.',
+        fix: 'Close the clients before you close the exposed RxDatabase, or create a new connection after the remote exposed a new RxDatabase.',
+        docs: 'https://rxdb.info/rx-storage-remote.html?console=errors&code=RM2'
+    },
+    RM3: {
+        message: 'The remote storage instance is closed already',
+        cause: 'A method of the remote storage instance was called after its close() or remove() was called, for example to read the data of an attachment of a closed RxCollection.',
+        fix: 'Do not use documents, attachments, or collections after their RxCollection or RxDatabase was closed. Create a new RxDatabase instead.',
+        docs: 'https://rxdb.info/rx-storage-remote.html?console=errors&code=RM3'
     },
 
     // plugins/replication-mongodb
@@ -1268,7 +1432,7 @@ export const ERROR_MESSAGES = {
         docs: 'https://rxdb.info/replication-google-drive.html?console=errors&code=GDR11'
     },
     GDR18: {
-        message: 'Max batch size exxeeded for google drive sync',
+        message: 'Max batch size exceeded for google drive sync',
         cause: '',
         fix: 'Reduce the batchSize to be lower',
         docs: 'https://rxdb.info/replication-google-drive.html?console=errors&code=GDR18'
@@ -1348,12 +1512,46 @@ export const ERROR_MESSAGES = {
         docs: ''
     },
 
+    // dbviewer plugin errors
+    DVW1: {
+        message: 'dbviewer must run in a browser environment',
+        cause: 'mountRxDBViewer() was called in an environment without a DOM, for example plain Node.js.',
+        fix: 'Only mount the viewer in environments that have a document, like a browser, Electron renderer or a webview.',
+        docs: 'https://rxdb.info/db-viewer.html'
+    },
+    DVW2: {
+        message: 'dbviewer needs a database or a dump',
+        cause: 'mountRxDBViewer() was called without a database and without a dump.',
+        fix: 'Pass either a live RxDatabase via options.database or a JSON export via options.dump.',
+        docs: 'https://rxdb.info/db-viewer.html'
+    },
+    DVW3: {
+        message: 'dbviewer roomId too short',
+        cause: 'connectRxDBViewer() was called with a roomId that has fewer than 6 characters.',
+        fix: 'Use a long random roomId or omit it to get a generated one. Everyone who knows it gets full access to the database, so treat it like a password.',
+        docs: 'https://rxdb.info/db-viewer.html'
+    },
+    DVW4: {
+        message: 'dbviewer collection is view-only',
+        cause: 'A write was attempted on a view-only collection: the internal store, a local documents store or the collection of an RxState.',
+        fix: 'These collections can be browsed and exported in the dbviewer but not edited, because writing them directly corrupts the state their owner keeps in memory.',
+        docs: 'https://rxdb.info/db-viewer.html'
+    },
+
     // change-event-buffer errors
     COB1: {
         message: 'ChangeEventBuffer out of bounds',
         cause: 'The requested pointer is out of the change event buffer bounds.',
         fix: 'This means something in RxDB itself behaves wrong because any access to the api should not make an out of bounds request.',
         docs: ''
+    },
+
+    // change-event errors
+    CE1: {
+        message: 'RxStorage emitted an UPDATE change event without previousDocumentData',
+        cause: 'Every UPDATE event of an RxStorage must contain the previous document state in previousDocumentData. The event-reduce algorithm and the RxQuery change handling depend on it.',
+        fix: 'If you use a custom RxStorage, build the change events with categorizeBulkWriteRows() or set previousDocumentData on UPDATE events. If this throws with a built-in RxStorage, make a PR with a test case to the RxDB repo.',
+        docs: 'https://rxdb.info/rx-storage.html'
     },
 
     /**

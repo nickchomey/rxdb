@@ -1,21 +1,19 @@
 ---
 title: RxDB as a Database in an Angular Application
 slug: angular-database.html
-description: Level up your Angular projects with RxDB. Build real-time, resilient, and responsive apps powered by a reactive NoSQL database right in the browser.
+description: Use RxDB as a reactive NoSQL database in Angular apps, with observable queries, offline support and sync. Includes a comparison of Angular with SQLite.
 image: /headers/angular-database.jpg
 ---
 
 import {VideoBox} from '@site/src/components/video-box';
+import {Faq, FaqItem} from '@site/src/components/faq';
+import {CenteredImage} from '@site/src/components/centered-image';
 
 # RxDB as a Database in an Angular Application
 
 In modern web development, Angular has emerged as a popular framework for building robust and scalable applications. As Angular applications often require persistent [storage](./browser-storage.md) and efficient data handling, choosing the right database solution is crucial. One such solution is [RxDB](https://rxdb.info/), a reactive JavaScript database for the [browser](./browser-database.md), [node.js](../nodejs-database.md), and [mobile devices](./mobile-database.md). In this article, we will explore the integration of RxDB into an Angular application and examine its various features and techniques.
 
-<center>
-    <a href="https://rxdb.info/">
-        <img src="../files/logo/rxdb_javascript_database.svg" alt="JavaScript Angular Database" width="220" />
-    </a>
-</center>
+<RxdbLogo alt="JavaScript Angular Database" />
 
 ## Angular Web Applications
 Angular is a powerful JavaScript framework developed and maintained by Google. It enables developers to build single-page applications (SPAs) with a modular and component-based approach. Angular provides a comprehensive set of tools and features for creating dynamic and responsive web applications.
@@ -28,7 +26,7 @@ RxDB stands for Reactive Database and is built on the principles of reactive pro
 
 
 <center>
-    <VideoBox videoId="qHWrooWyCYg" title="This solved a problem I've had in Angular for years" duration="3:45" />
+    <VideoBox videoId="qHWrooWyCYg" uploadDate="2023-08-09" title="This solved a problem I've had in Angular for years" duration="3:45" />
 </center>
 
 
@@ -36,26 +34,20 @@ RxDB stands for Reactive Database and is built on the principles of reactive pro
 To begin our journey with RxDB, let's understand its key concepts and features.
 
 ### What is RxDB?
-[RxDB](https://rxdb.info/) is a client-side database that follows the principles of reactive programming. It is built on top of IndexedDB, the [native browser database](./browser-database.md), and leverages the RxJS library for reactive data handling. RxDB provides a simple and intuitive API for managing data and offers features like data replication, multi-tab support, and efficient query handling.
+[RxDB](https://rxdb.info/) is a client-side database that follows the principles of reactive programming. It is built on top of IndexedDB, the [native browser database](./browser-database.md), and leverages the RxJS library for reactive data handling. RxDB provides a simple and intuitive API for managing data and offers features like data [replication](../replication.md), multi-tab support, and efficient query handling.
 
-<center>
-    <a href="https://rxdb.info/">
-        <img src="../files/logo/rxdb_javascript_database.svg" alt="JavaScript Angular Database" width="220" />
-    </a>
-</center>
+<RxdbLogo alt="JavaScript Angular Database" />
 
 ### Reactive Data Handling
 At the core of RxDB is the concept of reactive data handling. RxDB leverages observables and reactive streams to enable real-time updates and data synchronization. With RxDB, you can easily subscribe to data changes and react to them in a reactive and efficient manner.
 
-<p align="center">
-  <img src="../files/animations/realtime.gif" alt="realtime ui updates" width="700" />
-</p>
+<CenteredImage src="../files/animations/realtime.gif" alt="realtime ui updates" width={700} height={257} />
 
 ### Offline-First Approach
 One of the standout features of RxDB is its offline-first approach. It allows you to build applications that can work seamlessly in offline scenarios. RxDB stores data locally and automatically synchronizes changes with the server when the network becomes available. This capability is particularly useful for applications that need to function in low-connectivity or unreliable network environments.
 
 ### Data Replication
-RxDB provides built-in support for data replication between clients and servers. This means you can synchronize data across multiple devices or instances of your application effortlessly. RxDB handles conflict resolution and ensures that data remains consistent across all connected clients.
+RxDB provides built-in support for data replication between clients and servers. This means you can synchronize data across multiple devices or instances of your application effortlessly. RxDB handles [conflict resolution](../transactions-conflicts-revisions.md) and ensures that data remains consistent across all connected clients.
 
 ### Observable Queries
 RxDB offers a powerful querying mechanism with support for [observable queries](../rx-query.md). This allows you to create dynamic queries that automatically update when the underlying data changes. By leveraging RxDB's observable queries, you can build reactive UI components that respond to data changes in real-time.
@@ -63,12 +55,32 @@ RxDB offers a powerful querying mechanism with support for [observable queries](
 ### Multi-Tab Support
 RxDB provides out-of-the-box support for multi-tab scenarios. This means that if your Angular application is running in multiple browser tabs, RxDB automatically keeps the data in sync across all tabs. It ensures that changes made in one tab are immediately reflected in others, providing a seamless user experience.
 
-<p align="center">
-  <img src="../files/multiwindow.gif" alt="multi tab support" width="450" />
-</p>
+<CenteredImage src="../files/multiwindow.gif" alt="multi tab support" width={450} height={284} />
 
 ### RxDB vs. Other Angular Database Options
 While there are other database options available for Angular applications, RxDB stands out with its reactive programming model, offline-first approach, and built-in synchronization capabilities. Unlike traditional SQL databases, RxDB's NoSQL-like structure and observables-based API make it well-suited for real-time applications and complex data scenarios.
+
+## Angular and SQLite {#angular-vs-sqlite}
+
+Angular and SQLite are not alternatives. Angular is a framework that renders the user interface. SQLite is a database engine that stores data. A search for "Angular vs SQLite" is in most cases the question of how an Angular app stores its data and if SQLite is the right place for it. There are three ways to combine them:
+
+- **SQLite on the server.** The Angular app sends HTTP requests to a backend, and the backend stores the data in SQLite or in another SQL database. The app needs a connection for each read and write.
+- **SQLite in the browser.** SQLite can be compiled to WebAssembly and run inside the Angular app. The compiled WebAssembly file has [about 938.9 kB](https://sqlite.org/download.html) that the browser has to download before the first query. The [storage comparison](./localstorage-indexeddb-cookies-opfs-sqlite-wasm.md) has measured read and write times.
+- **SQLite in a hybrid app.** When the Angular app is packaged with [Capacitor](../capacitor-database.md) or [Ionic](./ionic-database.md), a plugin gives it access to the native SQLite of the device.
+
+In all three cases SQLite answers a query once. It does not tell a component when the result has changed, so the app has to run the query again and update the view by hand.
+
+| | SQLite in an Angular app | RxDB in an Angular app |
+|:--- |:--- |:--- |
+| **Data model** | Tables and rows | JSON documents with a [schema](../rx-schema.md) |
+| **Queries** | SQL strings | [Mango queries](../rx-query.md) as JSON objects |
+| **UI updates when data changes** | Run the query again by hand | Queries are observable and emit new results |
+| **Multiple browser tabs** | Not coordinated by SQLite | Changes are shared between tabs |
+| **Sync with a backend** | Not included | [Sync Engine](../replication.md) for any backend |
+| **Storage in the browser** | A WebAssembly build on top of OPFS or IndexedDB | [localStorage](../rx-storage-localstorage.md), [IndexedDB](../rx-storage-indexeddb.md), or [OPFS](../rx-storage-opfs.md) |
+| **Storage in a hybrid app** | Native SQLite through a plugin | The same native SQLite, through the [SQLite storage](../rx-storage-sqlite.md) |
+
+Use SQLite directly when your data is relational and you want to write SQL with joins. Use RxDB when the Angular app has to show live data, work offline, and sync with a backend. In a hybrid app this is not an either-or decision, because RxDB can store its documents in SQLite.
 
 ## Using RxDB in an Angular Application
 Now that we have a good understanding of RxDB and its features, let's explore how to integrate it into an Angular application.
@@ -134,9 +146,7 @@ You can choose the storage layer that best suits your application's requirements
 
 Data replication between an Angular application and a server is a common requirement. RxDB simplifies this process and provides built-in support for data synchronization. Let's explore how to replicate data between an Angular application and a server using RxDB.
 
-<p align="center">
-  <img src="../files/database-replication.png" alt="database replication" width="200" />
-</p>
+<CenteredImage src="../files/database-replication.png" alt="database replication" width={200} height={200} />
 
 ### Offline-First Approach
 One of the key strengths of RxDB is its [offline-first approach](../offline-first.md). It allows Angular applications to function seamlessly even in offline scenarios. RxDB stores data locally and automatically synchronizes changes with the server when the network becomes available. This capability is particularly useful for applications that need to operate in low-connectivity or unreliable network environments.
@@ -204,7 +214,7 @@ this.amount$ = this.dbService
 
 ### Use custom reactivity to have signals instead of rxjs observables
 
-RxDB supports adding custom reactivity factories that allow you to get angular signals out of the database instead of rxjs observables. [read more](../reactivity.md).
+RxDB supports adding custom reactivity factories that allow you to get angular signals out of the database instead of rxjs observables. The [Angular integration guide](../angular.md) shows how to set up the signals in a database service and how to render queries with them. [read more](../reactivity.md).
 
 ### Use Angular Services for Database creation
 To ensure proper separation of concerns and maintain a clean codebase, it is recommended to create an Angular service responsible for managing the RxDB database instance. This service can handle database creation, initialization, and provide methods for interacting with the database throughout your application.
@@ -217,11 +227,23 @@ When working with data synchronization between clients and servers, it's importa
 
 ## FAQ
 
-<details>
-<summary>How to fetch, save, and manage data robustly in Angular using RxJS?</summary>
+<Faq>
+<FaqItem question="Angular vs SQLite: what is the difference?">
+
+Angular is a frontend framework and SQLite is a database engine, so one does not replace the other. An Angular app can use SQLite on the server behind an API, as a WebAssembly build in the browser, or as native SQLite in a Capacitor or Ionic app. SQLite does not notify the UI when data changes. **[RxDB](https://rxdb.info/)** is a database that is made for the client side: its queries are observable and it syncs with a backend. The section [Angular and SQLite](#angular-vs-sqlite) compares both.
+
+</FaqItem>
+<FaqItem question="Can I use SQLite in an Angular app?">
+
+Yes. In the browser you load a WebAssembly build of SQLite, which has [about 938.9 kB](https://sqlite.org/download.html). In a Capacitor or Ionic app you use a SQLite plugin. RxDB can run on that native SQLite with the [SQLite storage](../rx-storage-sqlite.md), so you get observable queries and replication with SQLite as the storage engine.
+
+</FaqItem>
+<FaqItem question="How to fetch, save, and manage data robustly in Angular using RxJS?">
 
 You fetch, save, and manage data robustly in Angular by coupling your UI directly to a reactive local-first database like RxDB. Because RxDB queries return native RxJS `Observable` objects, you can skip writing manual HTTP request management services and instead pipe RxDB observables straight into your Angular components using the `AsyncPipe`. All CRUD operations hit the local IndexedDB instantly, and RxDB synchronizes the data with your remote server automatically in the background.
-</details>
+
+</FaqItem>
+</Faq>
 
 ## Conclusion
 RxDB is a powerful database solution for Angular applications, offering reactive data handling, offline-first capabilities, and seamless data synchronization. By integrating RxDB into your Angular application, you can build responsive and scalable web applications that provide a rich user experience. Whether you're building real-time collaborative apps, progressive web applications, or offline-capable applications, RxDB's features and techniques make it a valuable addition to your Angular development toolkit.

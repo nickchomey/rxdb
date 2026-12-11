@@ -20,8 +20,11 @@ import type {
 } from '../../types/index.d.ts';
 import {
     RXDB_VERSION,
+    ensureNotFalsy,
     randomToken
 } from '../../plugins/utils/index.ts';
+import { getPrimaryFieldOfPrimaryKey } from '../../rx-schema-helper.ts';
+import { newRxError } from '../../rx-error.ts';
 import type {
     MessageFromRemote,
     MessageToRemote,
@@ -43,12 +46,29 @@ export class RxStorageRemote implements RxStorage<RxStorageRemoteInternals, any>
         public readonly settings: RxStorageRemoteSettings
     ) {
         if (settings.mode === 'one') {
-            this.messageChannelIfOneMode = getMessageChannel(
-                settings,
+            /**
+             * A failed creation is retried on the next createStorageInstance() call
+             * which then rejects with the error of that retry.
+             */
+            this.getMessageChannelForOneMode().catch(() => { });
+        }
+    }
+
+    private getMessageChannelForOneMode(): Promise<RemoteMessageChannel> {
+        if (!this.messageChannelIfOneMode) {
+            const messageChannelPromise = getMessageChannel(
+                this.settings,
                 [],
                 true
             );
+            this.messageChannelIfOneMode = messageChannelPromise;
+            messageChannelPromise.catch(() => {
+                if (this.messageChannelIfOneMode === messageChannelPromise) {
+                    this.messageChannelIfOneMode = undefined;
+                }
+            });
         }
+        return this.messageChannelIfOneMode;
     }
 
     public getRequestId() {
@@ -74,8 +94,8 @@ export class RxStorageRemote implements RxStorage<RxStorageRemoteInternals, any>
             case 'storage':
                 cacheKeys.push('seed-' + this.seed);
         }
-        const messageChannel = await (this.messageChannelIfOneMode ?
-            this.messageChannelIfOneMode :
+        const messageChannel = await (this.settings.mode === 'one' ?
+            this.getMessageChannelForOneMode() :
             getMessageChannel(
                 this.settings,
                 cacheKeys
@@ -100,13 +120,23 @@ export class RxStorageRemote implements RxStorage<RxStorageRemoteInternals, any>
             throw new Error('could not create instance ' + JSON.stringify(waitForOkResult.error));
         }
 
+        /**
+         * SECURITY: Remove the password from the stored params
+         * so it does not leak through JSON.stringify() or other
+         * enumeration of the storage instance internals.
+         * The password has already been sent to the remote side
+         * via the message channel and is no longer needed locally.
+         */
+        const paramsWithoutPassword = Object.assign({}, params);
+        delete paramsWithoutPassword.password;
+
         return new RxStorageInstanceRemote(
             this,
             params.databaseName,
             params.collectionName,
             params.schema,
             {
-                params,
+                params: paramsWithoutPassword,
                 connectionId,
                 messageChannel
             },
@@ -195,6 +225,15 @@ export class RxStorageInstanceRemote<RxDocType> implements RxStorageInstance<RxD
         methodName: keyof RxStorageInstance<any, any, any>,
         params: any
     ) {
+        if (this.closed && methodName !== 'close' && methodName !== 'remove') {
+            throw newRxError('RM3', {
+                collection: this.collectionName,
+                args: {
+                    databaseName: this.databaseName,
+                    method: methodName
+                }
+            });
+        }
         const requestId = this.storage.getRequestId();
         const responsePromise = firstValueFrom(
             this.messages$.pipe(
@@ -220,11 +259,29 @@ export class RxStorageInstanceRemote<RxDocType> implements RxStorageInstance<RxD
             return getMessageReturn(response);
         }
     }
-    bulkWrite(
+    async bulkWrite(
         documentWrites: BulkWriteRow<RxDocType>[],
         context: string
     ): Promise<RxStorageBulkWriteResponse<RxDocType>> {
-        return this.requestRemote('bulkWrite', [documentWrites, context]);
+        const result: RxStorageBulkWriteResponse<RxDocType> & {
+            changedAttachmentDigests?: [number, string, string][];
+        } = await this.requestRemote('bulkWrite', [documentWrites, context]);
+        /**
+         * The caller builds the state of the written documents from its own rows,
+         * so the digests that the remote storage has changed must be set on them.
+         */
+        (result.changedAttachmentDigests || []).forEach(([rowIndex, attachmentId, digest]) => {
+            documentWrites[rowIndex].document._attachments[attachmentId].digest = digest;
+        });
+        if (result.error.length > 0) {
+            const primaryPath = getPrimaryFieldOfPrimaryKey(this.schema.primaryKey);
+            const writeRowByDocumentId = new Map<string, BulkWriteRow<RxDocType>>();
+            documentWrites.forEach(row => writeRowByDocumentId.set(row.document[primaryPath] as string, row));
+            result.error.forEach(error => {
+                error.writeRow = ensureNotFalsy(writeRowByDocumentId.get(error.documentId));
+            });
+        }
+        return { error: result.error };
     }
     findDocumentsById(ids: string[], deleted: boolean): Promise<RxDocumentData<RxDocType>[]> {
         return this.requestRemote('findDocumentsById', [ids, deleted]);
@@ -271,6 +328,8 @@ export class RxStorageInstanceRemote<RxDocType> implements RxStorageInstance<RxD
             throw new Error('already closed');
         }
         this.closed = (async () => {
+            this.subs.forEach(sub => sub.unsubscribe());
+            this.changes$.complete();
             await this.requestRemote('remove', []);
             await closeMessageChannel(this.internals.messageChannel);
         })();

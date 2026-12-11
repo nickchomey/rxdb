@@ -2,6 +2,7 @@ import { CSSProperties, useEffect, useRef, useState } from 'react';
 import { triggerTrackingEvent } from './trigger-event';
 import { VideoPlayButton } from './video-button';
 import { Modal } from './modal';
+import { JsonLd } from './json-ld';
 
 export type VideoBoxProps = {
     dark: boolean;
@@ -10,14 +11,79 @@ export type VideoBoxProps = {
     duration: string;
     // in seconds
     startAt?: number;
+    // (optional) longer description of the video, used for the VideoObject JSON-LD
+    description?: string;
+    /**
+     * Date the video was published, for example '2024-05-01'.
+     * Required because Google reports a VideoObject
+     * without an uploadDate as invalid.
+     */
+    uploadDate: string;
+    /**
+     * (optional) Language code like 'en' for videos that are spoken in another language.
+     * The embedded player then uses this language for its interface and its
+     * audio track selection, and it shows the captions in this language.
+     */
+    language?: string;
+    /**
+     * (optional) Hides the title below the thumbnail.
+     * [default=false]
+     */
+    hideTitle?: boolean;
+    /**
+     * (optional) 'large' fills the width of the parent with a 16:9 thumbnail,
+     * used for example in the hero of landing pages.
+     * [default='small']
+     */
+    size?: 'small' | 'large';
+    /**
+     * (optional) Image URL that replaces the default thumbnail.
+     */
+    thumbnail?: string;
+    /**
+     * (optional) Called when the video is opened.
+     */
+    onOpen?: () => void;
+    className?: string;
 };
+
+/**
+ * Google requires the uploadDate of a VideoObject as a full ISO 8601
+ * date and time with a timezone. A date without a time, like '2024-05-01',
+ * is reported as invalid, so it is set to midnight UTC of that day.
+ */
+function toIsoUploadDate(uploadDate: string): string {
+    return /^\d{4}-\d{2}-\d{2}$/.test(uploadDate) ? uploadDate + 'T00:00:00Z' : uploadDate;
+}
+
+/**
+ * Converts a human duration like '3:45' or '1:02:30' into the ISO 8601
+ * duration format ('PT3M45S') that schema.org VideoObject expects.
+ */
+function toIsoDuration(duration: string): string | undefined {
+    if (!duration) {
+        return undefined;
+    }
+    const parts = duration.split(':').map(part => parseInt(part, 10));
+    if (parts.length === 0 || parts.length > 3 || parts.some(part => isNaN(part))) {
+        return undefined;
+    }
+    // left-pad to [hours, minutes, seconds]
+    while (parts.length < 3) {
+        parts.unshift(0);
+    }
+    const [hours, minutes, seconds] = parts;
+    const result = `PT${hours ? hours + 'H' : ''}${minutes ? minutes + 'M' : ''}${seconds ? seconds + 'S' : ''}`;
+    return result === 'PT' ? 'PT0S' : result;
+}
 
 type VideoModalProps = {
     open: boolean;
     videoId: string;
     title: string;
     startAt?: number;
-    onClose: (e: React.MouseEvent) => void;
+    language?: string;
+    onClose: (e: React.SyntheticEvent) => void;
 };
 
 
@@ -79,44 +145,101 @@ const styles: Record<string, CSSProperties> = {
     },
 };
 
-export function VideoBox({ videoId, title, duration, startAt, dark }: VideoBoxProps) {
+/**
+ * Sharp SVG versions of video thumbnails. Videos without an entry use
+ * the JPEG that the docs build downloads from YouTube.
+ */
+const VIDEO_TEASERS: { [videoId: string]: string; } = {
+    tj7AaDDHv2g: '/files/video-teasers/tj7AaDDHv2g.svg',
+};
+
+export function VideoBox({ videoId, title, duration, startAt, dark, description, uploadDate, language, hideTitle, size, thumbnail, onOpen, className }: VideoBoxProps) {
+    const large = size === 'large';
     const [isHovered, setIsHovered] = useState(false);
     const [isOpen, setIsOpen] = useState(false);
 
+    const isoDuration = toIsoDuration(duration);
+    if (!uploadDate) {
+        /**
+         * Thrown at build time so that a video
+         * without an upload date cannot be deployed.
+         */
+        throw new Error('VideoBox: uploadDate is required (' + videoId + ')');
+    }
+    const isoUploadDate = toIsoUploadDate(uploadDate);
+    const videoJsonLd = {
+        '@context': 'https://schema.org',
+        '@type': 'VideoObject',
+        name: title,
+        description: description || title,
+        thumbnailUrl: `https://rxdb.info/files/video-thumbnails/${videoId}.jpg`,
+        contentUrl: `https://www.youtube.com/watch?v=${videoId}`,
+        embedUrl: `https://www.youtube.com/embed/${videoId}`,
+        ...(isoDuration ? { duration: isoDuration } : {}),
+        uploadDate: isoUploadDate,
+    };
+
     return (
         <div
+            className={'rxui-video-box' + (className ? ' ' + className : '')}
             style={{
                 ...styles.container,
+                ...(large ? { width: '100%', boxSizing: 'border-box', padding: hideTitle ? 0 : '0 0 6px 0' } : {}),
+                ...(hideTitle && !large ? { paddingBottom: 12 } : {}),
                 backgroundColor: dark ? 'var(--bg-color)' : 'var(--bg-color-dark)',
             }}
+            role="button"
+            tabIndex={0}
+            aria-label={'Play video: ' + title}
             onMouseEnter={() => setIsHovered(true)}
             onMouseLeave={() => setIsHovered(false)}
+            onFocus={() => setIsHovered(true)}
+            onBlur={() => setIsHovered(false)}
+            onKeyDown={(e) => {
+                if (!isOpen && (e.key === 'Enter' || e.key === ' ')) {
+                    e.preventDefault();
+                    setIsOpen(true);
+                    onOpen?.();
+                }
+            }}
             onClick={() => {
+                if (!isOpen) {
+                    onOpen?.();
+                }
                 setIsOpen(true);
             }}
         >
+            <JsonLd data={videoJsonLd} />
             <div style={{ textDecoration: 'none', color: 'inherit' }}>
-                <div style={{ ...styles.thumbnailWrapper }}>
+                <div style={{
+                    ...styles.thumbnailWrapper,
+                    ...(large ? { height: 'auto', aspectRatio: '16 / 9', border: '2px solid #2c3550', boxShadow: '0 30px 80px rgba(0, 0, 0, 0.45)' } : {}),
+                }}>
                     <img
-                        src={`https://i3.ytimg.com/vi/${videoId}/mqdefault.jpg`}
+                        /**
+                         * The thumbnails are downloaded at build time by
+                         * scripts/docs-download-video-thumbnails.mjs and served
+                         * from the docs host itself, because the YouTube CDN
+                         * (i3.ytimg.com) is blocked in China.
+                         */
+                        src={thumbnail ?? VIDEO_TEASERS[videoId] ?? `/files/video-thumbnails/${videoId}.jpg`}
                         alt={title}
                         style={{
                             ...styles.thumbnail,
                             transform: `scale(${isHovered ? 1.1 : 1})`,
                             transition: 'transform 0.2s ease-in-out',
                         }}
-                        loading="lazy"
+                        loading={large ? 'eager' : 'lazy'}
                         decoding="async"
-                        referrerPolicy="no-referrer"
-                        crossOrigin="anonymous"
-                        fetchPriority="low"
+                        fetchPriority={large ? 'high' : 'low'}
                     />
                     <div
                         style={{
                             ...styles.playButton,
+                            ...(large ? { width: 84, height: 84 } : {}),
                         }}
                     >
-                        <VideoPlayButton />
+                        <VideoPlayButton size={large ? 84 : 50} />
                     </div>
                     <div
                         style={{
@@ -127,7 +250,7 @@ export function VideoBox({ videoId, title, duration, startAt, dark }: VideoBoxPr
                         {duration}
                     </div>
                 </div>
-                <div style={styles.title}>{title}</div>
+                {hideTitle ? null : <div style={styles.title}>{title}</div>}
             </div>
 
             {isOpen ? (
@@ -136,6 +259,7 @@ export function VideoBox({ videoId, title, duration, startAt, dark }: VideoBoxPr
                     videoId={videoId}
                     title={title}
                     startAt={startAt}
+                    language={language}
                     onClose={(e) => {
                         e.stopPropagation();
                         setIsOpen(false);
@@ -148,10 +272,10 @@ export function VideoBox({ videoId, title, duration, startAt, dark }: VideoBoxPr
 
 
 
-export function VideoModal({ open, videoId, title, startAt, onClose }: VideoModalProps) {
+export function VideoModal({ open, videoId, title, startAt, language, onClose }: VideoModalProps) {
     const watchTimeoutRef = useRef<number | null>(null);
     const openedTrackedRef = useRef(false);
-    const watchSeconds = 20;
+    const watchSeconds = 25;
 
     // Track "open_video" once per open session + start the 20s timer
     useEffect(() => {
@@ -174,8 +298,8 @@ export function VideoModal({ open, videoId, title, startAt, onClose }: VideoModa
         }
 
         watchTimeoutRef.current = window.setTimeout(() => {
-            triggerTrackingEvent('watch_video_x_secs', 1, 3, true);
-            triggerTrackingEvent('watch_video_' + watchSeconds + '_secs', 1, 0);
+            triggerTrackingEvent('watch_video_x_secs', 1, 1, 'Lead');
+            triggerTrackingEvent('watch_video_' + watchSeconds + '_secs', 1, 1);
             triggerTrackingEvent('watch_video_' + videoId + '_' + watchSeconds + '_secs', 1, 0);
         }, watchSeconds * 1000);
 
@@ -191,11 +315,9 @@ export function VideoModal({ open, videoId, title, startAt, onClose }: VideoModa
 
     return (
         <Modal
+            className="rxui-video-modal"
             open={open}
             onCancel={onClose}
-            onClose={onClose}
-            onOk={onClose}
-            footer={null}
             width="auto"
             style={{ maxWidth: '90%' }}
             title={title}
@@ -214,7 +336,8 @@ export function VideoModal({ open, videoId, title, startAt, onClose }: VideoModa
                         'https://www.youtube.com/embed/' +
                         videoId +
                         '?autoplay=1&modestbranding=1&rel=0&start=' +
-                        (startAt ? startAt : 0)
+                        (startAt ? startAt : 0) +
+                        (language ? '&hl=' + language + '&cc_lang_pref=' + language + '&cc_load_policy=1' : '')
                     }
                     title="YouTube video player"
                     frameBorder="0"

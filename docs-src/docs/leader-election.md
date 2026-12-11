@@ -5,12 +5,20 @@ description: Use RxDB leader election to coordinate browser tabs so that only on
 image: /headers/leader-election.jpg
 ---
 
+import {CenteredImage} from '@site/src/components/centered-image';
+import {DocsAnimation} from '@site/src/components/docs-animation';
+import {LeaderElectionTabs} from '@site/src/components/animations/leader-election-tabs';
+
 # Leader-Election
 
 RxDB comes with a leader-election which elects a leading instance between different instances in the same javascript runtime.
 Before you read this, please check out on how many of your open browser-tabs you have opened the same website more than once. Count them, I will wait..
 
 So if you would now inspect the traffic that these open tabs produce, you can see that many of them send exact the same data over wire for every tab. No matter if the data is sent with an open websocket or by polling.
+
+<DocsAnimation subtitle="One browser tab elected as the leader">
+<LeaderElectionTabs />
+</DocsAnimation>
 
 ## Use-case-example
 
@@ -70,14 +78,10 @@ db.waitForLeadership()
 
 On rare occasions, it can happen that [more than one leader](https://github.com/pubkey/broadcast-channel/blob/master/.github/README.md#handle-duplicate-leaders) is elected. This can happen when the CPU is on 100% or for any other reason the JavaScript process is fully blocked for a long time.
 For most cases this is not really a problem because on duplicate leaders, both browser tabs replicate with the same backend anyways.
-To handle the duplicate leader event, you can access the leader elector and set a handler:
+To handle the duplicate leader event, get the leader elector of the database with `db.leaderElector()` and set a handler:
 
 ```ts
-import {
-    getLeaderElectorByBroadcastChannel
-} from 'rxdb/plugins/leader-election';
-
-const leaderElector = getLeaderElectorByBroadcastChannel(broadcastChannel);
+const leaderElector = db.leaderElector();
 leaderElector.onduplicate = async () => {
     // Duplicate leader detected -> reload the page.
     location.reload();
@@ -88,9 +92,7 @@ leaderElector.onduplicate = async () => {
 
 In this example the leader is marked with the crown ♛
 
-<p align="center">
-  <img src="./files/leader-election.gif" alt="Leader Election" width="300" />
-</p>
+<CenteredImage src="./files/leader-election.gif" alt="Leader Election" width={300} height={24} />
 
 ## Try it out
 

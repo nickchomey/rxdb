@@ -8,17 +8,17 @@ image: /headers/replication-appwrite.jpg
 import {Tabs} from '@site/src/components/tabs';
 import {Steps} from '@site/src/components/steps';
 import {VideoBox} from '@site/src/components/video-box';
-import {RxdbMongoDiagramPlain} from '@site/src/components/mongodb-sync';
+import {SyncDiagram} from '@site/src/components/sync-diagram';
+import {HeadlineWithIcon} from '@site/src/components/headline-with-icon';
+import {Faq, FaqItem} from '@site/src/components/faq';
 
-
-
-# RxDB Appwrite Replication
+# <HeadlineWithIcon h1 icon={<img src="/files/icons/appwrite-small.svg" alt="Appwrite" />}>RxDB Appwrite Replication</HeadlineWithIcon>
 
 This replication plugin allows you to synchronize documents between RxDB and an <a href="https://appwrite.io/" rel="noopener nofollow">Appwrite</a> server. It supports both push and pull replication, live updates via Appwrite's real-time subscriptions, [offline-capability](./offline-first.md) and [conflict resolution](./transactions-conflicts-revisions.md).
 
 <br />
 <center>
-    <VideoBox videoId="L07xPMyL8sY" title="Appwrite in 100 Seconds" duration="2:35" />
+    <VideoBox videoId="L07xPMyL8sY" uploadDate="2024-10-21" title="Appwrite in 100 Seconds" duration="2:35" />
 </center>
 
 
@@ -42,7 +42,7 @@ Combining the two provides several benefits:
 <br />
 <br />
 
-<RxdbMongoDiagramPlain showServer={false} dbIcon="/files/icons/appwrite.svg" dbLabel="" />
+<SyncDiagram server={false} backend={{ icon: "/files/icons/appwrite.svg" }} clientConnectionLabel="Realtime API" simulateOffline />
 
 
 ## Preparing the Appwrite Server
@@ -116,13 +116,13 @@ At the <a href="https://cloud.appwrite.io/console/" rel="noopener nofollow">cons
 After creating an Appwrite project you have to create an Appwrite Database and a collection, you can either do this in code with the <a href="https://appwrite.io/docs/products/databases/databases" rel="noopener nofollow">node-appwrite SDK</a> or in the <a href="https://cloud.appwrite.io/console/" rel="noopener nofollow">Appwrite Console</a> as shown in this video:
 
 <center>
-    <VideoBox videoId="HGlBpna17LQ" title="Appwrite Database Tutorial" duration="9:47" startAt={328} />
+    <VideoBox videoId="HGlBpna17LQ" uploadDate="2024-09-24" title="Appwrite Database Tutorial" duration="9:47" startAt={328} />
 </center>
 <br />
 
 ### Add your documents attributes
 
-In the appwrite collection, create all <a href="https://appwrite.io/docs/products/databases/collections#attributes" rel="noopener nofollow">attributes</a> of your documents. You have to define all the fields that your document in your [RxDB schema](./rx-schema.md) knows about. Notice that Appwrite does not allow for nested attributes. So when you use RxDB with Appwrite, you should also not have nested attributes in your RxDB schema.
+In the appwrite collection, create all <a href="https://appwrite.io/docs/products/databases/collections#attributes" rel="noopener nofollow">attributes</a> of your documents. You have to define all the fields that your document in your [RxDB schema](./rx-schema.md) knows about. For the `todos` schema used below, these are `name` (string), `done` (boolean), and `priority` (integer). The `id` of the RxDB document is stored as the Appwrite document id. Notice that Appwrite does not allow for nested attributes. So when you use RxDB with Appwrite, you should also not have nested attributes in your RxDB schema.
 
 ### Add a `deleted` attribute
 
@@ -171,12 +171,12 @@ import { Client } from 'appwrite';
 ### Create a Database with a Collection
 
 ```ts
-const db = await createRxDatabase({
+const myDatabase = await createRxDatabase({
     name: 'mydb',
     storage: getRxStorageLocalstorage()
 });
-const mySchema = {
-    title: 'my schema',
+const todoSchema = {
+    title: 'todo schema',
     version: 0,
     primaryKey: 'id',
     type: 'object',
@@ -187,16 +187,26 @@ const mySchema = {
         },
         name: {
             type: 'string'
+        },
+        done: {
+            type: 'boolean',
+            default: false
+        },
+        priority: {
+            type: 'integer',
+            minimum: 0,
+            maximum: 10,
+            multipleOf: 1
         }
     },
-    required: ['id', 'name']
+    required: ['id', 'name', 'done', 'priority']
 };
-await db.addCollections({
-    humans: {
-        schema: mySchema
+await myDatabase.addCollections({
+    todos: {
+        schema: todoSchema
     }
 });
-const collection = db.humans;
+const collection = myDatabase.todos;
 ```
 
 
@@ -251,7 +261,7 @@ const replicationState = replicateAppwrite({
 
 ### Do other things with the replication state
 
-The `RxAppwriteReplicationState` which is returned from `replicateAppwrite()` allows you to run all functionality of the normal [RxReplicationState](./replication.md).
+The `RxAppwriteReplicationState` which is returned from `replicateAppwrite()` allows you to run all functionality of the normal [RxReplicationState](./rx-replication-state.md).
 
 </Steps>
 
@@ -264,23 +274,23 @@ The `RxAppwriteReplicationState` which is returned from `replicateAppwrite()` al
 
 ## FAQ
 
-<details>
-<summary>Does Appwrite support multiple databases and subcollections?</summary>
+<Faq>
+<FaqItem question="Does Appwrite support multiple databases and subcollections?">
 
 Yes, Appwrite supports creating multiple top-level databases within a single project, which cleanly partition collections. However, Appwrite is a rigid NoSQL document store that does *not* support nested subcollections (unlike Firebase). When utilizing the **[RxDB Appwrite Replication](./replication.md)** plugin, your local RxDB schema must mirror this flat topology precisely, keeping all documents completely devoid of complex nested relationships.
-</details>
 
-<details>
-<summary>What database driver does Appwrite use under the hood?</summary>
+</FaqItem>
+<FaqItem question="What database driver does Appwrite use under the hood?">
 
 Appwrite uses MariaDB (a highly performant MySQL fork) as its core backing database driver. To offer developers a flat NoSQL experience, Appwrite abstracts the MariaDB relational complexity behind a unified Document API. This architectural mapping allows **[RxDB](./rx-database.md)** to replicate data effortlessly into Appwrite via standard REST endpoints without ever dealing with strict SQL table mappings or migrations.
-</details>
 
-<details>
-<summary>Does Appwrite feature native real-time sync for offline apps?</summary>
+</FaqItem>
+<FaqItem question="Does Appwrite feature native real-time sync for offline apps?">
 
 Appwrite natively provides robust WebSocket subscriptions allowing clients to receive real-time document events while the network is active. However, Appwrite does *not* feature a built-in offline-first caching or background-sync engine. To achieve true offline capabilities, you must mount the **[RxDB Appwrite Replication](./replication.md)** plugin on the client. RxDB handles all local caching, queues offline writes securely, and automatically pushes local mutations to Appwrite when connectivity returns.
-</details>
+
+</FaqItem>
+</Faq>
 
 ## Limitations of the Appwrite Replication Plugin
 

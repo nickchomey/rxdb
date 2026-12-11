@@ -1,5 +1,5 @@
 ---
-title: Supabase Replication Plugin for RxDB - Real-Time, Offline-First Sync
+title: Supabase Replication Plugin for RxDB - Offline-First Sync
 slug: replication-supabase.html
 description: Build real-time, offline-capable apps with RxDB + Supabase. Push/pull changes via PostgREST, stream updates with Realtime, and keep data in sync across devices.
 image: /headers/replication-supabase.jpg
@@ -8,21 +8,19 @@ image: /headers/replication-supabase.jpg
 import {Tabs} from '@site/src/components/tabs';
 import {Steps} from '@site/src/components/steps';
 import {VideoBox} from '@site/src/components/video-box';
-import {RxdbMongoDiagramPlain} from '@site/src/components/mongodb-sync';
+import {SyncDiagram} from '@site/src/components/sync-diagram';
+import {HeadlineWithIcon} from '@site/src/components/headline-with-icon';
+import {Faq, FaqItem} from '@site/src/components/faq';
 
 
-# Supabase Replication Plugin for RxDB - Real-Time, Offline-First Sync
-
-<p align="center">
-  <img src="./files/icons/supabase.svg" alt="Supabase" height="60" className="img-padding img-in-text-right" />
-</p>
+# <HeadlineWithIcon h1 icon={<img src="/files/icons/supabase.svg" alt="Supabase" />} subtitle="Real-Time, Offline-First Sync">Supabase Replication Plugin</HeadlineWithIcon>
 
 The **Supabase Replication Plugin** for RxDB delivers seamless, two-way synchronization between your RxDB collections and a Supabase (Postgres) table. It uses **PostgREST** for pull/push and **Supabase Realtime** (logical replication) to stream live updates, so your data stays consistent across devices with first-class [local-first](./articles/local-first-future.md), offline-ready support.
 
 Under the hood, the plugin is powered by the RxDB [Sync Engine](./replication.md). It handles checkpointed incremental pulls, robust retry logic, and [conflict detection/resolution](./transactions-conflicts-revisions.md) for you. You focus on features, and RxDB takes care of sync.
 
 <center>
-    <VideoBox videoId="zBZgdTb-dns" title="Supabase in 100 Seconds" duration="2:36" />
+    <VideoBox videoId="zBZgdTb-dns" uploadDate="2022-11-25" title="Supabase in 100 Seconds" duration="2:36" />
 </center>
 
 
@@ -37,7 +35,7 @@ Under the hood, the plugin is powered by the RxDB [Sync Engine](./replication.md
 
 ## Architecture Overview
 
-<RxdbMongoDiagramPlain showServer={false} dbIcon="/files/icons/supabase.svg" dbLabel="Supabase" />
+<SyncDiagram server={false} backend={{ label: "Supabase", icon: "/files/icons/supabase.svg" }} clientConnectionLabel="PostgREST + Realtime" simulateOffline />
 
 
 <br />
@@ -71,27 +69,27 @@ In your supabase project, create a new table. Ensure that:
 - You have a boolean field which stores if a row should is "deleted". You should not hard-delete rows in Supabase, because clients would miss the deletion if they haven't been online at the deletion time. Instead, use a deleted `boolean` to mark rows as deleted. This way all clients can still pull the deletion, and RxDB will hide the complexity on the client side.
 - Enable the realtime observation of writes to the table.
 
-Here is an example for a "human" table:
+Here is an example for a "todos" table:
 
 ```sql
 create extension if not exists moddatetime schema extensions;
 
-create table "public"."humans" (
-    "passportId" text primary key,
-    "firstName" text not null,
-    "lastName" text not null,
-    "age" integer,
+create table "public"."todos" (
+    "id" text primary key,
+    "name" text not null,
+    "done" boolean DEFAULT false NOT NULL,
+    "note" text,
 
     "_deleted" boolean DEFAULT false NOT NULL,
     "_modified" timestamp with time zone DEFAULT now() NOT NULL
 );
 
 -- auto-update the _modified timestamp
-CREATE TRIGGER update_modified_datetime BEFORE UPDATE ON public.humans FOR EACH ROW
+CREATE TRIGGER update_modified_datetime BEFORE UPDATE ON public.todos FOR EACH ROW
 EXECUTE FUNCTION extensions.moddatetime('_modified');
 
 -- add a table to the publication so we can subscribe to changes
-alter publication supabase_realtime add table "public"."humans";
+alter publication supabase_realtime add table "public"."todos";
 ```
 
 ### Create an RxDB Database & Collection
@@ -109,18 +107,18 @@ export const db = await createRxDatabase({
 });
 
 await db.addCollections({
-  humans: {
+  todos: {
     schema: {
       version: 0,
-      primaryKey: 'passportId',
+      primaryKey: 'id',
       type: 'object',
       properties: {
-        passportId: { type: 'string', maxLength: 100 },
-        firstName:   { type: 'string' },
-        lastName:    { type: 'string' },
-        age: { type: 'number' }
+        id: { type: 'string', maxLength: 100 },
+        name: { type: 'string' },
+        done: { type: 'boolean', default: false },
+        note: { type: 'string' }
       },
-      required: ['passportId', 'firstName', 'lastName']
+      required: ['id', 'name', 'done']
     }
   }
 });
@@ -185,24 +183,24 @@ Connect your RxDB collection to the Supabase table to start the replication.
 import { replicateSupabase } from 'rxdb/plugins/replication-supabase';
 
 const replication = replicateSupabase({
-  tableName: 'humans',
+  tableName: 'todos',
   client: supabase,
-  collection: db.humans,
-  replicationIdentifier: 'humans-supabase',
+  collection: db.todos,
+  replicationIdentifier: 'todos-supabase',
   live: true,
   pull: {
     batchSize: 50,
     // optional: shape incoming docs
     modifier: (doc) => {
-      // map nullable age-field
-      if (!doc.age) delete doc.age;
+      // map nullable note-field
+      if (doc.note === null) delete doc.note;
       return doc;
-    }
+    },
     // optional: customize the pull query before fetching
     queryBuilder: ({ query }) => {
       // Add filters, joins, or other PostgREST query modifiers
       // This runs before checkpoint filtering and ordering
-      return query.eq("status", "active");
+      return query.eq('done', false);
     },
   },
   push: {
@@ -236,7 +234,7 @@ const replication = replicateSupabase({
              * Create a totally new query instance
              * and return that.
              */
-            return supabase.from('humans').select('*, pets(*), toys(*)');
+            return supabase.from('todos').select('*, comments(*)');
         }
     }
 });
@@ -245,7 +243,7 @@ const replication = replicateSupabase({
 
 ### Do other things with the replication state
 
-The `RxSupabaseReplicationState` which is returned from `replicateSupabase()` allows you to run all functionality of the normal [RxReplicationState](./replication.md).
+The `RxSupabaseReplicationState` which is returned from `replicateSupabase()` allows you to run all functionality of the normal [RxReplicationState](./rx-replication-state.md).
 
 
 
@@ -257,35 +255,33 @@ The `RxSupabaseReplicationState` which is returned from `replicateSupabase()` al
 
 ## FAQ
 
-<details>
-<summary>Why use Supabase and RxDB as a cloud document database for Node.js and TypeScript?</summary>
+<Faq>
+<FaqItem question="Why use Supabase and RxDB as a cloud document database for Node.js and TypeScript?">
 
 Supabase and RxDB offer the best of both worlds for Node.js and TypeScript applications. Supabase provides a powerful PostgreSQL backend. You can use PostgreSQL as a document database by storing JSON data. RxDB provides a reactive local document store. You achieve real-time synchronization between the local document store and the Supabase backend. You benefit from strong TypeScript typing on the client and robust SQL querying on the server.
-</details>
 
-<details>
-<summary>How to connect an anonymous key to a Supabase project?</summary>
+</FaqItem>
+<FaqItem question="How to connect an anonymous key to a Supabase project?">
 
 You connect an anonymous key to a Supabase project by initializing the official `@supabase/supabase-js` client utilizing your project's `SUPABASE_URL` and `SUPABASE_ANON_KEY`. In frontend applications interacting with the **[RxDB Supabase Replication](./replication.md)** plugin, you must inject the `anon` key, while simultaneously configuring strict Row Level Security (RLS) policies within your Supabase PostgreSQL backend to prevent unauthorized data manipulation.
-</details>
 
-<details>
-<summary>Does Supabase support full offline sync and CRDT capabilities?</summary>
+</FaqItem>
+<FaqItem question="Does Supabase support full offline sync and CRDT capabilities?">
 
-Natively, the Supabase JavaScript client does not support advanced offline-first synchronization pipelines or complex Conflict-free Replicated Data Type (CRDT) architectures. To implement full offline sync capable of continuous background disconnected writes, you must attach the **[RxDB](./rx-database.md)** Supabase Replication Plugin. RxDB acts as the offline-first local CRDT-like cache, deferring all local mutations into a unified outbound queue until the Supabase TCP connection is restored.
-</details>
+Natively, the Supabase JavaScript client does not support advanced [offline-first](./offline-first.md) synchronization pipelines or complex Conflict-free Replicated Data Type (CRDT) architectures. To implement full offline sync capable of continuous background disconnected writes, you must attach the **[RxDB](./rx-database.md)** Supabase Replication Plugin. RxDB acts as the offline-first local CRDT-like cache, deferring all local mutations into a unified outbound queue until the Supabase TCP connection is restored.
 
-<details>
-<summary>Should Row Level Security (RLS) be enabled when using Supabase real-time sync?</summary>
+</FaqItem>
+<FaqItem question="Should Row Level Security (RLS) be enabled when using Supabase real-time sync?">
 
 Yes, Row Level Security (RLS) is strictly mandatory whenever you expose a Supabase database directly to the frontend. Without RLS, the anonymous `anon` key used by the **[RxDB](./rx-database.md)** client grants full read and write access to your entire PostgreSQL cluster. You must configure RLS policies that enforce `auth.uid() = user_id` checks to guarantee clients only replicate and mutate their own specific documents.
-</details>
 
-<details>
-<summary>How does Supabase Realtime architecture work?</summary>
+</FaqItem>
+<FaqItem question="How does Supabase Realtime architecture work?">
 
 Supabase Realtime acts as an Elixir-based WebSocket broadcasting server that taps directly into PostgreSQL's logical replication stream. When a row changes on the database, the Realtime server parses the WAL (Write-Ahead Log) and pushes the event down to subscribed clients. The **[RxDB Supabase Replication](./replication.md)** plugin leverages this WebSocket channel strictly for live change detection, triggering rapid localized pulls over PostgREST to guarantee no data is dropped during connection turbulence.
-</details>
+
+</FaqItem>
+</Faq>
 
 ## Follow Up
 

@@ -9,6 +9,11 @@ import type {
 import { DriveStructure } from './init.ts';
 import { getDriveBaseUrl } from './microsoft-onedrive-helper.ts';
 
+export {
+    serializeDocAttachments,
+    deserializeDocAttachments
+} from '../../replication-protocol/helper.ts';
+
 const MAX_DRIVE_PAGE_SIZE = 999;
 
 export async function getDocumentFiles(
@@ -127,7 +132,7 @@ export async function updateDocumentFiles<DocType>(
 ) {
     const baseUrl = getDriveBaseUrl(oneDriveState);
     const queue = docs.slice(0);
-    const results: Record<string, { id: string }> = {};
+    const results: Record<string, { id: string }> = Object.create(null);
 
     async function worker() {
         let doc = queue.shift();
@@ -214,3 +219,4 @@ export async function fetchDocumentContents<DocType>(
     await Promise.all(Array.from({ length: concurrency }, () => worker()));
     return { byId, ordered };
 }
+

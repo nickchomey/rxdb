@@ -5,15 +5,14 @@ description: Find out why RxDB is the go-to solution for browser databases. See 
 image: /headers/browser-database.jpg
 ---
 
+import {Faq, FaqItem} from '@site/src/components/faq';
+import {CenteredImage} from '@site/src/components/centered-image';
+
 # RxDB: The benefits of Browser Databases
 In the world of web development, efficient data management is a cornerstone of building successful and performant applications. The ability to store data directly in the browser brings numerous advantages, such as caching, offline accessibility, simplified replication of database state, and real-time application development. In this article, we will explore [RxDB](https://rxdb.info/), a powerful browser JavaScript database, and understand why it is an excellent choice for implementing a browser database solution.
 
 
-<center>
-    <a href="https://rxdb.info/">
-        <img src="../files/logo/rxdb_javascript_database.svg" alt="JavaScript Browser Database" width="220" />
-    </a>
-</center>
+<RxdbLogo alt="JavaScript Browser Database" />
 
 ## Why you might want to store data in the browser
 There are compelling reasons to consider storing data in the browser:
@@ -40,7 +39,7 @@ Browser databases offer the advantage of running queries locally, resulting in l
 Storing data in the browser reduces the initial application start time. Instead of waiting for data to be fetched from the server, the application can leverage the [local database](./local-database.md), resulting in faster initialization and improved user satisfaction right from the start.
 
 ### Easier integration with JavaScript frameworks
-Browser databases, including [RxDB](https://rxdb.info/), seamlessly integrate with popular JavaScript frameworks such as [Angular](./angular-database.md), [React.js](./react-database.md), [Vue.js](./vue-database.md), and Svelte. This integration allows developers to leverage the power of a database while working within the familiar environment of their preferred framework, enhancing productivity and ease of development.
+Browser databases, including [RxDB](https://rxdb.info/), seamlessly integrate with popular JavaScript frameworks such as [Angular](./angular-database.md), [React.js](./react-database.md) (see [IndexedDB in React](./react-indexeddb.md)), [Vue.js](./vue-database.md), and [Svelte](../svelte.md). This integration allows developers to leverage the power of a database while working within the familiar environment of their preferred framework, enhancing productivity and ease of development.
 
 ### Store local data with encryption
 Security is a crucial aspect of data storage, especially when handling sensitive information. Browser databases, like RxDB, offer the capability to store local data with [encryption](../encryption.md), ensuring the confidentiality and protection of sensitive user data.
@@ -96,7 +95,7 @@ RxDB utilizes NoSQL [JSON documents](./json-database.md), which align naturally 
 TypeScript is widely used in modern JavaScript development. [NoSQL databases](./in-memory-nosql-database.md), including RxDB, offer excellent TypeScript support, making it easier to build type-safe applications and leverage the benefits of static typing.
 
 ### Observable document fields
-RxDB allows observing individual document fields, providing granular reactivity. This feature enables efficient tracking of specific data changes and fine-grained UI updates, optimizing performance and responsiveness.
+RxDB allows observing individual document fields, providing granular [reactivity](../reactivity.md). This feature enables efficient tracking of specific data changes and fine-grained UI updates, optimizing performance and responsiveness.
 
 ### Made in JavaScript, optimized for JavaScript applications
 RxDB is built entirely in JavaScript, optimized for JavaScript applications. This ensures seamless integration with JavaScript codebases and maximizes performance within the browser environment.
@@ -107,9 +106,7 @@ RxDB employs the EventReduce Algorithm to optimize observed queries. This algori
 ### Built-in multi-tab support
 RxDB natively supports multi-tab applications, allowing data synchronization and replication across different tabs or instances of the same application. This feature ensures consistent data across the application and enhances collaboration and real-time experiences.
 
-<p align="center">
-  <img src="../files/multiwindow.gif" alt="multi tab support" width="450" />
-</p>
+<CenteredImage src="../files/multiwindow.gif" alt="multi tab support" width={450} height={284} />
 
 ### Handling of schema changes
 RxDB excels in handling schema changes, even when data is stored on multiple client devices. It provides mechanisms to handle schema migrations seamlessly, ensuring data integrity and compatibility as the application evolves.
@@ -123,10 +120,33 @@ RxDB offers a flexible storage layer, enabling code reuse across different platf
 ### Replication Algorithm for compatibility with any backend
 RxDB incorporates a [Replication Algorithm](../replication.md) that is open-source and can be made compatible with various backend systems. This compatibility allows seamless data synchronization with different backend architectures, such as own servers, [Firebase](../replication-firestore.md), [CouchDB](../replication-couchdb.md), [NATS](../replication-nats.md) or [WebSocket](../replication-websocket.md).
 
-<p align="center">
-  <img src="../files/database-replication.png" alt="database replication" width="200" />
-</p>
+<CenteredImage src="../files/database-replication.png" alt="database replication" width={200} height={200} />
 
+
+## FAQ
+
+<Faq>
+<FaqItem question="What is a browser database?">
+
+A browser database stores data inside the web browser on the device of the user, instead of on a server. The data stays available after a page reload and without a network connection. The browser offers [localStorage, IndexedDB, and the Origin Private File System](./localstorage-indexeddb-cookies-opfs-sqlite-wasm.md) as storage APIs, and a database like [RxDB](https://rxdb.info/) adds queries, indexes, and [replication](../replication.md) on top of them.
+
+</FaqItem>
+<FaqItem question="Which databases can run in a browser?">
+
+Browsers ship IndexedDB as their only built-in database. WebSQL was removed from Chrome and was never a web standard. Libraries add more options on top: RxDB and Dexie.js build on IndexedDB, and SQLite runs in the browser when it is compiled to WebAssembly. The [RxStorage overview](../rx-storage.md) lists the browser storages that RxDB supports.
+
+</FaqItem>
+<FaqItem question="Can I use SQLite in the browser?">
+
+Yes, as a WebAssembly build. The browser has to download the WebAssembly file before the first query can run, and SQLite has no built-in way to observe a query or to sync with a server. A JavaScript database that uses the native browser storage does not need the extra download.
+
+</FaqItem>
+<FaqItem question="How much data can a browser database store?">
+
+The limit depends on the browser and on the free disk space of the device. It is far above the 5 MB of localStorage. The article about the [IndexedDB storage limit](./indexeddb-max-storage-limit.md) lists the limits per browser and shows how to read the quota with `navigator.storage.estimate()`.
+
+</FaqItem>
+</Faq>
 
 ## Follow Up
 To explore more about RxDB and leverage its capabilities for browser database development, check out the following resources:

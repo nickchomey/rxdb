@@ -1,11 +1,13 @@
 ---
-title: RxDB's CouchDB Replication Plugin
+title: CouchDB Replication - Sync RxDB with a CouchDB Server
 slug: replication-couchdb.html
-description: Replicate your RxDB collections with CouchDB the fast way. Enjoy faster sync, easier conflict handling, and flexible storage using this modern plugin.
+description: Replicate an RxDB collection with a CouchDB server. The plugin uses the RxDB Sync Engine and not the CouchDB replication protocol, which was made for server-to-server replication.
 image: /headers/replication-couchdb.jpg
 ---
 
-# Replication with CouchDB
+import {HeadlineWithIcon} from '@site/src/components/headline-with-icon';
+
+# <HeadlineWithIcon h1 icon={<img src="/files/icons/couchdb.svg" alt="CouchDB" />}>Replication with CouchDB</HeadlineWithIcon>
 
 A plugin to replicate between a [RxCollection](./rx-collection.md) and a CouchDB server.
 
@@ -17,7 +19,7 @@ Because the way RxDB handles revisions and documents is very similar to CouchDB,
 
 - Faster initial replication.
 - Works with any [RxStorage](./rx-storage.md), not just [PouchDB](./rx-storage-pouchdb.md).
-- Easier conflict handling because conflicts are handled during replication and not afterwards.
+- Easier [conflict handling](./transactions-conflicts-revisions.md) because conflicts are handled during replication and not afterwards.
 - Does not have to store all document revisions on the client, only stores the newest version.
 
 ## Cons
@@ -90,11 +92,11 @@ const replicationState = replicateCouchDB(
 );
 ```
 
-When you call `replicateCouchDB()` it returns a `RxCouchDBReplicationState` which can be used to subscribe to events, for debugging or other functions. It extends the [RxReplicationState](./replication.md) so any other method that can be used there can also be used on the CouchDB replication state.
+When you call `replicateCouchDB()` it returns a `RxCouchDBReplicationState` which can be used to subscribe to events, for debugging or other functions. It extends the [RxReplicationState](./rx-replication-state.md) so any other method that can be used there can also be used on the CouchDB replication state.
 
 ## Conflict handling
 
-When conflicts appear during replication, the `conflictHandler` of the `RxCollection` is used, equal to the other replication plugins. Read more about conflict handling [here](./replication.md#conflict-handling).
+When conflicts appear during replication, the `conflictHandler` of the `RxCollection` is used, equal to the other replication plugins. Read more about conflict handling [here](./transactions-conflicts-revisions.md#replication-conflicts).
 
 ## Auth example
 
@@ -105,7 +107,11 @@ Lets say for authentication you need to add a [bearer token](https://swagger.io/
 
 const myCustomFetch = (url, options) => {
 
-    // flat clone the given options to not mutate the input
+    /**
+     * Flat clone the given options to not mutate the input.
+     * Keep the 'signal' of the options. RxDB uses it to abort
+     * the long polling request on pause() and cancel().
+     */
     const optionsWithAuth = Object.assign({}, options);
     // ensure the headers property exists
     if(!optionsWithAuth.headers) {
@@ -193,6 +199,12 @@ server {
 ```
 
 ## Known problems
+
+### Primary keys that start with an underscore
+
+CouchDB reserves document ids that start with an underscore (`_`) for its own documents like `_design/...` and `_local/...`. When you push a document whose primary key starts with `_`, CouchDB rejects the whole `_bulk_docs` request with HTTP `400` and `{"error":"illegal_docid","reason":"Only reserved document ids may start with underscore."}`. The other documents of that batch are not written either.
+
+The replication emits this as an [`RC_COUCHDB_3`](./errors.md#RC_COUCHDB_3) error on `replicationState.error$`. The error parameters contain the `status`, the request `url` and the CouchDB error `body`. To fix it, use primary keys that do not start with an underscore, for example by adding a prefix to your ids before you insert them.
 
 ### Database missing
 

@@ -10,7 +10,7 @@ import {
     combineLatest,
     filter,
     firstValueFrom,
-    mergeMap,
+    concatMap,
     Subject
 } from 'rxjs';
 import {
@@ -49,7 +49,7 @@ import {
 import { startReplicationUpstream } from './upstream.ts';
 import { fillWriteDataForAttachmentsChange } from '../plugins/attachments/index.ts';
 import { getChangedDocumentsSince } from '../rx-storage-helper.ts';
-import { newRxError } from '../rx-error.ts';
+import { rxStorageWriteErrorToRxError } from '../rx-error.ts';
 
 
 export * from './checkpoint.ts';
@@ -198,12 +198,12 @@ export function rxStorageInstanceToReplicationHandler<RxDocType, MasterCheckpoin
     const primaryPath = getPrimaryFieldOfPrimaryKey(instance.schema.primaryKey);
     const replicationHandler: RxReplicationHandler<RxDocType, MasterCheckpointType> = {
         masterChangeStream$: instance.changeStream().pipe(
-            mergeMap(async (eventBulk: EventBulk<RxStorageChangeEvent<RxDocType>, MasterCheckpointType>) => {
+            concatMap(async (eventBulk: EventBulk<RxStorageChangeEvent<RxDocType>, MasterCheckpointType>) => {
                 const ret: DocumentsWithCheckpoint<RxDocType, MasterCheckpointType> = {
                     checkpoint: eventBulk.checkpoint,
-                    documents: await Promise.all(
+                    documents: (await Promise.all(
                         eventBulk.events.map(async (event: RxStorageChangeEvent<RxDocType>) => {
-                            let docData = writeDocToDocState(event.documentData, hasAttachments, keepMeta);
+                            let docData: WithDeleted<RxDocType> | undefined = writeDocToDocState(event.documentData, hasAttachments, keepMeta);
                             if (hasAttachments) {
                                 docData = await fillWriteDataForAttachmentsChange(
                                     primaryPath,
@@ -215,11 +215,17 @@ export function rxStorageInstanceToReplicationHandler<RxDocType, MasterCheckpoin
                                      * Therefore we always send all attachments data.
                                      */
                                     undefined
-                                );
+                                ).catch(async (err) => {
+                                    const [current] = await instance.findDocumentsById([event.documentId], true);
+                                    if (current && current._rev !== event.documentData._rev) {
+                                        return undefined;
+                                    }
+                                    throw err;
+                                });
                             }
                             return docData;
                         })
-                    )
+                    )).filter(docData => !!docData) as WithDeleted<RxDocType>[]
                 };
                 return ret;
             })
@@ -260,7 +266,7 @@ export function rxStorageInstanceToReplicationHandler<RxDocType, MasterCheckpoin
         async masterWrite(
             rows
         ) {
-            const rowById: ById<RxReplicationWriteToMasterRow<RxDocType>> = {};
+            const rowById: ById<RxReplicationWriteToMasterRow<RxDocType>> = Object.create(null);
             rows.forEach(row => {
                 const docId: string = (row.newDocumentState as any)[primaryPath];
                 rowById[docId] = row;
@@ -313,16 +319,36 @@ export function rxStorageInstanceToReplicationHandler<RxDocType, MasterCheckpoin
 
                 result.error.forEach(err => {
                     if (err.status !== 409) {
-                        throw newRxError('SNH', {
-                            name: 'non conflict error',
-                            error: err as any
-                        });
+
+                        /**
+                         * Non-conflict write errors (e.g. status 422 schema validation errors)
+                         * are real errors that must be surfaced to the caller with a meaningful
+                         * message. Throwing SNH here hides the actual cause (e.g. a document
+                         * with a null value in a required string field during migration).
+                         * @see https://github.com/pubkey/rxdb/issues/8607
+                         */
+                        throw rxStorageWriteErrorToRxError(err);
                     } else {
                         conflicts.push(
                             writeDocToDocState(ensureNotFalsy(err.documentInDb), hasAttachments, keepMeta)
                         );
                     }
                 });
+            }
+            if (hasAttachments) {
+                /**
+                 * The client writes the conflicting master state into its fork,
+                 * so the conflicts must contain the attachments data
+                 * like the documents of masterChangesSince().
+                 */
+                return Promise.all(
+                    conflicts.map(conflict => fillWriteDataForAttachmentsChange(
+                        primaryPath,
+                        instance,
+                        clone(conflict),
+                        undefined
+                    ))
+                );
             }
             return conflicts;
         }

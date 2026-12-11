@@ -41,10 +41,25 @@ import type {
     SQLiteQueryWithParams,
     SQLiteStorageSettings
 } from './sqlite-types.ts';
-import { getSortComparator } from '../../rx-query-helper.ts';
+import { createTopKDocumentsCollector, getSortComparator } from '../../rx-query-helper.ts';
 import { newRxError } from '../../rx-error.ts';
 let shownNonPremiumLog = false;
 let instanceId = 0;
+
+/**
+ * Limits of the free trial SQLite storage.
+ * Reaching them throws an error, see the error codes SQL2 and SQL3.
+ * Deleted documents are kept as tombstones for the replication but do
+ * NOT count towards the document limit.
+ * Use the premium SQLite storage to remove these limits:
+ * @link https://rxdb.info/premium/
+ */
+export const TRIAL_SQLITE_DOCUMENT_LIMIT = 500;
+export const TRIAL_SQLITE_OPERATION_LIMIT = 500;
+/**
+ * Ratio of the limits at which a loud warning is logged on each write.
+ */
+const TRIAL_SQLITE_WARN_RATIO = 0.8;
 
 export class RxStorageInstanceSQLite<RxDocType> implements RxStorageInstance<
     RxDocType,
@@ -98,7 +113,7 @@ export class RxStorageInstanceSQLite<RxDocType> implements RxStorageInstance<
         }
 
         this.opCount = this.opCount + 1;
-        if (this.opCount > 500) {
+        if (this.opCount > TRIAL_SQLITE_OPERATION_LIMIT) {
             throw newRxError('SQL3');
         }
 
@@ -113,6 +128,17 @@ export class RxStorageInstanceSQLite<RxDocType> implements RxStorageInstance<
         context: string
     ): Promise<RxStorageBulkWriteResponse<RxDocType>> {
         this.openWriteCount$.next(this.openWriteCount$.getValue() + 1);
+        try {
+            return await this.runBulkWrite(documentWrites, context);
+        } finally {
+            this.openWriteCount$.next(this.openWriteCount$.getValue() - 1);
+        }
+    }
+
+    private async runBulkWrite(
+        documentWrites: BulkWriteRow<RxDocType>[],
+        context: string
+    ): Promise<RxStorageBulkWriteResponse<RxDocType>> {
         const database = await this.internals.databasePromise;
         const ret: RxStorageBulkWriteResponse<RxDocType> = {
             error: []
@@ -120,15 +146,16 @@ export class RxStorageInstanceSQLite<RxDocType> implements RxStorageInstance<
         const writePromises: Promise<any>[] = [];
         let categorized: CategorizeBulkWriteRowsOutput<RxDocType> = {} as any;
 
+        const isPremium = await hasPremiumFlag();
         if (
             !shownNonPremiumLog &&
-            !(await hasPremiumFlag())
+            !isPremium
         ) {
             console.warn(
                 [
                     '-------------- RxDB SQLite Trial Storage ---------------------------------',
                     'You are using the free *trial* SQLite-based RxStorage implementation: https://rxdb.info/rx-storage-sqlite.html?console=sqlite-trial',
-                    'This storage is intended only for evaluation purposes and comes with strict limitations (no indexes, no attachments, and a ~300-document cap).',
+                    'This storage is intended only for evaluation purposes and comes with strict limitations (no indexes, no attachments, and a ~500-document cap).',
                     'For production use and optimal performance, we strongly recommend upgrading to the premium SQLite storage.',
                     'Premium version: https://rxdb.info/premium/?console=sqlite',
                     'If you already have premium access, you can disable this message by calling setPremiumFlag() from rxdb-premium/plugins/shared.',
@@ -145,7 +172,6 @@ export class RxStorageInstanceSQLite<RxDocType> implements RxStorageInstance<
             this.sqliteBasics,
             async () => {
                 if (this.closed) {
-                    this.openWriteCount$.next(this.openWriteCount$.getValue() - 1);
                     throw new Error('SQLite.bulkWrite(' + context + ') already closed ' + this.tableName + ' context: ' + context);
                 }
                 const result = await this.all(
@@ -175,53 +201,109 @@ export class RxStorageInstanceSQLite<RxDocType> implements RxStorageInstance<
                 );
                 ret.error = categorized.errors;
 
-                if ((result.length + categorized.bulkInsertDocs.length) > 300) {
+                /**
+                 * Deleted documents are kept as tombstones for the replication
+                 * but must NOT count towards the trial document limit.
+                 * Therefore we count the resulting amount of non-deleted documents.
+                 */
+                let liveDocCount = 0;
+                docsInDb.forEach(doc => {
+                    if (!doc._deleted) {
+                        liveDocCount = liveDocCount + 1;
+                    }
+                });
+                categorized.bulkInsertDocs.forEach(row => {
+                    if (!row.document._deleted) {
+                        liveDocCount = liveDocCount + 1;
+                    }
+                });
+                categorized.bulkUpdateDocs.forEach(row => {
+                    const previous = docsInDb.get(row.document[this.primaryPath]);
+                    const wasLive = !!previous && !previous._deleted;
+                    const isLive = !row.document._deleted;
+                    if (wasLive && !isLive) {
+                        liveDocCount = liveDocCount - 1;
+                    } else if (!wasLive && isLive) {
+                        liveDocCount = liveDocCount + 1;
+                    }
+                });
+
+                if (
+                    !isPremium &&
+                    (
+                        liveDocCount >= Math.floor(TRIAL_SQLITE_DOCUMENT_LIMIT * TRIAL_SQLITE_WARN_RATIO) ||
+                        this.opCount >= Math.floor(TRIAL_SQLITE_OPERATION_LIMIT * TRIAL_SQLITE_WARN_RATIO)
+                    )
+                ) {
+                    console.warn(
+                        [
+                            '-------------- RxDB SQLite Trial Storage - Limit Almost Reached ----------------',
+                            'You are close to the limits of the free *trial* SQLite RxStorage.',
+                            'Current usage: ' + liveDocCount + ' / ' + TRIAL_SQLITE_DOCUMENT_LIMIT + ' documents and ' +
+                            this.opCount + ' / ' + TRIAL_SQLITE_OPERATION_LIMIT + ' operations.',
+                            'When a limit is reached, your read and write operations will start to throw errors.',
+                            'Upgrade to the premium SQLite storage to remove these limits and get full performance:',
+                            'https://rxdb.info/premium/?console=sqlite-trial-limit',
+                            '--------------------------------------------------------------------------------'
+                        ].join('\n')
+                    );
+                }
+
+                if (liveDocCount > TRIAL_SQLITE_DOCUMENT_LIMIT) {
                     throw newRxError('SQL2');
                 }
 
-                categorized.bulkInsertDocs.forEach(row => {
-                    const insertQuery = getSQLiteInsertSQL(
-                        this.tableName,
-                        this.primaryPath as any,
-                        row.document
-                    );
-                    writePromises.push(
-                        this.all(
-                            database,
-                            {
-                                query: insertQuery.query,
-                                params: insertQuery.params,
-                                context: {
-                                    method: 'bulkWrite',
-                                    data: categorized
+                try {
+                    categorized.bulkInsertDocs.forEach(row => {
+                        const insertQuery = getSQLiteInsertSQL(
+                            this.tableName,
+                            this.primaryPath as any,
+                            row.document
+                        );
+                        writePromises.push(
+                            this.all(
+                                database,
+                                {
+                                    query: insertQuery.query,
+                                    params: insertQuery.params,
+                                    context: {
+                                        method: 'bulkWrite',
+                                        data: categorized
+                                    }
                                 }
-                            }
-                        )
-                    );
-                });
+                            )
+                        );
+                    });
 
-                categorized.bulkUpdateDocs.forEach(row => {
-                    const updateQuery = getSQLiteUpdateSQL<RxDocType>(
-                        this.tableName,
-                        this.primaryPath,
-                        row
-                    );
-                    writePromises.push(
-                        this.run(
-                            database,
-                            updateQuery
-                        )
-                    );
-                });
+                    categorized.bulkUpdateDocs.forEach(row => {
+                        const updateQuery = getSQLiteUpdateSQL<RxDocType>(
+                            this.tableName,
+                            this.primaryPath,
+                            row
+                        );
+                        writePromises.push(
+                            this.run(
+                                database,
+                                updateQuery
+                            )
+                        );
+                    });
 
-                await Promise.all(writePromises);
+                    await Promise.all(writePromises);
+                } catch (err) {
+                    /**
+                     * All started statements must be settled before the
+                     * transaction is rolled back, otherwise they would run
+                     * outside of the transaction and be stored anyway.
+                     */
+                    await Promise.allSettled(writePromises);
+                    throw err;
+                }
 
                 // close transaction
                 if (this.closed) {
-                    this.openWriteCount$.next(this.openWriteCount$.getValue() - 1);
                     return 'ROLLBACK';
                 } else {
-                    this.openWriteCount$.next(this.openWriteCount$.getValue() - 1);
                     return 'COMMIT';
                 }
             },
@@ -252,14 +334,20 @@ export class RxStorageInstanceSQLite<RxDocType> implements RxStorageInstance<
 
 
 
-        let result: RxDocumentData<RxDocType>[] = [];
         const query = originalPreparedQuery.query;
         const skip = query.skip ? query.skip : 0;
-        const limit = query.limit ? query.limit : Infinity;
-        const skipPlusLimit = skip + limit;
         const queryMatcher = getQueryMatcher(
             this.schema,
             query as any
+        );
+        /**
+         * All rows are read and matched in JavaScript, but only
+         * the first skip+limit documents in sort order are kept.
+         */
+        const collector = createTopKDocumentsCollector<RxDocumentData<RxDocType>>(
+            getSortComparator(this.schema, query as any),
+            skip,
+            query.limit
         );
         const subResult = await this.all(
             database,
@@ -275,14 +363,11 @@ export class RxStorageInstanceSQLite<RxDocType> implements RxStorageInstance<
         subResult.forEach(row => {
             const docData = JSON.parse(getDataFromResultRow(row));
             if (queryMatcher(docData)) {
-                result.push(docData);
+                collector.push(docData);
             }
         });
-        const sortComparator = getSortComparator(this.schema, query as any);
-        result = result.sort(sortComparator);
-        result = result.slice(skip, skipPlusLimit);
         return {
-            documents: result
+            documents: collector.getResult()
         };
     }
     async count(
@@ -378,20 +463,34 @@ export class RxStorageInstanceSQLite<RxDocType> implements RxStorageInstance<
             throw new Error('closed already');
         }
         const database = await this.internals.databasePromise;
-        const promises = [
-            this.run(
-                database,
-                {
-                    query: `DROP TABLE IF EXISTS "${this.tableName}"`,
-                    params: [],
-                    context: {
-                        method: 'remove',
-                        data: this.tableName
+        /**
+         * The DROP TABLE must run inside of a transaction so that it
+         * goes through TX_QUEUE_BY_DATABASE. All storage instances of one
+         * database share a single connection and adapters like expo-sqlite
+         * throw SQLITE_LOCKED when two statements run on it at the same time.
+         */
+        await sqliteTransaction(
+            database,
+            this.sqliteBasics,
+            async () => {
+                await this.run(
+                    database,
+                    {
+                        query: `DROP TABLE IF EXISTS "${this.tableName}"`,
+                        params: [],
+                        context: {
+                            method: 'remove',
+                            data: this.tableName
+                        }
                     }
-                }
-            )
-        ];
-        await Promise.all(promises);
+                );
+                return 'COMMIT';
+            },
+            {
+                databaseName: this.databaseName,
+                collectionName: this.collectionName
+            }
+        );
         return this.close();
     }
 
@@ -422,13 +521,23 @@ export class RxStorageInstanceSQLite<RxDocType> implements RxStorageInstance<
             ).catch(() => { });
             this.changes$.complete();
             await closeDatabaseConnection(
-                this.databaseName,
+                getSQLiteTrialConnectionName(this.settings, this.databaseName),
                 this.storage.settings.sqliteBasics
             );
         })();
         return this.closed;
 
     }
+}
+
+/**
+ * Name under which the connection of a database is opened and closed.
+ */
+function getSQLiteTrialConnectionName(
+    settings: SQLiteStorageSettings,
+    databaseName: string
+): string {
+    return (settings.databaseNamePrefix ? settings.databaseNamePrefix : '') + '_trial_' + databaseName;
 }
 
 export async function createSQLiteTrialStorageInstance<RxDocType>(
@@ -445,7 +554,7 @@ export async function createSQLiteTrialStorageInstance<RxDocType>(
     }
 
     const internals: Partial<SQLiteInternals> = {};
-    const useDatabaseName = (settings.databaseNamePrefix ? settings.databaseNamePrefix : '') + '_trial_' + params.databaseName;
+    const useDatabaseName = getSQLiteTrialConnectionName(settings, params.databaseName);
     internals.databasePromise = getDatabaseConnection(
         storage.settings.sqliteBasics,
         useDatabaseName

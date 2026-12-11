@@ -1,4 +1,4 @@
-import config, { describeParallel } from './config.ts';
+import config from './config.ts';
 import assert from 'assert';
 
 import {
@@ -7,11 +7,16 @@ import {
     createRxDatabase,
     randomToken,
     RxDatabase,
+    RxCollection,
+    RxJsonSchema,
     isRxDatabaseFirstTimeInstantiated,
     defaultHashSha256,
     prepareQuery,
     RxCollectionEvent,
-    dbCount
+    dbCount,
+    DEFAULT_EVENT_REDUCE_OPTIONS,
+    ensureNotFalsy,
+    DATABASE_UNCLOSED_INSTANCE_PROMISE_MAP
 } from '../../plugins/core/index.mjs';
 
 import AsyncTestUtil, { waitUntil } from 'async-test-util';
@@ -29,7 +34,7 @@ import {
     wrappedValidateAjvStorage
 } from '../../plugins/validate-ajv/index.mjs';
 
-describeParallel('rx-database.test.ts', () => {
+describe('rx-database.test.ts', () => {
     describe('createRxDatabase()', () => {
         describe('positive', () => {
             it('normal', async () => {
@@ -85,6 +90,31 @@ describeParallel('rx-database.test.ts', () => {
 
                 db.close();
                 db2.close();
+            });
+            it('2 instances on same storage created in parallel (if ignoreDuplicate is true)', async () => {
+                if (!config.storage.hasMultiInstance) {
+                    return;
+                }
+                const name = randomToken(10);
+                const dbs = await Promise.all(
+                    new Array(2)
+                        .fill(0)
+                        .map(async () => {
+                            const db = await createRxDatabase({
+                                name,
+                                storage: config.storage.getStorage(),
+                                multiInstance: true,
+                                eventReduce: true,
+                                ignoreDuplicate: true,
+                                localDocuments: true
+                            });
+                            await db.storageToken;
+                            return db;
+                        })
+                );
+                assert.strictEqual(await dbs[0].storageToken, await dbs[1].storageToken);
+
+                await Promise.all(dbs.map(db => db.close()));
             });
             it('2 instances on same adapter -> ignoreDuplicate is false but first db gets closed', async () => {
                 const name = randomToken(10);
@@ -188,8 +218,40 @@ describeParallel('rx-database.test.ts', () => {
                     storage: config.storage.getStorage()
                 });
                 assert.strictEqual(db.eventReduce, true);
+                assert.strictEqual(db.eventReduceOptions, DEFAULT_EVENT_REDUCE_OPTIONS);
                 db.close();
 
+            });
+            it('should use the default options with eventReduce: true', async () => {
+                const db = await createRxDatabase({
+                    name: randomToken(10),
+                    storage: config.storage.getStorage(),
+                    eventReduce: true
+                });
+                assert.strictEqual(db.eventReduce, true);
+                assert.strictEqual(db.eventReduceOptions, DEFAULT_EVENT_REDUCE_OPTIONS);
+                db.close();
+            });
+            it('should use the given options of eventReduce', async () => {
+                const resultWindowBuffer = () => ({ skip: 1, limit: 2 });
+                const db = await createRxDatabase({
+                    name: randomToken(10),
+                    storage: config.storage.getStorage(),
+                    eventReduce: { resultWindowBuffer }
+                });
+                assert.strictEqual(db.eventReduce, true);
+                assert.strictEqual(ensureNotFalsy(db.eventReduceOptions).resultWindowBuffer, resultWindowBuffer);
+                db.close();
+            });
+            it('should have eventReduce: false when disabled', async () => {
+                const db = await createRxDatabase({
+                    name: randomToken(10),
+                    storage: config.storage.getStorage(),
+                    eventReduce: false
+                });
+                assert.strictEqual(db.eventReduce, false);
+                assert.strictEqual(db.eventReduceOptions, false);
+                db.close();
             });
             it('closes duplicate databases if closeDuplicates flag is true', async () => {
                 const name = randomToken(10);
@@ -264,6 +326,87 @@ describeParallel('rx-database.test.ts', () => {
                     'ignoreDuplicate'
                 );
                 db.close();
+            });
+            it('must keep rejecting duplicates after a previous duplicate creation has failed', async () => {
+                const name = randomToken(10);
+                const storage = config.storage.getStorage();
+                const db = await createRxDatabase({
+                    name,
+                    storage
+                });
+
+                let attempts = 0;
+                while (attempts < 3) {
+                    attempts++;
+                    await AsyncTestUtil.assertThrows(
+                        () => createRxDatabase({
+                            name,
+                            storage
+                        }),
+                        'RxError',
+                        'DB8'
+                    );
+                }
+                assert.strictEqual(db.closed, false);
+
+                await db.close();
+                const db2 = await createRxDatabase({
+                    name,
+                    storage
+                });
+                assert.ok(isRxDatabase(db2));
+                await db2.close();
+            });
+            it('must keep rejecting duplicates after an instance with ignoreDuplicate has been closed', async () => {
+                const name = randomToken(10);
+                const storage = config.storage.getStorage();
+                const db = await createRxDatabase({
+                    name,
+                    storage
+                });
+                const dbIgnoreDuplicate = await createRxDatabase({
+                    name,
+                    storage,
+                    ignoreDuplicate: true
+                });
+                await dbIgnoreDuplicate.close();
+
+                await AsyncTestUtil.assertThrows(
+                    () => createRxDatabase({
+                        name,
+                        storage
+                    }),
+                    'RxError',
+                    'DB8'
+                );
+                assert.strictEqual(db.closed, false);
+                await db.close();
+            });
+            it('isRxDatabaseFirstTimeInstantiated() must throw DB1 when the database is opened with another password', async () => {
+                if (!config.storage.hasPersistence) {
+                    return;
+                }
+                const name = randomToken(10);
+                const storage = config.storage.getStorage();
+                const db = await createRxDatabase({
+                    name,
+                    storage,
+                    password: await getPassword()
+                });
+                await db.storageToken;
+                await db.close();
+
+                const db2 = await createRxDatabase({
+                    name,
+                    storage,
+                    password: await getPassword()
+                });
+                await AsyncTestUtil.assertThrows(
+                    () => isRxDatabaseFirstTimeInstantiated(db2),
+                    'RxError',
+                    'DB1'
+                );
+                await db2.close();
             });
         });
     });
@@ -375,6 +518,91 @@ describeParallel('rx-database.test.ts', () => {
                     storeDocsAfter[0]._rev
                 );
 
+                await db2.close();
+            });
+            it('should be able to add the collection with an adjusted schema after the first creation failed', async () => {
+                const db = await createRxDatabase({
+                    name: randomToken(10),
+                    storage: config.storage.getStorage()
+                });
+                await AsyncTestUtil.assertThrows(
+                    () => db.addCollections({
+                        items: {
+                            schema: schemas.human,
+                            statics: {
+                                insert: () => 'foobar'
+                            }
+                        }
+                    }),
+                    'RxError',
+                    'COL17'
+                );
+
+                const collections = await db.addCollections({
+                    items: {
+                        schema: { ...schemas.human, description: 'changed' },
+                        statics: {
+                            foobar: () => 'foobar'
+                        }
+                    }
+                });
+                await collections.items.insert(schemaObjects.humanData());
+                const docs = await collections.items.find().exec();
+                assert.strictEqual(docs.length, 1);
+                await db.remove();
+            });
+            it('should open a collection again when the schema has a property named "constructor"', async () => {
+                if (!config.storage.hasPersistence) {
+                    return;
+                }
+                type DocType = {
+                    id: string;
+                    nested: {
+                        constructor: {
+                            a: number;
+                        };
+                    };
+                };
+                const schema: RxJsonSchema<DocType> = {
+                    version: 0,
+                    primaryKey: 'id',
+                    type: 'object',
+                    properties: {
+                        id: { type: 'string', maxLength: 100 },
+                        nested: {
+                            type: 'object',
+                            properties: {
+                                constructor: {
+                                    type: 'object',
+                                    properties: {
+                                        a: { type: 'number' }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    required: ['id']
+                };
+                const name = randomToken(10);
+                const storage = config.storage.getStorage();
+                const db = await createRxDatabase<{ docs: RxCollection<DocType>; }>({
+                    name,
+                    storage
+                });
+                await db.addCollections({ docs: { schema } });
+                await db.docs.insert({
+                    id: 'a',
+                    nested: { constructor: { a: 1 } }
+                });
+                await db.close();
+
+                const db2 = await createRxDatabase<{ docs: RxCollection<DocType>; }>({
+                    name,
+                    storage
+                });
+                await db2.addCollections({ docs: { schema } });
+                const doc = await db2.docs.findOne('a').exec(true);
+                assert.deepStrictEqual(doc.toJSON().nested, { constructor: { a: 1 } });
                 await db2.close();
             });
         });
@@ -532,6 +760,142 @@ describeParallel('rx-database.test.ts', () => {
                 db1.close();
                 db2.close();
             });
+            it('should throw when called on a closed database', async () => {
+                const db = await createRxDatabase({
+                    name: randomToken(10),
+                    storage: config.storage.getStorage()
+                });
+                await db.close();
+                await AsyncTestUtil.assertThrows(
+                    () => db.addCollections({
+                        human: {
+                            schema: schemas.human
+                        }
+                    }),
+                    'RxError',
+                    'DB15'
+                );
+                assert.deepStrictEqual(Object.keys(db.collections), []);
+
+                const db2 = await createRxDatabase({
+                    name: randomToken(10),
+                    storage: config.storage.getStorage()
+                });
+                const closePromise = db2.close();
+                await AsyncTestUtil.assertThrows(
+                    () => db2.addCollections({
+                        human: {
+                            schema: schemas.human
+                        }
+                    }),
+                    'RxError',
+                    'DB15'
+                );
+                await closePromise;
+                assert.deepStrictEqual(Object.keys(db2.collections), []);
+            });
+        });
+    });
+    describe('schema hash depending on the device locale', () => {
+        /**
+         * @link https://github.com/pubkey/rxdb/issues/9128
+         */
+        it('should open a collection whose stored schema hash was created with a different locale', async () => {
+            if (!config.storage.hasPersistence) {
+                return;
+            }
+            const name = randomToken(10);
+            const storage = config.storage.getStorage();
+            const schema = {
+                version: 0,
+                primaryKey: 'id',
+                type: 'object',
+                properties: {
+                    id: { type: 'string', maxLength: 100 },
+                    hint: { type: 'string' },
+                    chunk_id: { type: 'number' }
+                },
+                required: ['id']
+            } as const;
+
+            const originalLocaleCompare = String.prototype.localeCompare;
+            String.prototype.localeCompare = function (this: string, that: string) {
+                return originalLocaleCompare.call(this, that, 'cs');
+            } as any;
+            let db1;
+            try {
+                db1 = await createRxDatabase({ name, storage });
+                await db1.addCollections({ items: { schema } });
+            } finally {
+                String.prototype.localeCompare = originalLocaleCompare;
+            }
+            await db1.items.insert({ id: 'a', hint: 'h', chunk_id: 1 });
+            await db1.close();
+
+            const db2 = await createRxDatabase({ name, storage });
+            await db2.addCollections({ items: { schema } });
+            const doc = await db2.items.findOne('a').exec(true);
+            assert.strictEqual(doc.hint, 'h');
+            await db2.remove();
+        });
+        it('should still throw DB6 when the stored schema has a different content', async () => {
+            if (!config.storage.hasPersistence) {
+                return;
+            }
+            const name = randomToken(10);
+            const storage = config.storage.getStorage();
+            const db1 = await createRxDatabase({ name, storage });
+            await db1.addCollections({ items: { schema: schemas.human } });
+            await db1.close();
+
+            const db2 = await createRxDatabase({ name, storage });
+            await AsyncTestUtil.assertThrows(
+                () => db2.addCollections({ items: { schema: { ...schemas.human, description: 'changed' } } }),
+                'RxError',
+                'DB6'
+            );
+            await db2.close();
+        });
+        it('resetCollectionOnSchemaChange should delete the collection state instead of throwing DB6', async () => {
+            if (!config.storage.hasPersistence) {
+                return;
+            }
+            const name = randomToken(10);
+            const storage = config.storage.getStorage();
+            const changedSchema = { ...schemas.human, description: 'changed' };
+            const db1 = await createRxDatabase({ name, storage });
+            await db1.addCollections({
+                items: { schema: schemas.human },
+                other: { schema: schemas.human }
+            });
+            await db1.items.insert(schemaObjects.humanData());
+            await db1.other.insert(schemaObjects.humanData());
+            await db1.close();
+
+            const db2 = await createRxDatabase({ name, storage, resetCollectionOnSchemaChange: true });
+            await db2.addCollections({
+                items: { schema: changedSchema },
+                other: { schema: schemas.human }
+            });
+            assert.strictEqual((await db2.items.find().exec()).length, 0);
+            assert.strictEqual((await db2.other.find().exec()).length, 1);
+            await db2.items.insert(schemaObjects.humanData());
+            await db2.close();
+
+            // an unchanged schema must not delete the data again
+            const db3 = await createRxDatabase({ name, storage, resetCollectionOnSchemaChange: true });
+            await db3.addCollections({ items: { schema: changedSchema } });
+            assert.strictEqual((await db3.items.find().exec()).length, 1);
+            await db3.close();
+
+            // without the setting, the changed schema must still throw
+            const db4 = await createRxDatabase({ name, storage });
+            await AsyncTestUtil.assertThrows(
+                () => db4.addCollections({ items: { schema: schemas.human } }),
+                'RxError',
+                'DB6'
+            );
+            await db4.remove();
         });
     });
     describe('.close()', () => {
@@ -563,6 +927,52 @@ describeParallel('rx-database.test.ts', () => {
                 await db.close();
                 await db.close();
                 assert.strictEqual(db.closed, true);
+            });
+            it('close promise should reject if an onClose handler throws', async () => {
+                const db = await createRxDatabase({
+                    name: randomToken(10),
+                    storage: config.storage.getStorage()
+                });
+                await db.addCollections({
+                    foobar: {
+                        schema: schemas.human
+                    }
+                });
+
+                const closeError = new Error('onClose error');
+                db.onClose.push(() => {
+                    throw closeError;
+                });
+
+                await AsyncTestUtil.assertThrows(
+                    () => db.close(),
+                    Error,
+                    'onClose error'
+                );
+                assert.strictEqual(db.closed, true);
+            });
+            it('should not keep an entry per database name after close() and remove()', async () => {
+                const names: string[] = [];
+                for (let i = 0; i < 4; i++) {
+                    const name = randomToken(10);
+                    names.push(name);
+                    const db = await createRxDatabase({
+                        name,
+                        storage: config.storage.getStorage()
+                    });
+                    await db.addCollections({
+                        foobar: {
+                            schema: schemas.human
+                        }
+                    });
+                    if (i % 2 === 0) {
+                        await db.close();
+                    } else {
+                        await db.remove();
+                    }
+                }
+                const keptNames = names.filter(name => Array.from(DATABASE_UNCLOSED_INSTANCE_PROMISE_MAP.keys()).some(key => key.endsWith('|' + name)));
+                assert.deepStrictEqual(keptNames, []);
             });
         });
     });
@@ -626,6 +1036,73 @@ describeParallel('rx-database.test.ts', () => {
                 password: await getPassword()
             });
             await db2.remove();
+        });
+        it('should call collection onRemove handlers when database is removed', async () => {
+            const name = randomToken(10);
+            const db = await createRxDatabase({
+                name,
+                storage: config.storage.getStorage()
+            });
+            await db.addCollections({
+                humans: {
+                    schema: schemas.human
+                }
+            });
+
+            let onRemoveCalled = false;
+            db.humans.onRemove.push(() => {
+                onRemoveCalled = true;
+            });
+
+            await db.remove();
+
+            assert.strictEqual(onRemoveCalled, true, 'collection onRemove handler should have been called when database.remove() is called');
+        });
+        it('should close the collections of the other instances like collection.remove() does', async () => {
+            if (!config.storage.hasMultiInstance) {
+                return;
+            }
+            const name = randomToken(10);
+            const createInstance = async () => {
+                const db = await createRxDatabase({
+                    name,
+                    storage: config.storage.getStorage(),
+                    multiInstance: true,
+                    ignoreDuplicate: true
+                });
+                await db.addCollections({
+                    humans: {
+                        schema: schemas.human
+                    }
+                });
+                return db;
+            };
+            const db1 = await createInstance();
+            const db2 = await createInstance();
+            await db1.humans.bulkInsert(
+                new Array(3).fill(0).map(() => schemaObjects.humanData())
+            );
+            const collection2 = db2.humans;
+            await waitUntil(async () => {
+                const docs = await collection2.find().exec();
+                return docs.length === 3;
+            });
+
+            await db1.remove();
+
+            await waitUntil(() => collection2.closed, 5000);
+            await AsyncTestUtil.assertThrows(
+                () => collection2.find().exec(),
+                'RxError',
+                'COL21'
+            );
+            await AsyncTestUtil.assertThrows(
+                () => collection2.insert(schemaObjects.humanData()),
+                'RxError',
+                'COL21'
+            );
+
+            await db2.close();
         });
         it('should have deleted the local documents', async () => {
             const name = randomToken(10);

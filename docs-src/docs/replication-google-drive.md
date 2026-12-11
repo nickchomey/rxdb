@@ -1,24 +1,18 @@
 ---
-title: Google Drive Sync
+title: Google Drive Sync - Replicate RxDB with the Google Drive API
 slug: replication-google-drive.html
-description: Sync your RxDB application state with Google Drive.
+description: Sync a client-side RxDB database to a folder in the Google Drive of the user. Cross-device sync for single users without your own backend server, built on the Google Drive API.
 image: /headers/replication-google-drive.jpg
 ---
 
 import {Steps} from '@site/src/components/steps';
 import {BetaBlock} from '@site/src/components/beta-block';
+import {HeadlineWithIcon} from '@site/src/components/headline-with-icon';
+import {Faq, FaqItem} from '@site/src/components/faq';
 
-# Replication with Google Drive
+# <HeadlineWithIcon h1 icon={<img src="/files/icons/google-drive.svg" alt="Google Drive" />}>Replication with Google Drive</HeadlineWithIcon>
 
 The `replication-google-drive` plugin allows you to replicate your client-side [RxDB](./) database to a folder in the user's Google Drive. This enables cross-device [sync](./replication.md) for single users without requiring any backend server.
-
-
-
-<br />
-<p align="center">
-  <img src="./files/icons/google-drive.svg" alt="Google Drive Sync" 
-  height="60" />
-</p>
 
 
 
@@ -56,7 +50,7 @@ import { replicateGoogleDrive } from 'rxdb/plugins/replication-google-drive';
 
 const replicationState = await replicateGoogleDrive({
     replicationIdentifier: 'my-app-drive-sync',
-    collection: myRxCollection, // RxCollection
+    collection: myDatabase.todos, // RxCollection
     googleDrive: {
         oauthClientId: 'YOUR_GOOGLE_CLIENT_ID',
         authToken: 'USER_ACCESS_TOKEN',
@@ -94,17 +88,20 @@ To achieve real-time updates, this plugin uses **WebRTC** to signal changes betw
 2.  Other devices detect these files, read the WebRTC connection data, and establish a direct P2P connection with each other.
 3.  When a device makes a write, it sends a "RESYNC" signal via WebRTC to all connected peers to notify them about the change.
 
+The signaling and the WebRTC connections are closed on [`pause()`](./rx-replication-state.md#pause) and on `cancel()`. When `start()` is called after a pause, the device announces itself again and builds new connections to the other devices.
+
 ### Polyfill for Node.js
 
-WebRTC is native in browsers but requires a polyfill in Node.js.
+WebRTC is native in browsers but requires a polyfill in Node.js. Use `createSimplePeerWrtc()` to wrap the polyfill for compatibility with `simple-peer`:
 
 ```ts
-import wrtc from 'node-datachannel/polyfill'; // or 'wrtc' package
+import nodeDatachannelPolyfill from 'node-datachannel/polyfill';
+import { createSimplePeerWrtc } from 'rxdb/plugins/replication-webrtc';
 // ...
 const replicationState = await replicateGoogleDrive({
     // ...
     signalingOptions: {
-        wrtc // Pass the polyfill here
+        wrtc: createSimplePeerWrtc(nodeDatachannelPolyfill)
     }
 });
 ```
@@ -117,14 +114,61 @@ const replicationState = await replicateGoogleDrive({
 - **authToken** `string`: The valid access token associated with the user.
 - **folderPath** `string`: The path to the folder in Google Drive where data should be stored.
     - The plugin will ensure this folder exists.
-    - It must **not** be the root folder.
+    - For the default `drive` space it must **not** be the root folder.
+    - For the `appDataFolder` space it is optional and interpreted relative to the appDataFolder root.
     - It creates subfolders `docs` (for data) and `signaling` (for WebRTC).
+- **space** `'drive' | 'appDataFolder'` (optional): Defaults to `'drive'`. See the section below.
 - **apiEndpoint** `string` (optional): Defaults to `https://www.googleapis.com`. Useful for mocking or proxies.
 - **transactionTimeout** `number` (optional): Default `10000` (10s). The plugin uses a `transaction` file in Drive to ensure data integrity during writes. This is the timeout after which a lock is considered stale.
 
+### Using the appDataFolder
+
+By default the plugin stores data in the user visible "My Drive". Set `space: 'appDataFolder'` to store data in Google Drive's hidden, per-application data folder instead. This is useful on Android and other clients where you want app state synced across the user's devices without cluttering their Drive UI.
+
+```ts
+const replicationState = await replicateGoogleDrive({
+    replicationIdentifier: 'my-app-drive-sync',
+    collection: myDatabase.todos,
+    googleDrive: {
+        oauthClientId: 'YOUR_GOOGLE_CLIENT_ID',
+        authToken: 'USER_ACCESS_TOKEN',
+        space: 'appDataFolder'
+        // folderPath is optional here
+    },
+    live: true,
+    pull: {},
+    push: {}
+});
+```
+
+When using `appDataFolder`:
+
+- Request the `https://www.googleapis.com/auth/drive.appdata` OAuth scope when you authenticate the user. The regular Drive scopes do not grant access to this space.
+- The data is hidden from the user's Drive UI and cannot be browsed manually.
+- The folder is isolated per OAuth client id. A debug build and a release build with different client ids will not see each other's data.
+- `folderPath` is optional. If omitted, the `docs` and `signaling` subfolders are created directly in the appDataFolder root.
+
+### attachments
+
+Controls whether binary [attachment](./rx-attachment.md) data is replicated along with documents.
+
+- **Default**: enabled automatically when the collection schema has `attachments: {}` defined.
+- Set `attachments: false` to disable attachment replication (only document fields are synced).
+
+```ts
+const replicationState = await replicateGoogleDrive({
+    // ...
+    attachments: false, // disable attachment replication
+    pull: {},
+    push: {}
+});
+```
+
+When attachment replication is enabled, attachment binary data is encoded as base64 and stored in a separate `_attachments_data` field inside the document's JSON file on Drive. The standard `_attachments` field only contains metadata stubs (`digest`, `length`, `type`). On pull, the base64 data is decoded back to `Blob` instances and written to local storage.
+
 ### pull & push
 
-Standard RxDB [Replication Options](./replication.md) for batch size, modifiers, etc.
+Standard RxDB [replication options](./replicate-rx-collection.md#options) for batch size, modifiers, etc.
 
 ## Technical Details
 
@@ -137,7 +181,7 @@ Standard RxDB [Replication Options](./replication.md) for batch size, modifiers,
 - The replication relies on the `modifiedTime` of files in Google Drive.
 
 ### Conflict Resolution
-- Conflicts are handled using the standard RxDB [conflict handling](./replication.md#conflict-handling) strategies.
+- Conflicts are handled using the standard RxDB [conflict handling](./transactions-conflicts-revisions.md#replication-conflicts) strategies.
 - The plugin assumes a master-slave replication pattern where the client (RxDB) merges changes.
 - If the `transaction` file is locked by another device, the write retries until the lock is released or times out.
 
@@ -150,3 +194,28 @@ Standard RxDB [Replication Options](./replication.md) for batch size, modifiers,
 ## Testing
 
 For testing, it is recommended to use [google-drive-mock](https://github.com/pubkey/google-drive-mock). It simulates the Google Drive API so you can run tests without real credentials.
+
+## FAQ
+
+<Faq>
+<FaqItem question="What are the Google Drive API request limits?">
+
+Google Drive API rate limiting is based on **quota units**, not a flat request count. According to the official Google Drive API usage limits documentation, the default limits are:
+
+- **1,000,000 quota units per minute per project**
+- **325,000 quota units per minute per user (within a project)**
+
+So the HTTP requests/minute depends on the endpoint cost:
+
+- If an endpoint costs **1 quota unit/request**, the theoretical maximum is **1,000,000 req/min/project** and **325,000 req/min/user**.
+- If an endpoint costs **100 quota units/request** (for example `files.list` in many setups), that is about **10,000 req/min/project** and **3,250 req/min/user**.
+
+When limits are exceeded, Google can return `403` (`User rate limit exceeded`) or `429` (`Rate limit exceeded`) responses.
+
+The replication plugin already retries with exponential backoff, but for high-traffic apps you should monitor quota usage and tune your sync frequency/batch sizes.
+
+- Official limits: https://developers.google.com/workspace/drive/api/guides/limits
+- Error handling guidance: https://developers.google.com/workspace/drive/api/guides/handle-errors
+
+</FaqItem>
+</Faq>

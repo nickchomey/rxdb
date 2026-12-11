@@ -1,8 +1,9 @@
 import { RxReplicationWriteToMasterRow, WithDeletedAndAttachments } from '../../index.ts';
 import { newRxError, newRxFetchError } from '../../rx-error.ts';
+import { addUnchangedAttachmentsData, stripAllAttachmentDataForComparison } from '../../replication-protocol/helper.ts';
 import { deepEqual, ensureNotFalsy } from '../utils/index.ts';
 import { fetchDocumentContents, getDocumentFiles, insertDocumentFiles, updateDocumentFiles } from './document-handling.ts';
-import { fillFileIfEtagMatches, getDriveBaseUrl } from './microsoft-onedrive-helper.ts';
+import { docIdFromFileName, fillFileIfEtagMatches, getDriveBaseUrl } from './microsoft-onedrive-helper.ts';
 import type {
     OneDriveState,
     OneDriveItem
@@ -38,7 +39,7 @@ export async function fetchConflicts<RxDocType>(
     const fileIdByDocId = new Map<string, string>();
     const fileIds: string[] = filesMeta.files.map((f) => {
         const fileId = ensureNotFalsy(f.id);
-        const docId = f.name.split('.')[0];
+        const docId = docIdFromFileName(f.name);
         fileIdByDocId.set(docId, fileId);
         return fileId;
     });
@@ -57,10 +58,16 @@ export async function fetchConflicts<RxDocType>(
             fileContent = contentsByFileId.byId[fileId];
         }
         if (row.assumedMasterState) {
-            if (!deepEqual(row.assumedMasterState, fileContent)) {
+            if (!deepEqual(
+                stripAllAttachmentDataForComparison(row.assumedMasterState),
+                stripAllAttachmentDataForComparison(fileContent)
+            )) {
                 conflicts.push(ensureNotFalsy(fileContent));
             } else {
-                nonConflicts.push(row);
+                nonConflicts.push({
+                    ...row,
+                    newDocumentState: addUnchangedAttachmentsData(row.newDocumentState, fileContent)
+                });
             }
         } else if (fileContent) {
             conflicts.push(fileContent);
@@ -216,10 +223,10 @@ export async function processWalFile<RxDocType>(
         init,
         docIds as string[]
     );
-    const fileIdByDocId: Record<string, string> = {};
+    const fileIdByDocId: Record<string, string> = Object.create(null);
 
     docFiles.files.forEach(file => {
-        const docId = file.name.split('.')[0] as any;
+        const docId = docIdFromFileName(file.name) as any;
         fileIdByDocId[docId] = file.id;
     });
 

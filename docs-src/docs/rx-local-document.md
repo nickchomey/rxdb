@@ -14,7 +14,7 @@ They come in handy when you want to store settings or additional data next to yo
 - Local Document do not have to match the collections schema.
 - Local Documents do not get replicated.
 - Local Documents will not be found on queries.
-- Local Documents can not have attachments.
+- Local Documents can not have [attachments](./rx-attachment.md).
 - Local Documents will not get handled by the [migration-schema](./migration-schema.md).
 - The id of a local document has the `maxLength` of `128` characters.
 
@@ -48,7 +48,9 @@ const myDatabase = await createRxDatabase({
 myDatabase.addCollections({
   messages: {
     schema: messageSchema,
-    localDocuments: true // <- activate this to store local documents in the collection
+    // activate this to store local documents
+    // in the collection
+    localDocuments: true
   }
 });
 ```
@@ -111,7 +113,8 @@ const subscription = myCollection.getLocal$('foobar').subscribe(documentOrNull =
 
 ## RxLocalDocument
 
-A `RxLocalDocument` behaves like a normal `RxDocument`.
+A `RxLocalDocument` behaves like a normal [RxDocument](./rx-document.md).
+To change the data, you have to use `incrementalPatch()` or `incrementalModify()`. Both only work on the data of the local document and they return the updated `RxLocalDocument`.
 
 ```javascript
 const localDoc = await myCollection.getLocal('foobar');
@@ -120,8 +123,14 @@ const localDoc = await myCollection.getLocal('foobar');
 const foo = localDoc.get('foo');
 
 // change data
-localDoc.set('foo', 'bar2');
-await localDoc.save();
+await localDoc.incrementalPatch({ foo: 'bar2' });
+await localDoc.incrementalModify(data => {
+    data.foo = 'bar3';
+    return data;
+});
+
+// the isLocal property is true on every RxLocalDocument
+console.log(localDoc.isLocal); // > true
 
 // observe data
 localDoc.get$('foo').subscribe(value => { /* .. */ });
@@ -139,7 +148,7 @@ const foo = localDoc.foo; // undefined
 const foo = localDoc.get('foo'); // works!
 
 localDoc.foo = 'bar'; // does not work!
-localDoc.set('foo', 'bar'); // works
+await localDoc.incrementalPatch({ foo: 'bar' }); // works
 ```
 
 For the usage with typescript, you can have access to the typed data of the document over `toJSON()`
@@ -156,5 +165,5 @@ const localDoc = await myCollection.upsertLocal<MyLocalDocumentType>(
 );
 
 // typescript will know that foo is a string
-const foo: string = localDoc.toJSON().foo;
+const foo: string = localDoc.toJSON().data.foo;
 ```

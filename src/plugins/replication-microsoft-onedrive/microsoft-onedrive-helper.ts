@@ -142,6 +142,8 @@ export async function createEmptyFile(
 
     // To make idempotent, we always search for the file after creation
     // and take the oldest one in case there are duplicates.
+    // This ensures that when two instances concurrently create the same filename,
+    // they both converge on the same file afterwards.
     const items = await listFilesInFolder(oneDriveState, parentId);
     const matchingFiles = items.filter(i => i.name === fileName);
     const file = ensureNotFalsy(
@@ -352,4 +354,13 @@ export async function listFilesInFolder(
     }
 
     return items;
+}
+
+/**
+ * Document files are named '<docId>.json'.
+ * The docId itself can contain dots,
+ * so only the '.json' suffix must be removed.
+ */
+export function docIdFromFileName(fileName: string): string {
+    return fileName.endsWith('.json') ? fileName.slice(0, -'.json'.length) : fileName;
 }

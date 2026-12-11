@@ -6,6 +6,7 @@ import {
     RxReplicationState,
     startReplicationOnLeaderShip
 } from '../replication/index.ts';
+import { openStreamWhileStarted } from '../replication/replication-helper.ts';
 import type {
     ById,
     ReplicationPullOptions,
@@ -116,30 +117,19 @@ export function replicateAppwrite<RxDocType>(
     } : undefined;
 
     const replicationPrimitivesPush: ReplicationPushOptions<RxDocType> | undefined = options.push ? {
+        ...options.push,
         async handler(
             rows: RxReplicationWriteToMasterRow<RxDocType>[]
         ) {
-            let query: string;
-
             // inserts will conflict on write
             const nonInsertRows = rows.filter(row => row.assumedMasterState);
             const updateDocsInDbById = new Map<string, RxDocType>();
             if (nonInsertRows.length > 0) {
-                if (nonInsertRows.length > 1) {
-                    query = Query.or(
-                        nonInsertRows.map(row => {
-                            const id: string = (row.newDocumentState as any)[primaryKey];
-                            return Query.equal('$id', id);
-                        })
-                    );
-                } else {
-                    const id: string = (nonInsertRows[0].newDocumentState as any)[primaryKey];
-                    query = Query.equal('$id', id);
-                }
+                const ids: string[] = nonInsertRows.map(row => (row.newDocumentState as any)[primaryKey]);
                 const updateDocsOnServer = await databases.listDocuments(
                     options.databaseId,
                     options.collectionId,
-                    [query]
+                    [Query.equal('$id', ids), Query.limit(ids.length)]
                 );
                 updateDocsOnServer.documents.forEach((doc: any) => {
                     const docDataInDb = appwriteDocToRxDB<RxDocType>(doc, primaryKey, options.deletedField);
@@ -238,9 +228,7 @@ export function replicateAppwrite<RxDocType>(
      * Subscribe to changes for the pull.stream$
      */
     if (options.live && options.pull) {
-        const startBefore = replicationState.start.bind(replicationState);
-        const cancelBefore = replicationState.cancel.bind(replicationState);
-        replicationState.start = () => {
+        openStreamWhileStarted(replicationState, () => {
             const channel = 'databases.' + options.databaseId + '.collections.' + options.collectionId + '.documents';
             const unsubscribe = options.client.subscribe(
                 channel,
@@ -256,12 +244,8 @@ export function replicateAppwrite<RxDocType>(
 
                 }
             );
-            replicationState.cancel = () => {
-                unsubscribe();
-                return cancelBefore();
-            };
-            return startBefore();
-        };
+            return unsubscribe;
+        });
     }
 
     startReplicationOnLeaderShip(options.waitForLeadership, replicationState);

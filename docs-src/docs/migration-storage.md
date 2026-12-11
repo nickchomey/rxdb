@@ -5,6 +5,8 @@ description: Effortlessly migrate your data between storages in RxDB using the S
 image: /headers/migration-storage.jpg
 ---
 
+import {Faq, FaqItem} from '@site/src/components/faq';
+
 # Storage Migration
 
 The storage migration plugin can be used to migrate all data from one existing RxStorage into another. This is useful when:
@@ -48,7 +50,9 @@ await migrateStorage({
     oldDatabaseName: 'myOldDatabaseName',
     oldStorage: getRxStorageLocalstorage(), // RxStorage of the old database
     batchSize: 500, // batch size
-    parallel: false, // <- true if it should migrate all collections in parallel. False (default) if should migrate in serial
+    // true: migrate all collections in parallel
+    // false (default): migrate in serial
+    parallel: false,
     afterMigrateBatch: (input: AfterMigrateBatchHandlerInput) => {
         console.log('storage migration: batch processed');
     }
@@ -63,6 +67,24 @@ Only collections that exist in the new database at the time you call migrateStor
 
 This allows you to selectively migrate only certain collections if desired, by choosing which collections to define before invoking `migrateStorage()`.
 :::
+
+## Migrate Encrypted Collections
+
+When a collection has `encrypted` fields, you have to wrap the `oldStorage` with the same [encryption](./encryption.md) plugin that the old database used. The old storage is opened with the `password` of the new database, so the new database must be created with the same password as the old one.
+
+```ts
+import {
+    wrappedKeyEncryptionCryptoJsStorage
+} from 'rxdb/plugins/encryption-crypto-js';
+
+await migrateStorage({
+    database: db as any,
+    oldDatabaseName: 'myOldDatabaseName',
+    oldStorage: wrappedKeyEncryptionCryptoJsStorage({
+        storage: getRxStorageLocalstorage()
+    })
+});
+```
 
 ## Migrate from a previous RxDB major version
 
@@ -81,7 +103,10 @@ Then you can run the migration by providing the old storage:
 ```ts
 /* ... */
 import { migrateStorage } from 'rxdb/plugins/migration-storage';
-import { getRxStorageLocalstorage } from 'rxdb-old/plugins/storage-localstorage'; // <- import from the old RxDB version
+// import from the old RxDB version
+import {
+    getRxStorageLocalstorage
+} from 'rxdb-old/plugins/storage-localstorage';
 
 await migrateStorage({
     database: db as any,
@@ -101,9 +126,9 @@ await migrateStorage({
 /* ... */
 ```
 
-## Disable Version Check on [RxDB Premium 👑](/premium/)
+## Disable Version Check on [RxDB Premium <PremiumIcon />](/premium/)
 
-RxDB Premium has a check in place that ensures that you do not accidentally use the wrong RxDB core and 👑 Premium version together which could break your database state. 
+RxDB Premium has a check in place that ensures that you do not accidentally use the wrong RxDB core and <PremiumIcon /> Premium version together which could break your database state. 
 This can be a problem during migrations where you have multiple versions of RxDB in use and it will throw the error `Version mismatch detected`.
 You can disable that check by importing and running the `disableVersionCheck()` function from RxDB Premium.
 
@@ -132,8 +157,10 @@ disableVersionCheck();
 
 ## FAQ
 
-<details>
-<summary>What is storage migration and how to run schema migrations in PouchDB vs RxDB?</summary>
+<Faq>
+<FaqItem question="What is storage migration and how to run schema migrations in PouchDB vs RxDB?">
 
 Storage migration involves physically shifting all existing documents from one underlying RxStorage adapter (e.g., IndexedDB) into an entirely different storage engine (e.g., SQLite), often required during platform upgrades. Unlike PouchDB which lacked robust native migration rails, **[RxDB](./rx-database.md)** enforces distinct boundaries between structural Data Migrations (changing schema formats via the `migrationStrategy` map) and underlying Storage Migrations (`migrateStorage()`). These two distinct mechanisms must *never* be executed simultaneously.
-</details>
+
+</FaqItem>
+</Faq>

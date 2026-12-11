@@ -5,17 +5,16 @@ description: Level up your Vue projects with RxDB. Build real-time, resilient, a
 image: /headers/vue-database.jpg
 ---
 
+import {Faq, FaqItem} from '@site/src/components/faq';
+import {CenteredImage} from '@site/src/components/centered-image';
+
 # RxDB as a Database in a Vue Application
 
 In the modern web ecosystem, [Vue](https://vuejs.org/) has become a leading choice for building highly performant, reactive single-page applications (SPAs). However, while Vue excels at managing and updating the user interface, robust and efficient data handling also plays a pivotal role in delivering a great user experience. Enter [RxDB](https://rxdb.info/), a reactive JavaScript database that runs in the browser (and beyond), offering significant capabilities such as offline-first data handling, real-time synchronization, and straightforward integration with Vue's reactivity system.
 
 This article explores how RxDB works, why it's a perfect match for Vue, and how you can leverage it to build more engaging, performant, and data-resilient Vue applications.
 
-<center>
-    <a href="https://rxdb.info/">
-        <img src="/files/logo/rxdb_javascript_database.svg" alt="JavaScript Vue Database" width="220" />
-    </a>
-</center>
+<RxdbLogo alt="JavaScript Vue Database" />
 
 ## Why Vue Applications Need a Database
 Vue is renowned for its lightweight core and flexible architecture centered around reactive state management and reusable components. However, modern Vue applications often require:
@@ -37,7 +36,29 @@ RxDB - short for Reactive Database - is built on the principle of combining [NoS
 5. **Observable Queries**: Automatically refresh the result set when documents in your queried collection change.
 
 ### RxDB vs. Other Vue Database Options
-Compared to traditional approaches - like raw IndexedDB or local storage - RxDB adds a powerful, reactive layer that simplifies your data flow. While tools like Vuex or Pinia are great for state management, they are not fully fledged databases with features like replication, conflict resolution, and offline persistence. RxDB bridges the gap by providing an integrated data handling solution tailor-made for modern, data-intensive Vue applications.
+Compared to traditional approaches - like raw IndexedDB or local storage - RxDB adds a powerful, reactive layer that simplifies your data flow. While tools like Vuex or Pinia are great for state management, they are not fully fledged databases with features like [replication](../replication.md), conflict resolution, and offline persistence. RxDB bridges the gap by providing an integrated data handling solution tailor-made for modern, data-intensive Vue applications.
+
+## Vue and SQLite {#vue-vs-sqlite}
+
+Vue and SQLite are not alternatives. Vue is a framework that renders the user interface. SQLite is a database engine that stores data. A search for "Vue vs SQLite" is in most cases the question of how a Vue app stores its data and if SQLite is the right place for it. There are three ways to combine them:
+
+- **SQLite on the server.** The Vue app sends HTTP requests to a backend, and the backend stores the data in SQLite or in another SQL database. The app needs a connection for each read and write.
+- **SQLite in the browser.** SQLite can be compiled to WebAssembly and run inside the Vue app. The compiled WebAssembly file has [about 938.9 kB](https://sqlite.org/download.html) that the browser has to download before the first query. The [storage comparison](./localstorage-indexeddb-cookies-opfs-sqlite-wasm.md) has measured read and write times.
+- **SQLite in a hybrid app.** When the Vue app is packaged with [Capacitor](../capacitor-database.md) or [Ionic](./ionic-database.md), a plugin gives it access to the native SQLite of the device.
+
+In all three cases SQLite answers a query once. It does not tell a component when the result has changed, so the app has to run the query again and update the reactive state by hand.
+
+| | SQLite in a Vue app | RxDB in a Vue app |
+|:--- |:--- |:--- |
+| **Data model** | Tables and rows | JSON documents with a [schema](../rx-schema.md) |
+| **Queries** | SQL strings | [Mango queries](../rx-query.md) as JSON objects |
+| **UI updates when data changes** | Run the query again by hand | Queries are observable and emit new results |
+| **Multiple browser tabs** | Not coordinated by SQLite | Changes are shared between tabs |
+| **Sync with a backend** | Not included | [Sync Engine](../replication.md) for any backend |
+| **Storage in the browser** | A WebAssembly build on top of OPFS or IndexedDB | [localStorage](../rx-storage-localstorage.md), [IndexedDB](../rx-storage-indexeddb.md), or [OPFS](../rx-storage-opfs.md) |
+| **Storage in a hybrid app** | Native SQLite through a plugin | The same native SQLite, through the [SQLite storage](../rx-storage-sqlite.md) |
+
+Use SQLite directly when your data is relational and you want to write SQL with joins. Use RxDB when the Vue app has to show live data, work offline, and sync with a backend. In a hybrid app this is not an either-or decision, because RxDB can store its documents in SQLite.
 
 ## Getting Started with RxDB
 Let's break down the essentials for using RxDB within a Vue application.
@@ -61,7 +82,7 @@ import { getRxStorageLocalstorage } from 'rxdb/plugins/storage-localstorage';
 
 export async function initDatabase() {
   const db = await createRxDatabase({
-    name: 'heroesdb',
+    name: 'tododb',
     storage: getRxStorageLocalstorage(),
     password: 'myPassword',    // optional encryption password
     multiInstance: true,       // multi-tab support
@@ -69,17 +90,23 @@ export async function initDatabase() {
   });
 
   await db.addCollections({
-    hero: {
+    todos: {
       schema: {
-        title: 'hero schema',
+        title: 'todo schema',
         version: 0,
         primaryKey: 'id',
         type: 'object',
         properties: {
           id: { type: 'string', maxLength: 100 },
           name: { type: 'string' },
-          healthpoints: { type: 'number' }
-        }
+          priority: {
+            type: 'integer',
+            minimum: 0,
+            maximum: 10,
+            multipleOf: 1
+          }
+        },
+        required: ['id', 'name', 'priority']
       }
     }
   });
@@ -92,41 +119,41 @@ After creating the RxDB instance, you can share it across your application (for 
 
 ## Vue Reactivity and RxDB Observables
 
-RxDB queries return RxJS observables (`.$`). Vue can automatically update components when data changes if you manually subscribe and store results in Vue refs/reactive objects, or if you use RxDB's [custom reactivity for Vue](../reactivity.md).
+RxDB queries return RxJS observables (`.$`). Vue can automatically update components when data changes if you manually subscribe and store results in Vue refs/reactive objects, or if you use RxDB's [custom reactivity for Vue](../reactivity.md). The guide on [using RxDB with Vue](../vue.md) shows the full setup with a database plugin and refs.
 
 **Example with Vue 3 Composition API:**
 
 ```js
-// HeroList.vue
+// TodoList.vue
 <script setup>
 import { ref, onMounted } from 'vue';
 import { initDatabase } from '@/db';
 
-const heroes = ref([]);
+const todos = ref([]);
 let db;
 
 onMounted(async () => {
   db = await initDatabase();
 
   // Subscribe to an RxDB query
-  db.hero
+  db.todos
     .find({
       selector: {
-        healthpoints: { $gt: 0 }
+        priority: { $gt: 0 }
       },
       sort: [{ name: 'asc' }]
     })
     .$ // the dot-$ is an observable that emits whenever the query results change
-    .subscribe((newHeroes) => {
-      heroes.value = newHeroes;
+    .subscribe((newTodos) => {
+      todos.value = newTodos;
     });
 });
 </script>
 
 <template>
   <ul>
-    <li v-for="hero in heroes" :key="hero.id">
-      {{ hero.name }} - HP: {{ hero.healthpoints }}
+    <li v-for="todo in todos" :key="todo.id">
+      {{ todo.name }} - Priority: {{ todo.priority }}
     </li>
   </ul>
 </template>
@@ -134,7 +161,7 @@ onMounted(async () => {
 
 ## Different RxStorage Layers for RxDB
 
-RxDB supports multiple storage backends - called "RxStorage layers" - giving you flexibility in how data is persisted:
+RxDB supports multiple storage backends - called "[RxStorage](../rx-storage.md) layers" - giving you flexibility in how data is persisted:
 
 - [LocalStorage RxStorage](../rx-storage-localstorage.md): Uses the browsers localstorage API.
 - [IndexedDB RxStorage](../rx-storage-indexeddb.md): Direct usage of native IndexedDB.
@@ -148,7 +175,7 @@ Choose the storage option that best aligns with your Vue application's requireme
 
 RxDB champions an offline-first approach: data is kept locally so that your Vue app remains usable, even without internet. When connectivity is restored, RxDB ensures your local changes synchronize to the server, resolving conflicts as necessary.
 
-<p align="center"><img src="../files/database-replication.png" alt="database replication" width="200" /></p>
+<CenteredImage src="../files/database-replication.png" alt="database replication" width={200} height={200} />
 
 
 - [Real-Time Synchronization](./realtime-database.md): With RxDB's replication plugins, any local change can be instantly pushed to a remote endpoint while pulling down remote changes to ensure consistency.
@@ -158,7 +185,7 @@ RxDB champions an offline-first approach: data is kept locally so that your Vue 
 ## Advanced RxDB Features and Techniques
 
 ### Offline-First Approach
-Vue applications can seamlessly function offline by leveraging RxDB's local database storage. The moment the network is restored, all unsynced data is pushed to the server. This capability is particularly beneficial for Progressive Web Apps (PWAs) and scenarios with spotty connectivity.
+Vue applications can seamlessly function offline by leveraging RxDB's [local database](./local-database.md) storage. The moment the network is restored, all unsynced data is pushed to the server. This capability is particularly beneficial for Progressive Web Apps (PWAs) and scenarios with spotty connectivity.
 
 ### Observable Queries and Change Streams
 Beyond simply returning data, RxDB queries emit observables that respond to any change in the underlying documents. This real-time approach can drastically simplify state management, since updates flow directly into your Vue components without additional manual wiring.
@@ -175,7 +202,7 @@ This [optimization](../key-compression.md) shortens field names in stored JSON d
 ### Multi-Tab Support
 If your users open multiple tabs of your Vue application, RxDB ensures data is synchronized across all instances in real time. Changes made in one tab are immediately reflected in others, creating a unified user experience.
 
-<p align="center"> <img src="../files/multiwindow.gif" alt="multi tab support" width="450" /> </p>
+<CenteredImage src="../files/multiwindow.gif" alt="multi tab support" width={450} height={284} />
 
 
 ## Best Practices for Using RxDB in Vue
@@ -192,11 +219,23 @@ Here are some recommendations to get the most out of RxDB in your Vue projects:
 
 ## FAQ
 
-<details>
-<summary>How to safely access LocalStorage or IndexedDB in a Vue.js project?</summary>
+<Faq>
+<FaqItem question="Vue vs SQLite: what is the difference?">
 
-Accessing raw standard LocalStorage or IndexedDB inside Vue components directly creates synchronization and lifecycle vulnerabilities. Instead, you safely access browser storage by initializing a specialized local-first database like **[RxDB](https://rxdb.info)**. RxDB provides cross-tab synchronization bindings, robust event routing, and integrates flawlessly into Vue 3's Composition API by exposing query results as reactive arrays you can strictly monitor with local `ref()` variables.
-</details>
+Vue is a frontend framework and SQLite is a database engine, so one does not replace the other. An Vue app can use SQLite on the server behind an API, as a WebAssembly build in the browser, or as native SQLite in a Capacitor or Ionic app. SQLite does not notify the UI when data changes. **[RxDB](https://rxdb.info/)** is a database that is made for the client side: its queries are observable and it syncs with a backend. The section [Vue and SQLite](#vue-vs-sqlite) compares both.
+
+</FaqItem>
+<FaqItem question="Can I use SQLite in a Vue app?">
+
+Yes. In the browser you load a WebAssembly build of SQLite, which has [about 938.9 kB](https://sqlite.org/download.html). In a Capacitor or Ionic app you use a SQLite plugin. RxDB can run on that native SQLite with the [SQLite storage](../rx-storage-sqlite.md), so you get observable queries and replication with SQLite as the storage engine.
+
+</FaqItem>
+<FaqItem question="How to safely access LocalStorage or IndexedDB in a Vue.js project?">
+
+Accessing raw standard LocalStorage or IndexedDB inside Vue components directly creates synchronization and lifecycle vulnerabilities. Instead, you safely access [browser storage](./browser-storage.md) by initializing a specialized local-first database like **[RxDB](https://rxdb.info)**. RxDB provides cross-tab synchronization bindings, robust event routing, and integrates flawlessly into Vue 3's Composition API by exposing query results as reactive arrays you can strictly monitor with local `ref()` variables.
+
+</FaqItem>
+</Faq>
 
 ## Follow Up
 

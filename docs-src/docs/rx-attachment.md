@@ -6,6 +6,8 @@ image: /headers/rx-attachment.jpg
 ---
 
 import { DefaultCompressibleTypes } from '@site/src/components/default-compressible-types';
+import {DocsAnimation} from '@site/src/components/docs-animation';
+import {AttachmentsMail} from '@site/src/components/animations/attachments-mail';
 
 # Attachments
 
@@ -14,12 +16,16 @@ Attachments are binary data files that can be attachment to an `RxDocument`, lik
 Using attachments instead of adding the data to the normal document, ensures that you still have a good **performance** when querying and writing documents, even when a big amount of data, like an image file has to be stored.
 
 - You can store string, binary files, images and whatever you want side by side with your documents.
-- Deleted documents automatically loose all their attachments data.
-- Not all replication plugins support the replication of attachments.
+- Deleted documents automatically lose all their attachments data.
+- Not all [replication](./replication.md) plugins support the replication of attachments.
 - Attachments can be stored [encrypted](./encryption.md).
 
 Internally, attachment data is stored as `Blob` objects. Blob is the canonical internal type because it is immutable, carries MIME type metadata via `Blob.type`, provides synchronous size via `Blob.size`, and is [structured-cloneable](https://developer.mozilla.org/en-US/docs/Web/API/Web_Workers_API/Structured_clone_algorithm) (works with Worker/Electron `postMessage` and IndexedDB). Conversion to `ArrayBuffer` only happens at system boundaries that require it: encryption (Web Crypto), compression (CompressionStream), digest hashing, and WebSocket serialization.
 
+
+<DocsAnimation subtitle="Binary files attached to a document">
+<AttachmentsMail />
+</DocsAnimation>
 
 ## Add the attachments plugin
 
@@ -47,7 +53,9 @@ const mySchema = {
         // .
     },
     attachments: {
-        encrypted: true // if true, the attachment-data will be encrypted with the db-password
+        // if true, the attachment-data will be
+        // encrypted with the db-password
+        encrypted: true
     }
 };
 
@@ -69,7 +77,8 @@ const attachment = await myDocument.putAttachment(
     {
         id: 'cat.txt',     // (string) name of the attachment
         data: createBlob('meowmeow', 'text/plain'),   // (Blob) data of the attachment
-        type: 'text/plain'    // (string) type of the attachment-data like 'image/jpeg'
+        type: 'text/plain'   // (string) type of the attachment
+                            // data like 'image/jpeg'
     }
 );
 ```
@@ -131,7 +140,7 @@ const attachments = myDocument.allAttachments();
 
 ## allAttachments$
 
-Gets an Observable which emits a stream of all attachments from the document. Re-emits each time an attachment gets added or removed from the RxDocument.
+Gets an Observable which emits a stream of all attachments from the document. Re-emits each time an attachment gets added, replaced, or removed from the [RxDocument](./rx-document.md). Writes that only change other fields of the document do not emit.
 
 ```javascript
 const all = [];
@@ -167,10 +176,6 @@ The hash of the attachments data as `string`.
 :::note
 The digest is NOT calculated by RxDB, instead it is calculated by the RxStorage. The only guarantee is that the digest will change when the attachments data changes.
 :::
-
-### rev
-
-The revision-number of the attachment as `number`.
 
 ### remove()
 
@@ -255,9 +260,9 @@ This option works with `upsert()`, `bulkUpsert()`, and `incrementalUpsert()`.
 
 
 
-# Attachment compression
+## Attachment compression {#attachment-compression}
 
-Storing many attachments can be a problem when the disc space of the device is exceeded.
+Storing many attachments can be a problem when the disk space of the device is exceeded.
 Therefore it can make sense to compress the attachments before storing them in the [RxStorage](./rx-storage.md).
 With the `attachments-compression` plugin you can compress the attachments data on write and decompress it on reads.
 This happens internally and will not change how you use the API. The compression is run with the [Compression Streams API](https://developer.mozilla.org/en-US/docs/Web/API/Compression_Streams_API) which is only supported on [newer browsers](https://caniuse.com/?search=compressionstream).
@@ -294,10 +299,14 @@ const mySchema = {
         // ..
     },
     attachments: {
-        compression: 'deflate',  // <- Specify the compression mode here. OneOf ['deflate', 'gzip']
+        // Specify the compression mode.
+        // OneOf ['deflate', 'gzip']
+        compression: 'deflate',
 
         // Optional: override which MIME types get compressed.
-        // Supports wildcard prefix matching (e.g. 'text/*' matches 'text/plain', 'text/html', etc.).
+        // Supports wildcard prefix matching
+        // (e.g. 'text/*' matches 'text/plain',
+        // 'text/html', etc.).
         // If omitted, a built-in default list of compressible types is used.
         compressibleTypes: [
             'text/*',

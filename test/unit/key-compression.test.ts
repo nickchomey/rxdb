@@ -2,7 +2,7 @@
  * this test is for the keycompression-capabilities of rxdb
  */
 import assert from 'assert';
-import config, { describeParallel } from './config.ts';
+import config from './config.ts';
 
 
 import {
@@ -20,7 +20,14 @@ import {
     toTypedRxJsonSchema,
     ExtractDocumentTypeFromTypedRxJsonSchema,
     MangoQuery,
+    addRxPlugin,
+    clone,
+    createBlob,
+    fillWithDefaultSettings,
+    normalizeMangoQuery,
+    now
 } from '../../plugins/core/index.mjs';
+import { RxDBAttachmentsPlugin } from '../../plugins/attachments/index.mjs';
 import {
     wrappedKeyCompressionStorage
 } from '../../plugins/key-compression/index.mjs';
@@ -37,7 +44,8 @@ import { replicateRxCollection } from '../../plugins/replication/index.mjs';
 import type { SimpleHumanDocumentType } from '../../src/plugins/test-utils/schema-objects.ts';
 
 
-describeParallel('key-compression.test.js', () => {
+describe('key-compression.test.js', () => {
+    addRxPlugin(RxDBAttachmentsPlugin);
     async function getCollection() {
         const db = await createRxDatabase<{ human: RxCollection<HumanDocumentType>; }>({
             name: randomToken(10),
@@ -85,6 +93,43 @@ describeParallel('key-compression.test.js', () => {
             assert.strictEqual((storageDoc as any)['|a'], docData.firstName);
             c.database.close();
         });
+        it('should keep the id of an attachment that starts with the compression flag', async () => {
+            if (!config.storage.hasAttachments || !config.storage.hasPersistence) {
+                return;
+            }
+            const dbName = randomToken(10);
+            const schema = clone(enableKeyCompression(human));
+            schema.attachments = {};
+            const createDatabase = async () => {
+                const database = await createRxDatabase<{ human: RxCollection<HumanDocumentType>; }>({
+                    name: dbName,
+                    storage: wrappedKeyCompressionStorage({
+                        storage: config.storage.getStorage()
+                    }),
+                    multiInstance: false
+                });
+                await database.addCollections({ human: { schema } });
+                return database;
+            };
+            const db = await createDatabase();
+            const doc = await db.human.insert(schemaObjects.humanData('foobar'));
+            await doc.putAttachment({
+                id: '|a',
+                data: createBlob('meow', 'text/plain'),
+                type: 'text/plain'
+            });
+
+            const storageDocs = await db.human.storageInstance.findDocumentsById(['foobar'], false);
+            assert.deepStrictEqual(Object.keys(storageDocs[0]._attachments), ['|a']);
+            await db.close();
+
+            const db2 = await createDatabase();
+            const docAfterReopen = await db2.human.findOne('foobar').exec(true);
+            assert.deepStrictEqual(docAfterReopen.allAttachments().map(a => a.id), ['|a']);
+            const attachment = ensureNotFalsy(docAfterReopen.getAttachment('|a'));
+            assert.strictEqual(await attachment.getStringData(), 'meow');
+            await db2.close();
+        });
         it('storage.schema should contain non-compressed schema', async () => {
             const c = await getCollection();
             const storageSchema = c.storageInstance.schema;
@@ -129,6 +174,52 @@ describeParallel('key-compression.test.js', () => {
             assert.strictEqual(doc.passportId, 'bbb');
 
             col.database.close();
+        });
+        it('a storage query with limit: 0 must return zero documents', async () => {
+            const storage = wrappedKeyCompressionStorage({
+                storage: config.storage.getStorage()
+            });
+            const schema = fillWithDefaultSettings(enableKeyCompression(human));
+            const storageInstance = await storage.createStorageInstance<HumanDocumentType>({
+                databaseInstanceToken: randomToken(10),
+                databaseName: randomToken(10),
+                collectionName: randomToken(10),
+                schema,
+                options: {},
+                multiInstance: false,
+                devMode: true
+            });
+            await storageInstance.bulkWrite(
+                ['aaa', 'bbb'].map(passportId => ({
+                    document: {
+                        passportId,
+                        firstName: passportId,
+                        lastName: passportId,
+                        age: 1,
+                        _deleted: false,
+                        _attachments: {},
+                        _rev: '1-' + passportId,
+                        _meta: {
+                            lwt: now()
+                        }
+                    }
+                })),
+                'key-compression-test'
+            );
+            const queries: MangoQuery<HumanDocumentType>[] = [
+                { selector: {}, limit: 0 },
+                { selector: {}, sort: [{ passportId: 'asc' }], skip: 1, limit: 0 },
+                { selector: { firstName: 'aaa' }, limit: 0 }
+            ];
+            for (const query of queries) {
+                const preparedQuery = prepareQuery(
+                    schema,
+                    normalizeMangoQuery(schema, query)
+                );
+                const result = await storageInstance.query(preparedQuery);
+                assert.deepStrictEqual(result.documents, [], JSON.stringify(query));
+            }
+            await storageInstance.remove();
         });
     });
     describe('replication', () => {
@@ -561,6 +652,114 @@ describeParallel('key-compression.test.js', () => {
             const result = await query.exec();
 
             assert.deepStrictEqual(result.map(d => d.passportId), ['1', '2']);
+            db.close();
+        });
+        it('should forward the query index hint through key compression', async () => {
+            /**
+             * The compressQuery() function from jsonschema-key-compression
+             * creates a new query object but does NOT copy the 'index' property.
+             * This means user-specified index hints are silently dropped
+             * when key compression is enabled.
+             */
+            let capturedQueryIndex: string[] | undefined;
+
+            const baseStorage = config.storage.getStorage();
+            const spyStorage: typeof baseStorage = Object.assign(
+                {},
+                baseStorage,
+                {
+                    async createStorageInstance<RxDocType>(params: any) {
+                        const instance = await baseStorage.createStorageInstance<RxDocType>(params);
+                        const originalQuery = instance.query.bind(instance);
+                        (instance as any).query = function (preparedQuery: any) {
+                            capturedQueryIndex = preparedQuery.query.index;
+                            return originalQuery(preparedQuery);
+                        };
+                        return instance;
+                    }
+                }
+            );
+
+            const schema: RxJsonSchema<{
+                passportId: string;
+                firstName: string;
+                lastName: string;
+                age: number;
+            }> = {
+                version: 0,
+                keyCompression: true,
+                primaryKey: 'passportId',
+                type: 'object',
+                properties: {
+                    passportId: {
+                        type: 'string',
+                        maxLength: 128,
+                    },
+                    firstName: {
+                        type: 'string',
+                        maxLength: 128,
+                    },
+                    lastName: {
+                        type: 'string',
+                        maxLength: 128,
+                    },
+                    age: {
+                        type: 'integer',
+                        minimum: 0,
+                        maximum: 150,
+                        multipleOf: 1
+                    }
+                },
+                required: [
+                    'passportId',
+                    'firstName',
+                    'lastName'
+                ],
+                indexes: [
+                    'firstName',
+                    'lastName',
+                    ['firstName', 'lastName']
+                ]
+            };
+
+            const db = await createRxDatabase({
+                name: randomToken(10),
+                storage: wrappedKeyCompressionStorage({ storage: spyStorage })
+            });
+            const collections = await db.addCollections({
+                humans: { schema }
+            });
+
+            await collections.humans.bulkInsert([
+                { passportId: '1', firstName: 'Alice', lastName: 'Smith', age: 30 },
+                { passportId: '2', firstName: 'Bob', lastName: 'Jones', age: 25 },
+                { passportId: '3', firstName: 'Charlie', lastName: 'Brown', age: 35 }
+            ]);
+
+            const result = await collections.humans.find({
+                selector: {
+                    firstName: { $eq: 'Alice' }
+                },
+                index: ['firstName']
+            }).exec();
+
+            assert.strictEqual(result.length, 1);
+            assert.strictEqual(result[0].passportId, '1');
+
+            // The captured index on the inner storage query should exist
+            // and should contain compressed field names.
+            assert.ok(
+                capturedQueryIndex,
+                'index hint must be forwarded to the inner storage query'
+            );
+
+            // Verify that the index contains compressed field names
+            // (not the original uncompressed ones).
+            assert.ok(
+                !capturedQueryIndex.includes('firstName'),
+                'compressed query index must not contain uncompressed field name "firstName"'
+            );
+
             db.close();
         });
     });

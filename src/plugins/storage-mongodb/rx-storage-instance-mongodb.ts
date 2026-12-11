@@ -44,7 +44,7 @@ import {
     ObjectId,
     ClientSession
 } from 'mongodb';
-import { categorizeBulkWriteRows } from '../../rx-storage-helper.ts';
+import { applySkipAndLimitToCount, categorizeBulkWriteRows } from '../../rx-storage-helper.ts';
 import {
     MONGO_ID_SUBSTITUTE_FIELDNAME,
     MONGO_OPTIONS_DRIVER_INFO,
@@ -109,7 +109,9 @@ export class RxStorageInstanceMongoDB<RxDocType> implements RxStorageInstance<
             const arIndex = isMaybeReadonlyArray(index) ? index.slice(0) : [index];
             return arIndex;
         });
-        indexes.push([this.inMongoPrimaryPath]);
+        if (!indexes.some(index => index.length === 1 && index[0] === this.inMongoPrimaryPath)) {
+            indexes.push([this.inMongoPrimaryPath]);
+        }
 
         this.mongoCollectionPromise = this.mongoDatabase.createCollection(collectionName)
             .then(async (mongoCollection: MongoCollection<any>) => {
@@ -277,7 +279,7 @@ export class RxStorageInstanceMongoDB<RxDocType> implements RxStorageInstance<
                                 returnDocument: 'before'
                             }
                         );
-                        if (!writeResult.ok) {
+                        if (!writeResult.value) {
                             const currentDocState = await this.findDocumentsById([docId], true);
                             const currentDoc = currentDocState[0];
                             // had insert conflict
@@ -322,10 +324,9 @@ export class RxStorageInstanceMongoDB<RxDocType> implements RxStorageInstance<
     ): Promise<RxDocumentData<RxDocType>[]> {
         this.runningOperations.next(this.runningOperations.getValue() + 1);
         const mongoCollection = await this.mongoCollectionPromise;
-        const primaryPath = this.primaryPath;
 
         const plainQuery: MongoQuerySelector<any> = {
-            [primaryPath]: {
+            [this.inMongoPrimaryPath]: {
                 $in: docIds
             }
         };
@@ -359,11 +360,15 @@ export class RxStorageInstanceMongoDB<RxDocType> implements RxStorageInstance<
         await this.writeQueue;
         const mongoCollection = await this.mongoCollectionPromise;
 
+        if (preparedQuery.query.limit === 0) {
+            this.runningOperations.next(this.runningOperations.getValue() - 1);
+            return { documents: [] };
+        }
         let query = mongoCollection.find(preparedQuery.mongoSelector);
         if (preparedQuery.query.skip) {
             query = query.skip(preparedQuery.query.skip);
         }
-        if (preparedQuery.query.limit) {
+        if (typeof preparedQuery.query.limit === 'number') {
             query = query.limit(preparedQuery.query.limit);
         }
         if (preparedQuery.query.sort) {
@@ -386,7 +391,7 @@ export class RxStorageInstanceMongoDB<RxDocType> implements RxStorageInstance<
         const count = await mongoCollection.countDocuments(preparedQuery.mongoSelector);
         this.runningOperations.next(this.runningOperations.getValue() - 1);
         return {
-            count,
+            count: applySkipAndLimitToCount(count, originalPreparedQuery.query),
             mode: 'fast'
         };
     }

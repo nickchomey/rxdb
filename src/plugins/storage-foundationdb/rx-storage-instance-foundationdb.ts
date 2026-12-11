@@ -66,6 +66,7 @@ export class RxStorageInstanceFoundationDB<RxDocType> implements RxStorageInstan
 
     public closed?: Promise<void>;
     private changes$: Subject<EventBulk<RxStorageChangeEvent<RxDocumentData<RxDocType>>, RxStorageDefaultCheckpoint>> = new Subject();
+    private writeQueue: Promise<any> = PROMISE_RESOLVE_VOID;
 
     constructor(
         public readonly storage: RxStorageFoundationDB,
@@ -79,7 +80,16 @@ export class RxStorageInstanceFoundationDB<RxDocType> implements RxStorageInstan
         this.primaryPath = getPrimaryFieldOfPrimaryKey(this.schema.primaryKey);
     }
 
-    async bulkWrite(
+    bulkWrite(
+        documentWrites: BulkWriteRow<RxDocType>[],
+        context: string
+    ): Promise<RxStorageBulkWriteResponse<RxDocType>> {
+        const ret = this.writeQueue.then(() => this._bulkWrite(documentWrites, context));
+        this.writeQueue = ret.catch(() => { });
+        return ret;
+    }
+
+    private async _bulkWrite(
         documentWrites: BulkWriteRow<RxDocType>[],
         context: string
     ): Promise<RxStorageBulkWriteResponse<RxDocType>> {
@@ -94,122 +104,120 @@ export class RxStorageInstanceFoundationDB<RxDocType> implements RxStorageInstan
          * so we have to batch up the writes.
          */
         const writeBatches = batchArray(documentWrites, FOUNDATION_DB_WRITE_BATCH_SIZE);
-        await Promise.all(
-            writeBatches.map(async (writeBatch) => {
-                let categorized: CategorizeBulkWriteRowsOutput<RxDocType> | undefined = null as any;
+        for (const writeBatch of writeBatches) {
+            let categorized: CategorizeBulkWriteRowsOutput<RxDocType> | undefined = null as any;
 
+            /**
+             * Pre-convert all attachment Blobs to Buffers before entering the transaction.
+             * This avoids holding the FDB transaction open during async Blob reads,
+             * which can trigger 'Transaction exceeds byte limit' or timeout errors.
+             */
+            const preConvertedBuffers = new Map<string, Buffer>();
+            await Promise.all(
+                writeBatch.flatMap(row => {
+                    const docId: string = (row.document as any)[this.primaryPath];
+                    const attachments: Record<string, any> = row.document._attachments;
+                    return Object.entries(attachments)
+                        .filter(([, att]) => att.data instanceof Blob)
+                        .map(async ([attId, att]) => {
+                            const buffer = Buffer.from(await att.data.arrayBuffer());
+                            preConvertedBuffers.set(attachmentMapKey(docId, attId), buffer);
+                        });
+                })
+            );
+
+            await dbs.root.doTransaction(async (tx: any) => {
+                const ids = writeBatch.map(row => (row.document as any)[this.primaryPath]);
+                const mainTx = tx.at(dbs.main.subspace);
+                const attachmentTx = tx.at(dbs.attachments.subspace);
+                const docsInDB = new Map<string, RxDocumentData<RxDocType>>();
                 /**
-                 * Pre-convert all attachment Blobs to Buffers before entering the transaction.
-                 * This avoids holding the FDB transaction open during async Blob reads,
-                 * which can trigger 'Transaction exceeds byte limit' or timeout errors.
+                 * This might be faster if fdb
+                 * any time adds a bulk-fetch-by-key method.
                  */
-                const preConvertedBuffers = new Map<string, Buffer>();
                 await Promise.all(
-                    writeBatch.flatMap(row => {
-                        const docId: string = (row.document as any)[this.primaryPath];
-                        const attachments: Record<string, any> = (row.document as any)._attachments || {};
-                        return Object.entries(attachments)
-                            .filter(([, att]) => att.data instanceof Blob)
-                            .map(async ([attId, att]) => {
-                                const buffer = Buffer.from(await att.data.arrayBuffer());
-                                preConvertedBuffers.set(attachmentMapKey(docId, attId), buffer);
-                            });
+                    ids.map(async (id) => {
+                        const doc = await mainTx.get(id);
+                        docsInDB.set(id, doc);
                     })
                 );
+                categorized = categorizeBulkWriteRows<RxDocType>(
+                    this,
+                    this.primaryPath as any,
+                    docsInDB,
+                    writeBatch,
+                    context
+                );
+                ret.error = ret.error.concat(categorized.errors);
 
-                await dbs.root.doTransaction(async (tx: any) => {
-                    const ids = writeBatch.map(row => (row.document as any)[this.primaryPath]);
-                    const mainTx = tx.at(dbs.main.subspace);
-                    const attachmentTx = tx.at(dbs.attachments.subspace);
-                    const docsInDB = new Map<string, RxDocumentData<RxDocType>>();
-                    /**
-                     * This might be faster if fdb
-                     * any time adds a bulk-fetch-by-key method.
-                     */
-                    await Promise.all(
-                        ids.map(async (id) => {
-                            const doc = await mainTx.get(id);
-                            docsInDB.set(id, doc);
-                        })
-                    );
-                    categorized = categorizeBulkWriteRows<RxDocType>(
-                        this,
-                        this.primaryPath as any,
-                        docsInDB,
-                        writeBatch,
-                        context
-                    );
-                    ret.error = ret.error.concat(categorized.errors);
+                // INSERTS
+                categorized.bulkInsertDocs.forEach(writeRow => {
+                    const docId: string = writeRow.document[this.primaryPath] as any;
 
-                    // INSERTS
-                    categorized.bulkInsertDocs.forEach(writeRow => {
-                        const docId: string = writeRow.document[this.primaryPath] as any;
+                    // insert document data
+                    mainTx.set(docId, writeRow.document);
 
-                        // insert document data
-                        mainTx.set(docId, writeRow.document);
-
-                        // insert secondary indexes
-                        Object.values(dbs.indexes).forEach(indexMeta => {
-                            const indexString = indexMeta.getIndexableString(writeRow.document as any);
-                            const indexTx = tx.at(indexMeta.db.subspace);
-                            indexTx.set(indexString, docId);
-                        });
-                    });
-                    // UPDATES
-                    categorized.bulkUpdateDocs.forEach((writeRow: BulkWriteRow<RxDocType>) => {
-                        const docId: string = writeRow.document[this.primaryPath] as any;
-
-                        // overwrite document data
-                        mainTx.set(docId, writeRow.document);
-
-                        // update secondary indexes
-                        Object.values(dbs.indexes).forEach(indexMeta => {
-                            const oldIndexString = indexMeta.getIndexableString(ensureNotFalsy(writeRow.previous));
-                            const newIndexString = indexMeta.getIndexableString(writeRow.document as any);
-                            if (oldIndexString !== newIndexString) {
-                                const indexTx = tx.at(indexMeta.db.subspace);
-                                indexTx.delete(oldIndexString);
-                                indexTx.set(newIndexString, docId);
-                            }
-                        });
-                    });
-
-                    // attachments
-                    // FoundationDB stores attachment data as raw binary Buffers.
-                    // Buffers were pre-converted from Blobs before the transaction started.
-                    for (const attachment of categorized.attachmentsAdd) {
-                        const key = attachmentMapKey(attachment.documentId, attachment.attachmentId);
-                        const buffer = preConvertedBuffers.get(key)!;
-                        attachmentTx.set(key, buffer);
-                    }
-                    for (const attachment of categorized.attachmentsUpdate) {
-                        const key = attachmentMapKey(attachment.documentId, attachment.attachmentId);
-                        const buffer = preConvertedBuffers.get(key)!;
-                        attachmentTx.set(key, buffer);
-                    }
-                    categorized.attachmentsRemove.forEach(attachment => {
-                        attachmentTx.delete(
-                            attachmentMapKey(attachment.documentId, attachment.attachmentId)
-                        );
+                    // insert secondary indexes
+                    Object.values(dbs.indexes).forEach(indexMeta => {
+                        const indexString = indexMeta.getIndexableString(writeRow.document as any);
+                        const indexTx = tx.at(indexMeta.db.subspace);
+                        indexTx.set(indexString, docId);
                     });
                 });
-                categorized = ensureNotFalsy(categorized);
-                /**
-                 * The events must be emitted AFTER the transaction
-                 * has finished.
-                 * Otherwise an observable changestream might cause a read
-                 * to a document that does not already exist outside of the transaction.
-                 */
-                if (categorized.eventBulk.events.length > 0) {
-                    const lastState = ensureNotFalsy(categorized.newestRow).document;
-                    categorized.eventBulk.checkpoint = {
-                        id: lastState[this.primaryPath],
-                        lwt: lastState._meta.lwt
-                    };
-                    this.changes$.next(categorized.eventBulk);
+                // UPDATES
+                categorized.bulkUpdateDocs.forEach((writeRow: BulkWriteRow<RxDocType>) => {
+                    const docId: string = writeRow.document[this.primaryPath] as any;
+
+                    // overwrite document data
+                    mainTx.set(docId, writeRow.document);
+
+                    // update secondary indexes
+                    Object.values(dbs.indexes).forEach(indexMeta => {
+                        const oldIndexString = indexMeta.getIndexableString(ensureNotFalsy(writeRow.previous));
+                        const newIndexString = indexMeta.getIndexableString(writeRow.document as any);
+                        if (oldIndexString !== newIndexString) {
+                            const indexTx = tx.at(indexMeta.db.subspace);
+                            indexTx.delete(oldIndexString);
+                            indexTx.set(newIndexString, docId);
+                        }
+                    });
+                });
+
+                // attachments
+                // FoundationDB stores attachment data as raw binary Buffers.
+                // Buffers were pre-converted from Blobs before the transaction started.
+                for (const attachment of categorized.attachmentsAdd) {
+                    const key = attachmentMapKey(attachment.documentId, attachment.attachmentId);
+                    const buffer = preConvertedBuffers.get(key)!;
+                    attachmentTx.set(key, buffer);
                 }
-            })
-        );
+                for (const attachment of categorized.attachmentsUpdate) {
+                    const key = attachmentMapKey(attachment.documentId, attachment.attachmentId);
+                    const buffer = preConvertedBuffers.get(key)!;
+                    attachmentTx.set(key, buffer);
+                }
+                categorized.attachmentsRemove.forEach(attachment => {
+                    attachmentTx.delete(
+                        attachmentMapKey(attachment.documentId, attachment.attachmentId)
+                    );
+                });
+            });
+            categorized = ensureNotFalsy(categorized);
+            /**
+             * The events must be emitted AFTER the transaction
+             * has finished.
+             * Otherwise an observable changestream might cause a read
+             * to a document that does not already exist outside of the transaction.
+             */
+            if (categorized.eventBulk.events.length > 0) {
+                const lastState = ensureNotFalsy(categorized.newestRow).document;
+                categorized.eventBulk.checkpoint = {
+                    id: lastState[this.primaryPath],
+                    lwt: lastState._meta.lwt
+                };
+                this.changes$.next(categorized.eventBulk);
+            }
+        }
 
 
         return ret;

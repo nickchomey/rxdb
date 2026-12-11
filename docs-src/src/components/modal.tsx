@@ -1,78 +1,107 @@
-// Modal.tsx
-import React, { forwardRef } from 'react';
-import type { ModalProps as AntdModalProps } from 'antd';
-import { Modal as AntdModal } from 'antd';
+import React, { useEffect, useId, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { IconClose } from './icons/close';
 import { triggerTrackingEvent } from './trigger-event';
 
-export interface ModalProps
-    extends Omit<AntdModalProps, 'closeIcon' | 'rootClassName'> {
-    /** Extra class applied to the modal root for styling hooks */
-    className?: string;
+export type ModalProps = {
+    open: boolean;
+    onCancel?: (event: React.SyntheticEvent) => void;
     title?: string;
-}
+    /**
+     * Width of the dialog, 'auto' makes it as wide as its content.
+     * [default=520]
+     */
+    width?: number | string;
+    style?: React.CSSProperties;
+    /** Extra class applied to the dialog for styling hooks */
+    className?: string;
+    children?: React.ReactNode;
+};
 
-export const Modal = forwardRef<HTMLDivElement, ModalProps>(function RxModal(
+/**
+ * Modal based on the native <dialog> element.
+ * showModal() puts the dialog into the top layer, so it renders above
+ * all other content, traps the focus and closes on Escape.
+ * It is rendered into document.body so that it does not inherit styles
+ * from the component that opens it, for example the markdown styles of a docs page.
+ * The content is rendered lazily on the first open and kept mounted afterwards
+ * so that iframes keep their state when the modal is reopened.
+ */
+export function Modal(
     {
-        centered = true,
-        maskClosable = false,
-        footer = null,
-        styles,
-        className,
+        open,
+        onCancel,
         // use invisible space as default to ensure h3 is still in full height
-        title = '‎',
-        children,
-        ...rest
-    },
-    ref
+        title = '\u200e',
+        width = 520,
+        style,
+        className,
+        children
+    }: ModalProps
 ) {
-    return (
-        <AntdModal
-            ref={ref as any}
-            centered={centered}
-            maskClosable={maskClosable}
-            footer={footer}
-            // keep AntD's default width; don't set `width`
-            rootClassName={['my-modal', className].filter(Boolean).join(' ')}
-            styles={{
-                content: {
-                    borderRadius: 0,
-                    backgroundColor: 'var(--bg-color)',
-                    color: 'white',
-                    fontWeight: 700,
-                    padding: 16,
-                    paddingTop: 12,
-                    width: '90vw',
-                    maxWidth: '100%',
-                    maxHeight: '90vh'
-                },
-                header: { margin: 0, padding: '16px 20px', borderBottom: '1px solid #f0f0f0' },
-                body: { padding: 0 },
-                footer: { padding: 16 },
-                ...styles,
+    const dialogRef = useRef<HTMLDialogElement>(null);
+    const titleId = useId();
+    const [hasOpened, setHasOpened] = useState(open);
+
+    useEffect(() => {
+        if (open) {
+            setHasOpened(true);
+        }
+    }, [open]);
+
+    useEffect(() => {
+        const dialog = dialogRef.current;
+        if (!dialog) {
+            return;
+        }
+        if (open && !dialog.open) {
+            dialog.showModal();
+            // focus the dialog itself instead of its first button, Tab then moves into it
+            dialog.focus();
+        } else if (!open && dialog.open) {
+            dialog.close();
+        }
+    }, [open, hasOpened]);
+
+    if (!hasOpened || typeof document === 'undefined') {
+        return null;
+    }
+
+    return createPortal(
+        <dialog
+            ref={dialogRef}
+            className={['my-modal', 'rxui-modal', className].filter(Boolean).join(' ')}
+            style={{ width: width === 'auto' ? 'fit-content' : width, ...style }}
+            aria-labelledby={titleId}
+            tabIndex={-1}
+            onCancel={(event) => {
+                // Escape key: let the parent update its state, it closes the dialog
+                event.preventDefault();
+                onCancel?.(event);
             }}
-            closeIcon={
-                <span
+            onClose={(event) => {
+                // the browser closed the dialog on its own, sync the parent state
+                if (open) {
+                    onCancel?.(event);
+                }
+            }}
+        >
+            <div className="my-modal__content">
+                <button
+                    type="button"
                     className="my-modal__close"
-                    style={{
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        width: 28,
-                        height: 28,
-                        borderRadius: 8,
-                    }}
+                    aria-label="Close"
+                    onClick={(event) => onCancel?.(event)}
                 >
                     <IconClose clickable />
-                </span>
-            }
-            {...rest}
-        >
-            <h3>{title}</h3>
-            {children}
-        </AntdModal>
+                </button>
+                <h3 id={titleId}>{title}</h3>
+                {children}
+            </div>
+        </dialog>,
+        document.body
     );
-});
+}
 
 
 export function IframeFormModal(props: {
@@ -85,19 +114,66 @@ export function IframeFormModal(props: {
      * e.g. 'buy_form' fires 'buy_form_loaded' on success and 'buy_form_error' on failure.
      */
     eventId?: string;
+    /**
+     * When provided, this event is fired once the visitor keeps keyboard
+     * focus inside the form iframe for 10 seconds. The form is a
+     * cross-origin iframe so we cannot observe typing; sustained focus is
+     * the closest measurable signal for "started filling the form" and
+     * separates it from an accidental single click.
+     */
+    focusEventType?: string;
 }) {
     const handleClose = () => {
         props.onClose();
     };
     const eventId = props.eventId;
+    const focusEventType = props.focusEventType;
+    const iframeRef = useRef<HTMLIFrameElement>(null);
+
+    useEffect(() => {
+        if (!props.open || !focusEventType) {
+            return;
+        }
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const cancel = () => {
+            if (timer) {
+                clearTimeout(timer);
+                timer = undefined;
+            }
+        };
+        const onWindowBlur = () => {
+            // focus moved into the iframe (not to another tab/app)
+            if (document.activeElement === iframeRef.current && !document.hidden) {
+                cancel();
+                timer = setTimeout(() => {
+                    triggerTrackingEvent(focusEventType, 1, 1);
+                }, 10 * 1000);
+            }
+        };
+        const onVisibilityChange = () => {
+            if (document.hidden) {
+                cancel();
+            }
+        };
+        window.addEventListener('blur', onWindowBlur);
+        window.addEventListener('focus', cancel);
+        document.addEventListener('visibilitychange', onVisibilityChange);
+        return () => {
+            cancel();
+            window.removeEventListener('blur', onWindowBlur);
+            window.removeEventListener('focus', cancel);
+            document.removeEventListener('visibilitychange', onVisibilityChange);
+        };
+    }, [props.open, focusEventType]);
+
     return <Modal
-        className="modal-consulting-page"
+        className="modal-consulting-page rxui-iframe-form-modal"
         open={props.open}
         width={'auto'}
         onCancel={handleClose}
-        footer={null}
     >
         <iframe
+            ref={iframeRef}
             style={{
                 width: '100%',
                 height: '70vh',

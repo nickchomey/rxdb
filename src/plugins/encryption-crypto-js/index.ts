@@ -25,8 +25,12 @@ import {
     ensureNotFalsy,
     flatClone,
     getProperty,
-    setProperty
+    setProperty,
+    setOwnProperty,
+    showPremiumHintOnce,
+    PREMIUM_HINT_FOOTER
 } from '../../plugins/utils/index.ts';
+import type { PremiumHint } from '../../plugins/utils/index.ts';
 
 export const MINIMUM_PASSWORD_LENGTH: 8 = 8;
 
@@ -59,6 +63,19 @@ export type InternalStorePasswordDocType = InternalStoreDocType<{
     hash: string;
 }>;
 
+export const PREMIUM_HINT_ENCRYPTION: PremiumHint = {
+    id: 'encryption',
+    lines: [
+        '-------------- RxDB Premium hint: encryption ------------------------',
+        'You are using the encryption-crypto-js plugin https://rxdb.info/encryption.html?console=encryption ',
+        'It is based on the discontinued crypto-js library and stores unauthenticated AES-CBC.',
+        'Do not use it for security relevant data.',
+        'The encryption-web-crypto plugin from the Premium Plugins uses the native Web Crypto API',
+        'with authenticated AES-GCM and has faster document inserts:',
+        ' https://rxdb.info/premium/?console=encryption '
+    ].concat(PREMIUM_HINT_FOOTER)
+};
+
 export function wrappedKeyEncryptionCryptoJsStorage<Internals, InstanceCreationOptions>(
     args: {
         storage: RxStorage<Internals, InstanceCreationOptions>;
@@ -88,6 +105,9 @@ export function wrappedKeyEncryptionCryptoJsStorage<Internals, InstanceCreationO
                     });
                 }
                 const password = params.password;
+                if (params.devMode) {
+                    showPremiumHintOnce(PREMIUM_HINT_ENCRYPTION);
+                }
 
                 const schemaWithoutEncrypted: RxJsonSchema<RxDocumentData<RxDocType>> = clone(params.schema);
                 delete schemaWithoutEncrypted.encrypted;
@@ -97,12 +117,25 @@ export function wrappedKeyEncryptionCryptoJsStorage<Internals, InstanceCreationO
 
                 /**
                  * Encrypted data is always stored as string
-                 * so we have to change the schema to have "type": "string"
-                 * on encrypted fields.
+                 * so we have to replace the schema definition of
+                 * encrypted fields with just {type: 'string'}.
+                 * All type-specific keywords (properties, required,
+                 * items, maxLength, enum etc.) must be removed because
+                 * they do not apply to the encrypted ciphertext string.
                  */
-                ensureNotFalsy(params.schema.encrypted).forEach(key => {
-                    (schemaWithoutEncrypted as any).properties[key].type = 'string';
-                    delete (schemaWithoutEncrypted as any).properties[key].properties;
+                const encryptedPaths = ensureNotFalsy(params.schema.encrypted);
+                encryptedPaths.forEach(key => {
+                    const pathParts = key.split('.');
+                    if (pathParts.length === 1) {
+                        (schemaWithoutEncrypted as any).properties[key] = { type: 'string' };
+                    } else {
+                        // Navigate nested schema structure: properties.a.properties.b.properties.c
+                        let currentSchemaLevel: any = schemaWithoutEncrypted;
+                        for (let i = 0; i < pathParts.length - 1; i++) {
+                            currentSchemaLevel = currentSchemaLevel.properties[pathParts[i]];
+                        }
+                        currentSchemaLevel.properties[pathParts[pathParts.length - 1]] = { type: 'string' };
+                    }
                 });
 
                 const instance = await args.storage.createStorageInstance(
@@ -117,7 +150,7 @@ export function wrappedKeyEncryptionCryptoJsStorage<Internals, InstanceCreationO
 
                 async function modifyToStorage(docData: RxDocumentWriteData<RxDocType>) {
                     docData = cloneWithoutAttachments(docData);
-                    ensureNotFalsy(params.schema.encrypted)
+                    encryptedPaths
                         .forEach(path => {
                             const value = getProperty(docData, path);
                             if (typeof value === 'undefined') {
@@ -144,7 +177,7 @@ export function wrappedKeyEncryptionCryptoJsStorage<Internals, InstanceCreationO
                                     const encrypted = encryptString(base64, password);
                                     useAttachment.data = new Blob([encrypted], { type: useAttachment.type });
                                 }
-                                newAttachments[id] = useAttachment;
+                                setOwnProperty(newAttachments, id, useAttachment);
                             })
                         );
                         docData._attachments = newAttachments;
@@ -153,7 +186,7 @@ export function wrappedKeyEncryptionCryptoJsStorage<Internals, InstanceCreationO
                 }
                 function modifyFromStorage(docData: RxDocumentData<any>): Promise<RxDocumentData<RxDocType>> {
                     docData = cloneWithoutAttachments(docData);
-                    ensureNotFalsy(params.schema.encrypted)
+                    encryptedPaths
                         .forEach(path => {
                             const value = getProperty(docData, path);
                             if (typeof value === 'undefined') {
@@ -208,13 +241,13 @@ function cloneWithoutAttachments<T>(data: RxDocumentWriteData<T>): RxDocumentDat
 function validatePassword(password: string) {
     if (typeof password !== 'string') {
         throw newRxTypeError('EN1', {
-            password
+            passwordType: typeof password
         });
     }
     if (password.length < MINIMUM_PASSWORD_LENGTH) {
         throw newRxError('EN2', {
             minPassLength: MINIMUM_PASSWORD_LENGTH,
-            password
+            passwordLength: password.length
         });
     }
 }

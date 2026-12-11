@@ -11,6 +11,40 @@ export const DRIVE_MAX_PAGE_SIZE = 1000;
 export const DRIVE_MAX_BULK_SIZE = DRIVE_MAX_PAGE_SIZE / 4;
 export const FOLDER_MIME_TYPE = 'application/vnd.google-apps.folder';
 
+/**
+ * The id of the top level parent for the configured space.
+ * For 'appDataFolder' this is the literal 'appDataFolder' which Google Drive
+ * accepts as a parent id and in queries. For 'drive' it is the regular 'root'.
+ */
+export function driveRootParentId(
+    googleDriveOptions: GoogleDriveOptionsWithDefaults
+): string {
+    return googleDriveOptions.space === 'appDataFolder' ? 'appDataFolder' : 'root';
+}
+
+/**
+ * files.list only returns appDataFolder contents when spaces=appDataFolder
+ * is set, even when querying by an explicit parent id.
+ */
+export function applyDriveSpace(
+    googleDriveOptions: GoogleDriveOptionsWithDefaults,
+    params: URLSearchParams
+): void {
+    if (googleDriveOptions.space === 'appDataFolder') {
+        params.set('spaces', 'appDataFolder');
+    }
+}
+
+/**
+ * Same as applyDriveSpace() but for URLs that are built via string concatenation.
+ * Returns an empty string for the default 'drive' space.
+ */
+export function driveSpaceQuerySuffix(
+    googleDriveOptions: GoogleDriveOptionsWithDefaults
+): string {
+    return googleDriveOptions.space === 'appDataFolder' ? '&spaces=appDataFolder' : '';
+}
+
 export async function createFolder(
     googleDriveOptions: GoogleDriveOptionsWithDefaults,
     parentId: string = 'root',
@@ -69,13 +103,13 @@ export async function findFolder(
     parentId: string = 'root',
     folderName: string
 ): Promise<string | undefined> {
-    const query = "name = '" + folderName + "' and '" + parentId + "' in parents and trashed = false and mimeType = '" + FOLDER_MIME_TYPE + "'";
+    const query = "name = '" + escapeDriveQueryValue(folderName) + "' and '" + parentId + "' in parents and trashed = false and mimeType = '" + FOLDER_MIME_TYPE + "'";
     /**
      * We sort by createdTime ASC
      * so in case the same folder was created multiple times, we always pick the same
      * one which is the oldest one.
      */
-    const searchUrl = googleDriveOptions.apiEndpoint + '/drive/v3/files?fields=files(id,mimeType)&orderBy=createdTime asc&q=' + encodeURIComponent(query);
+    const searchUrl = googleDriveOptions.apiEndpoint + '/drive/v3/files?fields=files(id,mimeType)&orderBy=createdTime asc&q=' + encodeURIComponent(query) + driveSpaceQuerySuffix(googleDriveOptions);
     const searchResponse = await fetch(searchUrl, {
         method: 'GET',
         headers: {
@@ -106,7 +140,7 @@ export async function ensureFolderExists(
     folderPath: string
 ): Promise<string> {
     const parts = folderPath.split('/').filter(p => p.length > 0);
-    let parentId = 'root';
+    let parentId = driveRootParentId(googleDriveOptions);
     for (const part of parts) {
         const newParentId = await findFolder(googleDriveOptions, parentId, part);
         if (newParentId) {
@@ -156,31 +190,82 @@ export async function createEmptyFile(
      * after creating it.
      */
     const query = [
-        `name = '${fileName}'`,
+        `name = '${escapeDriveQueryValue(fileName)}'`,
         `'${parentId}' in parents`,
         `trashed = false`,
     ].join(' and ');
     const url2 =
         googleDriveOptions.apiEndpoint + '/drive/v3/files' +
-        '?fields=files(id,etag,size,createdTime)' +
+        '?fields=files(id)' +
         '&orderBy=createdTime asc' +
-        '&q=' + encodeURIComponent(query);
+        '&q=' + encodeURIComponent(query) +
+        driveSpaceQuerySuffix(googleDriveOptions);
     const res = await fetch(url2, {
         headers: {
             Authorization: 'Bearer ' + googleDriveOptions.authToken,
         },
     });
     const data = await res.json();
-    const file = ensureNotFalsy(data.files[0]);
+    const fileId = ensureNotFalsy(data.files[0]?.id);
+
+    /**
+     * Fetch the file metadata via v2 to get the etag (from the ETag response header)
+     * and the file size atomically in a single request.
+     * This avoids a race condition where the etag could change between
+     * the file listing and a separate etag fetch.
+     */
+    const meta = await getFileMetadataV2(googleDriveOptions, fileId);
     return {
         status: response.status,
-        etag: ensureNotFalsy(file.etag),
-        createdTime: ensureNotFalsy(file.createdTime),
-        fileId: ensureNotFalsy(file.id),
-        size: parseInt(file.size, 10)
-    }
+        etag: meta.etag,
+        createdTime: meta.createdTime,
+        fileId,
+        size: meta.size
+    };
 }
 
+
+/**
+ * Fetches file metadata from the Google Drive v2 API.
+ * Returns the etag (from the ETag response header), size, and createdTime
+ * in a single atomic request.
+ *
+ * Note: the v2 API uses "createdDate" and "fileSize" as field names;
+ * this function maps them to "createdTime" and "size" for consistency
+ * with the rest of the codebase.
+ */
+async function getFileMetadataV2(
+    googleDriveOptions: GoogleDriveOptionsWithDefaults,
+    fileId: string
+): Promise<{ etag: string; size: number; createdTime: string }> {
+    const url =
+        googleDriveOptions.apiEndpoint +
+        `/drive/v2/files/${encodeURIComponent(fileId)}`;
+    const res = await fetch(url, {
+        headers: {
+            Authorization: `Bearer ${googleDriveOptions.authToken}`,
+        },
+    });
+    if (!res.ok) {
+        throw await newRxFetchError(res, { args: { fileId } });
+    }
+    const meta = await res.json();
+    return {
+        etag: ensureNotFalsy(res.headers.get('ETag'), 'ETag missing'),
+        // v2 uses "fileSize" and "createdDate" instead of the v3 "size" and "createdTime"
+        size: parseInt(meta.fileSize ?? '0', 10),
+        createdTime: ensureNotFalsy(meta.createdDate)
+    };
+}
+
+
+export async function getFileEtag(
+    googleDriveOptions: GoogleDriveOptionsWithDefaults,
+    fileId: string
+): Promise<string> {
+    const meta = await getFileMetadataV2(googleDriveOptions, fileId);
+    return meta.etag;
+}
 
 export async function fillFileIfEtagMatches<T = any>(
     googleDriveOptions: GoogleDriveOptionsWithDefaults,
@@ -340,13 +425,13 @@ export async function readFolder(
     googleDriveOptions: GoogleDriveOptionsWithDefaults,
     folderPath: string
 ): Promise<DriveFileMetadata[]> {
-    let parentId = 'root';
+    let parentId = driveRootParentId(googleDriveOptions);
     const parts = folderPath.split('/').filter(p => p.length > 0);
 
     // Resolve folder path
     for (const part of parts) {
-        const query = "name = '" + part + "' and '" + parentId + "' in parents and trashed = false and mimeType = '" + FOLDER_MIME_TYPE + "'";
-        const searchUrl = googleDriveOptions.apiEndpoint + '/drive/v3/files?fields=files(id)&q=' + encodeURIComponent(query);
+        const query = "name = '" + escapeDriveQueryValue(part) + "' and '" + parentId + "' in parents and trashed = false and mimeType = '" + FOLDER_MIME_TYPE + "'";
+        const searchUrl = googleDriveOptions.apiEndpoint + '/drive/v3/files?fields=files(id)&q=' + encodeURIComponent(query) + driveSpaceQuerySuffix(googleDriveOptions);
         const searchResponse = await fetch(searchUrl, {
             method: 'GET',
             headers: {
@@ -363,7 +448,7 @@ export async function readFolder(
 
     // List children
     const query = "'" + parentId + "' in parents and trashed = false";
-    const listUrl = googleDriveOptions.apiEndpoint + '/drive/v3/files?fields=files(id,name,mimeType,trashed,parents)&q=' + encodeURIComponent(query);
+    const listUrl = googleDriveOptions.apiEndpoint + '/drive/v3/files?fields=files(id,name,mimeType,trashed,parents)&q=' + encodeURIComponent(query) + driveSpaceQuerySuffix(googleDriveOptions);
     const listResponse = await fetch(listUrl, {
         method: 'GET',
         headers: {
@@ -445,6 +530,7 @@ export async function listFilesInFolder(
         supportsAllDrives: "true",
         includeItemsFromAllDrives: "true",
     });
+    applyDriveSpace(googleDriveOptions, params);
 
     const url =
         googleDriveOptions.apiEndpoint +
@@ -464,4 +550,22 @@ export async function listFilesInFolder(
 
     const data = await res.json();
     return data.files ?? [];
+}
+
+/**
+ * Document files are named '<docId>.json'.
+ * The docId itself can contain dots,
+ * so only the '.json' suffix must be removed.
+ */
+export function docIdFromFileName(fileName: string): string {
+    return fileName.endsWith('.json') ? fileName.slice(0, -'.json'.length) : fileName;
+}
+
+/**
+ * Inside of string values in Google Drive queries,
+ * a ' must be escaped as \' and a \ as \\.
+ * @link https://developers.google.com/workspace/drive/api/guides/ref-search-terms
+ */
+export function escapeDriveQueryValue(value: string): string {
+    return value.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
 }

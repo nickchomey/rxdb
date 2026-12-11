@@ -25,7 +25,6 @@ import type {
     RxStorageInstanceCreationParams,
     StringKeys,
     RxStorageWriteErrorConflict,
-    RxStorageWriteErrorAttachment,
     RxStorage,
     RxStorageDefaultCheckpoint,
     FilledMangoQuery,
@@ -42,7 +41,9 @@ import {
     lastOfArray,
     now,
     promiseWait,
-    randomToken
+    randomToken,
+    hasOwnProperty,
+    setOwnProperty
 } from './plugins/utils/index.ts';
 import { Observable, filter, map, startWith, switchMap } from 'rxjs';
 import { normalizeMangoQuery, prepareQuery } from './rx-query-helper.ts';
@@ -277,14 +278,13 @@ export function categorizeBulkWriteRows<RxDocType>(
         if (hasDocsInDb) {
             documentInDb = docsInDb.get(docId);
         }
-        let attachmentError: RxStorageWriteErrorAttachment<RxDocType> | undefined;
 
         if (!documentInDb) {
             /**
              * It is possible to insert already deleted documents,
              * this can happen on replication.
              */
-            if (hasAttachments) {
+            if (hasAttachments && !documentDeleted) {
                 const atts = document._attachments;
                 const attKeys = Object.keys(atts);
                 for (let a = 0; a < attKeys.length; a++) {
@@ -293,40 +293,31 @@ export function categorizeBulkWriteRows<RxDocType>(
                     if (
                         !(attachmentData as RxAttachmentWriteData).data
                     ) {
-                        attachmentError = {
-                            documentId: docId,
-                            isError: true,
-                            status: 510,
-                            writeRow,
-                            attachmentId,
-                            context
-                        };
-                        errors.push(attachmentError);
-                    } else {
-                        attachmentsAdd.push({
+                        throw newRxError('AT5', {
                             documentId: docId,
                             attachmentId,
-                            attachmentData: attachmentData as any,
-                            digest: attachmentData.digest
+                            args: { context }
                         });
                     }
+                    attachmentsAdd.push({
+                        documentId: docId,
+                        attachmentId,
+                        attachmentData: attachmentData as any,
+                        digest: attachmentData.digest
+                    });
                 }
             }
-            let insertedRow: BulkWriteRowProcessed<RxDocType> | undefined;
-            if (!attachmentError) {
-                const row: BulkWriteRowProcessed<RxDocType> = hasAttachments ? stripAttachmentsDataFromRow(writeRow) : writeRow as any;
-                insertedRow = row;
-                bulkInsertDocs.push(row);
-                if (onInsert) {
-                    onInsert(document);
-                }
-                newestRow = row;
+            const insertedRow: BulkWriteRowProcessed<RxDocType> = hasAttachments ? stripAttachmentsDataFromRow(writeRow) : writeRow as any;
+            bulkInsertDocs.push(insertedRow);
+            if (onInsert) {
+                onInsert(document);
             }
+            newestRow = insertedRow;
 
             if (!documentDeleted) {
                 let eventDocData = document as RxDocumentData<RxDocType>;
                 if (hasAttachments) {
-                    eventDocData = insertedRow ? insertedRow.document : stripAttachmentsDataFromDocument(document);
+                    eventDocData = insertedRow.document;
                 }
                 const event = {
                     documentId: docId,
@@ -341,16 +332,16 @@ export function categorizeBulkWriteRows<RxDocType>(
             const revInDb: string = documentInDb._rev;
 
             /**
-             * Check for conflict
+             * Check for conflict.
+             * The revision alone does not identify a document state because
+             * after a cleanup purged a deleted document, a new document with the same
+             * primary key starts again at the first revision.
+             * Therefore the write time must also be equal.
              */
             if (
-                (
-                    !previous
-                ) ||
-                (
-                    !!previous &&
-                    revInDb !== previous._rev
-                )
+                !previous ||
+                revInDb !== previous._rev ||
+                documentInDb._meta.lwt !== previous._meta.lwt
             ) {
                 // is conflict error
                 const err: RxStorageWriteError<RxDocType> = {
@@ -373,11 +364,73 @@ export function categorizeBulkWriteRows<RxDocType>(
                     /**
                      * Deleted documents must have cleared all their attachments.
                      */
-                    if (previous) {
-                        const prevAtts = previous._attachments;
-                        const prevAttKeys = Object.keys(prevAtts);
-                        for (let a = 0; a < prevAttKeys.length; a++) {
-                            const attachmentId = prevAttKeys[a];
+                    const prevAtts = previous._attachments;
+                    const prevAttKeys = Object.keys(prevAtts);
+                    for (let a = 0; a < prevAttKeys.length; a++) {
+                        const attachmentId = prevAttKeys[a];
+                        attachmentsRemove.push({
+                            documentId: docId,
+                            attachmentId,
+                            digest: prevAtts[attachmentId].digest
+                        });
+                    }
+                } else {
+                    const docAtts = document._attachments;
+                    const docAttKeys = Object.keys(docAtts);
+                    for (let a = 0; a < docAttKeys.length; a++) {
+                        const attachmentId = docAttKeys[a];
+                        const attachmentData = docAtts[attachmentId];
+                        const previousAttachmentData = hasOwnProperty(previous._attachments, attachmentId) ? previous._attachments[attachmentId] : undefined;
+                        if (!previousAttachmentData) {
+                            if (!(attachmentData as RxAttachmentWriteData).data) {
+                                throw newRxError('AT5', {
+                                    documentId: docId,
+                                    attachmentId,
+                                    args: { context }
+                                });
+                            }
+                            attachmentsAdd.push({
+                                documentId: docId,
+                                attachmentId,
+                                attachmentData: attachmentData as any,
+                                digest: attachmentData.digest
+                            });
+                        } else {
+                            const newDigest = updatedRow.document._attachments[attachmentId].digest;
+                            if (
+                                (attachmentData as RxAttachmentWriteData).data &&
+                                (
+                                    /**
+                                     * The attachment data of a deleted document
+                                     * was removed from the storage.
+                                     */
+                                    previousDeleted ||
+                                    /**
+                                     * Performance shortcut,
+                                     * do not update the attachment data if it did not change.
+                                     */
+                                    previousAttachmentData.digest !== newDigest
+                                )
+                            ) {
+                                (previousDeleted ? attachmentsAdd : attachmentsUpdate).push({
+                                    documentId: docId,
+                                    attachmentId,
+                                    attachmentData: attachmentData as RxAttachmentWriteData,
+                                    digest: attachmentData.digest
+                                });
+                            }
+                        }
+                    }
+
+                    /**
+                     * Detect attachments that have been removed
+                     * (present in previous but missing from the new document).
+                     */
+                    const prevAtts = previous._attachments;
+                    const prevAttKeys = Object.keys(prevAtts);
+                    for (let a = 0; a < prevAttKeys.length; a++) {
+                        const attachmentId = prevAttKeys[a];
+                        if (!hasOwnProperty(docAtts, attachmentId) || !docAtts[attachmentId]) {
                             attachmentsRemove.push({
                                 documentId: docId,
                                 attachmentId,
@@ -385,81 +438,21 @@ export function categorizeBulkWriteRows<RxDocType>(
                             });
                         }
                     }
-                } else {
-                    // first check for errors
-                    const docAtts = document._attachments;
-                    const docAttKeys = Object.keys(docAtts);
-                    for (let a = 0; a < docAttKeys.length; a++) {
-                        const attachmentId = docAttKeys[a];
-                        const attachmentData = docAtts[attachmentId];
-                        const previousAttachmentData = previous ? previous._attachments[attachmentId] : undefined;
-                        if (
-                            !previousAttachmentData &&
-                            !(attachmentData as RxAttachmentWriteData).data
-                        ) {
-                            attachmentError = {
-                                documentId: docId,
-                                documentInDb: documentInDb as any,
-                                isError: true,
-                                status: 510,
-                                writeRow,
-                                attachmentId,
-                                context
-                            };
-                            break;
-                        }
-                    }
-                    if (!attachmentError) {
-                        for (let a = 0; a < docAttKeys.length; a++) {
-                            const attachmentId = docAttKeys[a];
-                            const attachmentData = docAtts[attachmentId];
-                            const previousAttachmentData = previous ? previous._attachments[attachmentId] : undefined;
-                            if (!previousAttachmentData) {
-                                attachmentsAdd.push({
-                                    documentId: docId,
-                                    attachmentId,
-                                    attachmentData: attachmentData as any,
-                                    digest: attachmentData.digest
-                                });
-                            } else {
-                                const newDigest = updatedRow.document._attachments[attachmentId].digest;
-                                if (
-                                    (attachmentData as RxAttachmentWriteData).data &&
-                                    /**
-                                     * Performance shortcut,
-                                     * do not update the attachment data if it did not change.
-                                     */
-                                    previousAttachmentData.digest !== newDigest
-                                ) {
-                                    attachmentsUpdate.push({
-                                        documentId: docId,
-                                        attachmentId,
-                                        attachmentData: attachmentData as RxAttachmentWriteData,
-                                        digest: attachmentData.digest
-                                    });
-                                }
-                            }
-                        }
-                    }
                 }
             }
 
-            if (attachmentError) {
-                errors.push(attachmentError);
-            } else {
-                /**
-                 * updatedRow already has attachments stripped (line above),
-                 * so push it directly without stripping again.
-                 */
-                bulkUpdateDocs.push(updatedRow);
-                if (onUpdate) {
-                    onUpdate(document);
-                }
-                newestRow = updatedRow as any;
+            /**
+             * updatedRow already has attachments stripped (line above),
+             * so push it directly without stripping again.
+             */
+            bulkUpdateDocs.push(updatedRow);
+            if (onUpdate) {
+                onUpdate(document);
             }
+            newestRow = updatedRow as any;
 
             let eventDocumentData: RxDocumentData<RxDocType> | undefined;
-            let previousEventDocumentData: RxDocumentData<RxDocType> | undefined = null as any;
+            let previousEventDocumentData: RxDocumentData<RxDocType> | undefined;
             let operation: 'INSERT' | 'UPDATE' | 'DELETE';
 
             if (previousDeleted && !documentDeleted) {
@@ -469,7 +462,7 @@ export function categorizeBulkWriteRows<RxDocType>(
                  * instead of calling stripAttachmentsDataFromDocument() again.
                  */
                 eventDocumentData = hasAttachments ? updatedRow.document : document as any;
-            } else if (previous && !previousDeleted && !documentDeleted) {
+            } else if (!previousDeleted && !documentDeleted) {
                 operation = 'UPDATE';
                 eventDocumentData = hasAttachments ? updatedRow.document : document as any;
                 previousEventDocumentData = previous;
@@ -549,7 +542,7 @@ export function stripAttachmentsDataFromDocument<RxDocType>(doc: RxDocumentWrite
     const attKeys = Object.keys(atts);
     for (let i = 0; i < attKeys.length; i++) {
         const attachmentId = attKeys[i];
-        destAtts[attachmentId] = attachmentWriteDataToNormalData(atts[attachmentId]);
+        setOwnProperty(destAtts, attachmentId, attachmentWriteDataToNormalData(atts[attachmentId]));
     }
     useDoc._attachments = destAtts;
     return useDoc;
@@ -572,6 +565,19 @@ export function flatCloneDocWithMeta<RxDocType>(
 
 export type WrappedRxStorageInstance<RxDocumentType, Internals, InstanceCreationOptions> = RxStorageInstance<RxDocumentType, any, InstanceCreationOptions> & {
     originalStorageInstance: RxStorageInstance<RxDocumentType, Internals, InstanceCreationOptions>;
+    /**
+     * The bulkWrite() calls to the original storage instance that have not resolved yet.
+     * A storage can make written documents visible to queries before it emits their
+     * change events, but it always emits them before bulkWrite() resolves.
+     */
+    pendingWrites?: Set<Promise<unknown>>;
+    /**
+     * Writes the rows to the original storage instance as they are,
+     * without setting a new _rev and _meta.lwt.
+     * Used when the rows already come from another RxDatabase,
+     * like from the client of the remote storage.
+     */
+    bulkWriteUnchanged?: RxStorageInstance<RxDocumentType, Internals, InstanceCreationOptions>['bulkWrite'];
 };
 
 /**
@@ -598,8 +604,34 @@ export function getWrappedStorageInstance<
 
     const primaryPath = getPrimaryFieldOfPrimaryKey(storageInstance.schema.primaryKey);
 
+    const pendingWrites = new Set<Promise<unknown>>();
+    function trackPendingWrite<T>(writePromise: Promise<T>): Promise<T> {
+        pendingWrites.add(writePromise);
+        const remove = () => pendingWrites.delete(writePromise);
+        writePromise.then(remove, remove);
+        return writePromise;
+    }
+
+    function bulkWriteUnchanged(
+        rows: BulkWriteRow<RxDocType>[],
+        context: string
+    ) {
+        if (HOOKS.preStorageWrite.length > 0) {
+            runPluginHooks('preStorageWrite', {
+                storageInstance,
+                rows,
+                context
+            });
+        }
+        return trackPendingWrite(database.lockedRun(
+            () => storageInstance.bulkWrite(rows, context)
+        ));
+    }
+
     const ret: WrappedRxStorageInstance<RxDocType, Internals, InstanceCreationOptions> = {
         originalStorageInstance: storageInstance,
+        pendingWrites,
+        bulkWriteUnchanged,
         schema: storageInstance.schema,
         internals: storageInstance.internals,
         collectionName: storageInstance.collectionName,
@@ -688,19 +720,7 @@ export function getWrappedStorageInstance<
                 }
             }
 
-            if (HOOKS.preStorageWrite.length > 0) {
-                runPluginHooks('preStorageWrite', {
-                    storageInstance: this.originalStorageInstance,
-                    rows: toStorageWriteRows
-                });
-            }
-
-            const writeResult = await database.lockedRun(
-                () => storageInstance.bulkWrite(
-                    toStorageWriteRows,
-                    context
-                )
-            );
+            const writeResult = await bulkWriteUnchanged(toStorageWriteRows, context);
 
             /**
              * The RxStorageInstance MUST NOT allow to insert already _deleted documents,
@@ -744,6 +764,12 @@ export function getWrappedStorageInstance<
                     }) as any;
             if (reInsertErrors.length > 0) {
                 const reInsertIds = new Set<string>();
+                /**
+                 * The re-insert is its own write that is stored after
+                 * all writes that ran since the first attempt,
+                 * so it must have its own, newer timestamp.
+                 */
+                const reInsertMeta = { lwt: now() };
                 const reInserts: BulkWriteRow<RxDocType>[] = reInsertErrors
                     .map((error) => {
                         reInsertIds.add(error.documentId);
@@ -753,6 +779,7 @@ export function getWrappedStorageInstance<
                                 {},
                                 error.writeRow.document,
                                 {
+                                    _meta: reInsertMeta,
                                     _rev: createRevision(
                                         database.token,
                                         error.documentInDb
@@ -762,12 +789,12 @@ export function getWrappedStorageInstance<
                         };
                     });
 
-                const subResult = await database.lockedRun(
+                const subResult = await trackPendingWrite(database.lockedRun(
                     () => storageInstance.bulkWrite(
                         reInserts,
                         context
                     )
-                );
+                ));
 
 
                 useWriteResult.error = useWriteResult.error.concat(subResult.error);
@@ -863,6 +890,14 @@ export function ensureRxStorageInstanceParamsAreCorrect(
     ) {
         throw newRxError('UT7', { args: { params } });
     }
+}
+
+export function applySkipAndLimitToCount(
+    count: number,
+    query: FilledMangoQuery<any>
+): number {
+    const countAfterSkip = Math.max(count - (query.skip || 0), 0);
+    return typeof query.limit === 'number' ? Math.min(countAfterSkip, query.limit) : countAfterSkip;
 }
 
 export function hasEncryption(jsonSchema: RxJsonSchema<any>): boolean {
@@ -1048,13 +1083,18 @@ export function randomDelayStorage<Internals, InstanceCreationOptions>(
                 schema: storageInstance.schema,
                 collectionName: storageInstance.collectionName,
                 bulkWrite(a, b) {
-                    randomDelayStorageWriteQueue = randomDelayStorageWriteQueue.then(async () => {
+                    const ret = randomDelayStorageWriteQueue.then(async () => {
                         await promiseWait(input.delayTimeBefore());
                         const response = await storageInstance.bulkWrite(a, b);
                         await promiseWait(input.delayTimeAfter());
                         return response;
                     });
-                    const ret = randomDelayStorageWriteQueue;
+                    /**
+                     * A rejected write must only reject its own call.
+                     * The queue itself must never reject,
+                     * otherwise all later writes would get the error of that call.
+                     */
+                    randomDelayStorageWriteQueue = ret.catch(() => { });
                     return ret;
                 },
                 async findDocumentsById(a, b) {

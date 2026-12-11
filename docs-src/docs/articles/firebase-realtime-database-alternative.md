@@ -1,19 +1,17 @@
 ---
-title: RxDB - Firebase Realtime Database Alternative to Sync With Your Own Backend
+title: Firebase Realtime Database Alternative for Your Own Backend
 slug: firebase-realtime-database-alternative.html
 description: Looking for a Firebase Realtime Database alternative? RxDB offers a fully offline, vendor-agnostic NoSQL solution with advanced conflict resolution and multi-platform support.
 image: /headers/firebase-realtime-database-alternative.jpg
 ---
 
+import {Faq, FaqItem} from '@site/src/components/faq';
+
 # RxDB - The Firebase Realtime Database Alternative That Can Sync With Your Own Backend
 
 Are you on the lookout for a **Firebase Realtime Database alternative** that gives you greater freedom, deeper offline capabilities, and allows you to seamlessly integrate with any backend? **RxDB** (Reactive Database) might be the perfect choice. This [local-first](./local-first-future.md), NoSQL data store runs entirely on the client while supporting real-time updates and robust syncing with any server environment, making it a strong contender against Firebase Realtime Database's limitations and potential vendor lock-in.
 
-<center>
-    <a href="https://rxdb.info/">
-        <img src="/files/logo/rxdb_javascript_database.svg" alt="JavaScript Database" width="220" />
-    </a>
-</center>
+<RxdbLogo alt="JavaScript Database" />
 
 ## Why RxDB Is an Excellent Firebase Realtime Database Alternative
 
@@ -73,29 +71,30 @@ async function initDB() {
   });
 
   await db.addCollections({
-    tasks: {
+    todos: {
       schema: {
-        title: 'task schema',
+        title: 'todo schema',
         version: 0,
         type: 'object',
         primaryKey: 'id',
         properties: {
           id: { type: 'string', maxLength: 100 },
-          title: { type: 'string' },
-          complete: { type: 'boolean' }
-        }
+          name: { type: 'string' },
+          done: { type: 'boolean', default: false }
+        },
+        required: ['id', 'name', 'done']
       }
     }
   });
 
   // Start a custom replication
   replicateRxCollection({
-    collection: db.tasks,
-    replicationIdentifier: 'custom-tasks-api',
+    collection: db.todos,
+    replicationIdentifier: 'custom-todos-api',
     push: {
       handler: async (docs) => {
         // post local changes to your server
-        const resp = await fetch('https://yourapi.com/tasks/push', {
+        const resp = await fetch('https://yourapi.com/todos/push', {
           method: 'POST',
           body: JSON.stringify({ changes: docs })
         });
@@ -106,7 +105,7 @@ async function initDB() {
       handler: async (lastCheckpoint, batchSize) => {
         // fetch new/updated items from your server
         const response = await fetch(
-          `https://yourapi.com/tasks/pull?checkpoint=${JSON.stringify(
+          `https://yourapi.com/todos/pull?checkpoint=${JSON.stringify(
             lastCheckpoint
           )}&limit=${batchSize}`
         );
@@ -126,15 +125,16 @@ In addition to using a centralized backend, RxDB supports peer-to-peer synchroni
 ```ts
 import {
   replicateWebRTC,
-  getConnectionHandlerSimplePeer
+  getConnectionHandlerSimplePeer,
+  createSimplePeerWrtc
 } from 'rxdb/plugins/replication-webrtc';
 
 const webrtcPool = await replicateWebRTC({
-  collection: db.tasks,
+  collection: db.todos,
   topic: 'p2p-topic-123',
   connectionHandlerCreator: getConnectionHandlerSimplePeer({
     signalingServerUrl: 'wss://signaling.rxdb.info/',
-    wrtc: require('node-datachannel/polyfill'),
+    wrtc: createSimplePeerWrtc(require('node-datachannel/polyfill')),
     webSocketConstructor: require('ws').WebSocket
   })
 });
@@ -164,16 +164,18 @@ const db = await createRxDatabase({
 });
 
 await db.addCollections({
-  notes: {
+  todos: {
     schema: {
-      title: 'notes schema',
+      title: 'todo schema',
       version: 0,
       primaryKey: 'id',
       type: 'object',
       properties: {
         id: { type: 'string', maxLength: 100 },
-        content: { type: 'string' }
-      }
+        name: { type: 'string' },
+        done: { type: 'boolean', default: false }
+      },
+      required: ['id', 'name', 'done']
     }
   }
 });
@@ -191,16 +193,22 @@ Use one of the [Replication Plugins](../replication.md) to connect with your pre
 - **Avoid Vendor Lock-In**: If you anticipate needing to move or adapt your backend later, you can do so without rewriting how your client manages its data.
 - **Peer-to-Peer Collaboration**: Whether you need quick demos or real production use, [WebRTC replication](../replication-webrtc.md) can link your users directly without central coordination of data storage.
 
+<MigrationAgentPrompt
+    from="Firebase Realtime Database"
+    task="Migrate this project from the Firebase Realtime Database to RxDB. Then show me the difference in query capabilities, offline support and read latency"
+/>
+
 ## FAQ
 
-<details>
-<summary>Should I use Firebase or an open-source alternative for real-time syncing?</summary>
+<Faq>
+<FaqItem question="Should I use Firebase or an open-source alternative for real-time syncing?">
 
 You should use Firebase if your primary goal is to offload all backend infrastructure to a fully managed Google Cloud service and your application relies almost entirely on constant internet connectivity. However, if your application requires heavy, complex offline capabilities, true data ownership, or the flexibility to integrate with any existing REST/GraphQL backend, you should opt for an open-source, local-first database alternative like **[RxDB](../rx-database.md)**, which provides Firebase-like real-time UI reactivity without the vendor lock-in.
-</details>
 
-<details>
-<summary>Is Firebase configured as a relational database?</summary>
+</FaqItem>
+<FaqItem question="Is Firebase configured as a relational database?">
 
 No, the Firebase Realtime Database and Cloud Firestore are both strict NoSQL, document-oriented data stores. They do not support strict relational schemas or native SQL `JOIN` operations. Developers must manually denormalize data across multiple JSON branches to establish relationships, a pattern perfectly mirrored by local-first NoSQL solutions like **[RxDB](../rx-database.md)** which map the same JSON topologies securely to client-side storage architectures.
-</details>
+
+</FaqItem>
+</Faq>

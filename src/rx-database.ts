@@ -11,6 +11,8 @@ import type {
     RxCollection,
     RxDumpDatabase,
     RxDumpDatabaseAny,
+    RxDumpOptions,
+    RxDumpImportConflictMode,
     BackupOptions,
     RxStorage,
     RxStorageInstance,
@@ -18,6 +20,7 @@ import type {
     BulkWriteRow,
     RxChangeEvent,
     RxDatabaseCreator,
+    RxEventReduceOptions,
     RxChangeEventBulk,
     RxDocumentData,
     RxCleanupPolicy,
@@ -43,16 +46,20 @@ import {
     getDefaultRevision,
     getDefaultRxDocumentMeta,
     defaultHashSha256,
-    RXDB_VERSION
+    RXDB_VERSION,
+    deepEqual,
+    createPromiseWithResolvers
 } from './plugins/utils/index.ts';
 import {
     newRxError
 } from './rx-error.ts';
 import {
     createRxSchema,
+    getPreviousVersions,
     RxSchema
 } from './rx-schema.ts';
 import {
+    HOOKS,
     runPluginHooks,
     runAsyncPluginHooks
 } from './hooks.ts';
@@ -65,7 +72,8 @@ import {
     mergeMap
 } from 'rxjs/operators';
 import {
-    createRxCollection
+    createRxCollection,
+    OPEN_COLLECTIONS
 } from './rx-collection.ts';
 import {
     flatCloneDocWithMeta,
@@ -88,13 +96,14 @@ import { overwritable } from './overwritable.ts';
 import type { RxMigrationState } from './plugins/migration-schema/index.ts';
 import type { RxReactivityFactory } from './types/plugins/reactivity.d.ts';
 import { rxChangeEventBulkToRxChangeEvents } from './rx-change-event.ts';
+import { DEFAULT_EVENT_REDUCE_OPTIONS, getEventReduceOptions } from './event-reduce.ts';
 
 /**
- * stores the used database names+storage names
+ * Counts the open instances per database name and storage name
  * so we can throw when the same database is created more than once.
  */
-const USED_DATABASE_NAMES: Set<string> = new Set();
-const DATABASE_UNCLOSED_INSTANCE_PROMISE_MAP = new Map<string, Set<Promise<RxDatabase>>>();
+const USED_DATABASE_NAMES: Map<string, number> = new Map();
+export const DATABASE_UNCLOSED_INSTANCE_PROMISE_MAP = new Map<string, Set<Promise<RxDatabase>>>();
 
 let DB_COUNT = 0;
 
@@ -137,8 +146,28 @@ export class RxDatabaseBase<
         public readonly allowSlowCount?: boolean,
         public readonly reactivity?: RxReactivityFactory<any>,
         public readonly onClosed?: () => void,
+        public readonly liveQueryUpdateThrottleTime: number = 0,
+        /**
+         * The options of EventReduce,
+         * false if EventReduce is disabled.
+         */
+        public readonly eventReduceOptions: false | RxEventReduceOptions = eventReduce ? DEFAULT_EVENT_REDUCE_OPTIONS : false
     ) {
         DB_COUNT++;
+
+        /**
+         * SECURITY: Make the password property non-enumerable
+         * so it does not leak through Object.keys(), spreading,
+         * Object.assign(), for..in loops, or JSON.stringify().
+         */
+        if (typeof password !== 'undefined') {
+            Object.defineProperty(this, 'password', {
+                value: password,
+                enumerable: false,
+                writable: false,
+                configurable: false
+            });
+        }
 
         /**
          * In the dev-mode, we create a pseudoInstance
@@ -317,6 +346,15 @@ export class RxDatabaseBase<
     async addCollections<CreatedCollections = Partial<Collections>>(collectionCreators: {
         [key in keyof CreatedCollections]: RxCollectionCreator<any>
     }): Promise<{ [key in keyof CreatedCollections]: RxCollection<any, {}, {}, {}, Reactivity> }> {
+        if (this.closePromise) {
+            throw newRxError('DB15', { database: this.name });
+        }
+        if (HOOKS.preAddRxCollections.length > 0) {
+            await runAsyncPluginHooks('preAddRxCollections', {
+                database: this,
+                collectionCreators
+            });
+        }
         const jsonSchemas: { [key in keyof CreatedCollections]: RxJsonSchema<any> } = {} as any;
         const schemas: { [key in keyof CreatedCollections]: RxSchema<any> } = {} as any;
         const bulkPutDocs: BulkWriteRow<InternalStoreCollectionDocType>[] = [];
@@ -390,6 +428,7 @@ export class RxDatabaseBase<
          * so we can overlap these I/O operations to reduce time-to-first-insert.
          */
         const collectionStorageInstancePromises: { [key: string]: Promise<RxStorageInstance<any, any, any>>; } = {};
+        const storageInstanceCreationParamsByCollectionName: { [key: string]: RxStorageInstanceCreationParams<any, any>; } = {};
         Object.keys(collectionCreators).forEach((collectionName) => {
             const useArgs = useArgsByCollectionName[collectionName];
             const storageInstanceCreationParams: RxStorageInstanceCreationParams<any, any> = {
@@ -403,6 +442,7 @@ export class RxDatabaseBase<
                 devMode: overwritable.isDevMode()
             };
             runPluginHooks('preCreateRxStorageInstance', storageInstanceCreationParams);
+            storageInstanceCreationParamsByCollectionName[collectionName] = storageInstanceCreationParams;
             const promise = createRxCollectionStorageInstance(
                 this.asRxDatabase,
                 storageInstanceCreationParams
@@ -444,7 +484,17 @@ export class RxDatabaseBase<
                     const collectionName = docInDb.data.name;
                     const schema = (schemas as any)[collectionName];
                     // collection already exists but has different schema
-                    if (docInDb.data.schemaHash !== await schema.hash) {
+                    if (
+                        docInDb.data.schemaHash !== await schema.hash &&
+                        /**
+                         * sortObject() uses localeCompare() which depends on the device locale,
+                         * so the same schema can produce a different key order and hash
+                         * on another device. Only when the hashes differ, we compare the content
+                         * so that this expensive check does not run on each startup.
+                         * @link https://github.com/pubkey/rxdb/issues/9128
+                         */
+                        !deepEqual(docInDb.data.schema, schema.jsonSchema)
+                    ) {
                         throw newRxError('DB6', {
                             database: this.name,
                             collection: collectionName,
@@ -478,6 +528,38 @@ export class RxDatabaseBase<
                 const collection = await createRxCollection({
                     ...useArgs,
                     storageInstance
+                }).catch(async (err) => {
+                    /**
+                     * If the creation fails, the meta document and the storage instance
+                     * that have been created by this call must not stay,
+                     * so that the collection can be added again with another schema.
+                     * When a meta document of a previous schema version exists,
+                     * a migration might have written documents into the new storage instance.
+                     * Then everything is kept so that the migration can be continued later.
+                     * A database that is closing or closed keeps its data,
+                     * and an error of the rollback must not hide the creation error.
+                     */
+                    const jsonSchema = useArgs.schema.jsonSchema;
+                    const metaDocId = (version: number) => getPrimaryKeyOfInternalDocument(
+                        collectionName + '-' + version,
+                        INTERNAL_CONTEXT_COLLECTION
+                    );
+                    try {
+                        if (
+                            !this.closePromise &&
+                            !putDocsResult.error.some(error => error.documentId === metaDocId(jsonSchema.version)) &&
+                            !(await this.internalStore.findDocumentsById(
+                                getPreviousVersions(jsonSchema).map(metaDocId),
+                                false
+                            )).length
+                        ) {
+                            await (await this.storage.createStorageInstance(
+                                storageInstanceCreationParamsByCollectionName[collectionName]
+                            )).remove();
+                            await this.removeCollectionDoc(collectionName, jsonSchema);
+                        }
+                    } catch { }
+                    throw err;
                 });
                 (ret as any)[collectionName] = collection;
 
@@ -488,9 +570,7 @@ export class RxDatabaseBase<
                     type: 'ADDED'
                 });
                 if (!(this as any)[collectionName]) {
-                    Object.defineProperty(this, collectionName, {
-                        get: () => (this.collections as any)[collectionName]
-                    });
+                    defineCollectionGetter(this, collectionName);
                 }
             })
         );
@@ -505,16 +585,33 @@ export class RxDatabaseBase<
         return this.idleQueue.wrapCall(fn) as any;
     }
 
-    requestIdlePromise() {
-        return this.idleQueue.requestIdlePromise();
+    /**
+     * Returns a promise that resolves when the database is idle.
+     * @param timeout (optional) time in milliseconds after which
+     * the promise resolves even when the database is not idle.
+     */
+    requestIdlePromise(timeout?: number): Promise<void> {
+        if (timeout === undefined) {
+            return this.idleQueue.requestIdlePromise();
+        }
+        return this.idleQueue.requestIdlePromise({ timeout });
     }
 
     /**
      * Export database to a JSON friendly format.
      */
-    exportJSON(_collections?: string[]): Promise<RxDumpDatabase<Collections>>;
-    exportJSON(_collections?: string[]): Promise<RxDumpDatabaseAny<Collections>>;
-    exportJSON(_collections?: string[]): Promise<any> {
+    exportJSON(
+        _collectionsOrOptions?: string[] | RxDumpOptions,
+        _options?: RxDumpOptions
+    ): Promise<RxDumpDatabase<Collections>>;
+    exportJSON(
+        _collectionsOrOptions?: string[] | RxDumpOptions,
+        _options?: RxDumpOptions
+    ): Promise<RxDumpDatabaseAny<Collections>>;
+    exportJSON(
+        _collectionsOrOptions?: string[] | RxDumpOptions,
+        _options?: RxDumpOptions
+    ): Promise<any> {
         throw pluginMissing('json-dump');
     }
 
@@ -527,7 +624,12 @@ export class RxDatabaseBase<
      * @param _exportedJSON The previously exported data from the `<db>.exportJSON()` method.
      * @note When an interface is loaded in this collection all base properties of the type are typed as `any`
      * since data could be encrypted.
+     * @param _conflictMode What to do with documents of the dump that already exist in the collections. [default='skip']
      */
+    importJSON(
+        _exportedJSON: RxDumpDatabaseAny<Collections>,
+        _conflictMode?: RxDumpImportConflictMode
+    ): Promise<void>;
     importJSON(_exportedJSON: RxDumpDatabaseAny<Collections>): Promise<void> {
         throw pluginMissing('json-dump');
     }
@@ -562,7 +664,7 @@ export class RxDatabaseBase<
             return this.closePromise;
         }
 
-        const { promise, resolve } = createPromiseWithResolvers<boolean>();
+        const { promise, resolve, reject } = createPromiseWithResolvers<boolean>();
         const resolveClosePromise = (result: boolean) => {
             if (this.onClosed) {
                 this.onClosed();
@@ -598,18 +700,52 @@ export class RxDatabaseBase<
             /**
              * First wait until the database is idle
              */
-            return this.requestIdlePromise()
-                .then(() => Promise.all(this.onClose.map(fn => fn())))
-                // close all collections
-                .then(() => Promise.all(
-                    Object.keys(this.collections as any)
-                        .map(key => (this.collections as any)[key])
-                        .map(col => col.close())
-                ))
-                // close internal storage instances
-                .then(() => this.internalStore.close())
-                .then(() => resolveClosePromise(true));
-        })();
+            await this.requestIdlePromise();
+
+            let closingError: Error | null = null;
+            try {
+                await Promise.all(this.onClose.map(fn => fn()));
+            } catch (err: unknown) {
+                closingError = err as Error;
+            }
+
+            /**
+             * Close all collections.
+             * This includes collections that are still created by a running addCollections() call
+             * and therefore are not in this.collections.
+             * Each collection must be closed only once because
+             * a second close() call would run the onClose handlers again.
+             */
+            await Promise.all(
+                Array.from(
+                    new Set(
+                        Array.from(OPEN_COLLECTIONS)
+                            .filter(col => col.database === this.asRxDatabase)
+                            .concat(Object.values(this.collections as any))
+                    )
+                ).map(col => col.close())
+            );
+
+            // close internal storage instances
+            await this.internalStore.close();
+
+            if (closingError) {
+                throw closingError;
+            }
+            resolveClosePromise(true);
+        })().catch((err) => {
+            /**
+             * If an error occurs during closing,
+             * we still have to mark the database as closed
+             * and clean up the instance tracking so that
+             * a new database with the same name can be created.
+             */
+            if (this.onClosed) {
+                this.onClosed();
+            }
+            this.closed = true;
+            reject(err);
+        });
 
         return promise;
     }
@@ -618,10 +754,18 @@ export class RxDatabaseBase<
      * deletes the database and its stored data.
      * Returns the names of all removed collections.
      */
-    remove(): Promise<string[]> {
-        return this
-            .close()
-            .then(() => removeRxDatabase(this.name, this.storage, this.multiInstance, this.password));
+    async remove(): Promise<string[]> {
+        /**
+         * Collect all collection onRemove handlers before closing,
+         * because close() will clear the collections and unsubscribe
+         * all listeners, making it impossible to trigger onRemove afterwards.
+         */
+        const collections = Object.values(this.collections as any) as RxCollection[];
+        await this.close();
+        await Promise.all(
+            collections.map(col => Promise.all(col.onRemove.map(fn => fn())))
+        );
+        return removeRxDatabase(this.name, this.storage, this.multiInstance, this.password, this.hashFunction);
     }
 
     get asRxDatabase(): RxDatabase<
@@ -656,16 +800,19 @@ function throwIfDatabaseNameUsed(
 }
 
 /**
- * Polyfill for https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Promise/withResolvers
+ * Defined at the module scope so that the getter
+ * only references the database and the collection name.
+ * A getter created inside of addCollections() would keep
+ * the created RxCollection instances in memory
+ * for the whole lifetime of the database.
  */
-function createPromiseWithResolvers<T>() {
-    let resolve!: (value: T | PromiseLike<T>) => void;
-    let reject!: (reason?: any) => void;
-    const promise = new Promise<T>((res, rej) => {
-        resolve = res;
-        reject = rej;
+function defineCollectionGetter(
+    database: RxDatabaseBase<any, any, any, any>,
+    collectionName: string
+) {
+    Object.defineProperty(database, collectionName, {
+        get: () => database.collections[collectionName]
     });
-    return { promise, resolve, reject };
 }
 
 function getDatabaseNameKey(
@@ -685,7 +832,7 @@ export async function createRxDatabaseStorageInstance<Internals, InstanceCreatio
     databaseName: string,
     options: InstanceCreationOptions,
     multiInstance: boolean,
-    password?: string
+    password?: string | any
 ): Promise<RxStorageInstance<InternalStoreDocType, Internals, InstanceCreationOptions>> {
     const internalStore = await storage.createStorageInstance<InternalStoreDocType>(
         {
@@ -702,6 +849,38 @@ export async function createRxDatabaseStorageInstance<Internals, InstanceCreatio
     return internalStore;
 }
 
+/**
+ * Creates an RxDatabase instance.
+ *
+ * In development, add the dev-mode plugin via `addRxPlugin()` **before** calling
+ * this function. The dev-mode plugin enables schema validation, detailed error
+ * messages, and other helpful runtime checks that are stripped from production builds.
+ *
+ * Need help? The RxDB Discord is the fastest place to reach the maintainers.
+ * @see https://rxdb.info/chat/?console=code RxDB Discord community and support
+ *
+ * @example
+ * ```ts
+ * import { createRxDatabase, addRxPlugin } from 'rxdb';
+ * import { RxDBDevModePlugin } from 'rxdb/plugins/dev-mode';
+ * import { wrappedValidateAjvStorage } from 'rxdb/plugins/validate-ajv';
+ * import { getRxStorageDexie } from 'rxdb/plugins/storage-dexie';
+ *
+ * // Add dev-mode plugin first, before any other RxDB code runs.
+ * if (process.env.NODE_ENV !== 'production') {
+ *   addRxPlugin(RxDBDevModePlugin);
+ * }
+ *
+ * const db = await createRxDatabase({
+ *   name: 'mydb',
+ *   // In dev-mode, wrap the storage with a validator so every write is
+ *   // checked against the schema and errors surface immediately.
+ *   storage: process.env.NODE_ENV !== 'production'
+ *     ? wrappedValidateAjvStorage({ storage: getRxStorageDexie() })
+ *     : getRxStorageDexie()
+ * });
+ * ```
+ */
 export function createRxDatabase<
     Collections = { [key: string]: RxCollection; },
     Internals = any,
@@ -716,17 +895,20 @@ export function createRxDatabase<
         multiInstance = true,
         eventReduce = true,
         ignoreDuplicate = false,
+        resetCollectionOnSchemaChange = false,
         options = {},
         cleanupPolicy,
         closeDuplicates = false,
         allowSlowCount = false,
         localDocuments = false,
         hashFunction = defaultHashSha256,
-        reactivity
+        reactivity,
+        liveQueryUpdateThrottleTime = 0
     }: RxDatabaseCreator<Internals, InstanceCreationOptions, Reactivity>
 ): Promise<
     RxDatabase<Collections, Internals, InstanceCreationOptions, Reactivity>
 > {
+    const eventReduceOptions = getEventReduceOptions(eventReduce);
     runPluginHooks('preCreateRxDatabase', {
         storage,
         instanceCreationOptions,
@@ -743,9 +925,29 @@ export function createRxDatabase<
     const databaseNameKeyUnclosedInstancesSet = DATABASE_UNCLOSED_INSTANCE_PROMISE_MAP.get(databaseNameKey) || new Set();
     const instancePromiseWithResolvers = createPromiseWithResolvers<RxDatabase<Collections, Internals, InstanceCreationOptions, Reactivity>>();
     const closeDuplicatesPromises = Array.from(databaseNameKeyUnclosedInstancesSet);
+    /**
+     * Only the creation call that has registered the name is allowed to release it.
+     * A call that was rejected before the registration must leave the name
+     * of the other still open instance untouched.
+     */
+    let hasRegisteredName = false;
     const onInstanceClosed = () => {
         databaseNameKeyUnclosedInstancesSet.delete(instancePromiseWithResolvers.promise as any as Promise<RxDatabase>);
-        USED_DATABASE_NAMES.delete(databaseNameKey);
+        if (
+            databaseNameKeyUnclosedInstancesSet.size === 0 &&
+            DATABASE_UNCLOSED_INSTANCE_PROMISE_MAP.get(databaseNameKey) === databaseNameKeyUnclosedInstancesSet
+        ) {
+            DATABASE_UNCLOSED_INSTANCE_PROMISE_MAP.delete(databaseNameKey);
+        }
+        if (hasRegisteredName) {
+            hasRegisteredName = false;
+            const count = ensureNotFalsy(USED_DATABASE_NAMES.get(databaseNameKey)) - 1;
+            if (count === 0) {
+                USED_DATABASE_NAMES.delete(databaseNameKey);
+            } else {
+                USED_DATABASE_NAMES.set(databaseNameKey, count);
+            }
+        }
     };
 
     databaseNameKeyUnclosedInstancesSet.add(instancePromiseWithResolvers.promise as any as Promise<RxDatabase>);
@@ -772,8 +974,14 @@ export function createRxDatabase<
             // check if combination already used
             throwIfDatabaseNameUsed(name, storage);
         }
+        if (resetCollectionOnSchemaChange && !overwritable.isDevMode()) {
+            throw newRxError('DB16', {
+                database: name
+            });
+        }
 
-        USED_DATABASE_NAMES.add(databaseNameKey);
+        USED_DATABASE_NAMES.set(databaseNameKey, (USED_DATABASE_NAMES.get(databaseNameKey) || 0) + 1);
+        hasRegisteredName = true;
 
         const databaseInstanceToken = randomToken(10);
         const storageInstance = await createRxDatabaseStorageInstance<
@@ -794,14 +1002,16 @@ export function createRxDatabase<
             instanceCreationOptions,
             password,
             multiInstance,
-            eventReduce,
+            eventReduceOptions !== false,
             options,
             storageInstance,
             hashFunction,
             cleanupPolicy,
             allowSlowCount,
             reactivity,
-            onInstanceClosed
+            onInstanceClosed,
+            liveQueryUpdateThrottleTime,
+            eventReduceOptions
         ) as RxDatabase<Collections>;
 
         await runAsyncPluginHooks('createRxDatabase', {
@@ -814,6 +1024,7 @@ export function createRxDatabase<
                 multiInstance,
                 eventReduce,
                 ignoreDuplicate,
+                resetCollectionOnSchemaChange,
                 options,
                 localDocuments
             }
@@ -842,7 +1053,13 @@ export async function removeRxDatabase(
     databaseName: string,
     storage: RxStorage<any, any>,
     multiInstance: boolean = true,
-    password?: string
+    password?: string | any,
+    /**
+     * If a hash function is provided,
+     * the meta documents of the collections are deleted
+     * so that other instances of the database close these collections.
+     */
+    hashFunction?: HashFunction
 ): Promise<string[]> {
     const databaseInstanceToken = randomToken(10);
     const dbInternalsStorageInstance = await createRxDatabaseStorageInstance(
@@ -866,7 +1083,8 @@ export async function removeRxDatabase(
             databaseName,
             collectionName,
             multiInstance,
-            password
+            password,
+            hashFunction
         ))
     );
 
@@ -898,6 +1116,7 @@ export function dbCount(): number {
 export async function isRxDatabaseFirstTimeInstantiated(
     database: RxDatabase
 ): Promise<boolean> {
+    await ensureNoStartupErrors(database);
     const tokenDoc = await database.storageTokenDocument;
     return tokenDoc.data.instanceToken === database.token;
 }

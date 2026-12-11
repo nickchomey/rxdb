@@ -103,7 +103,7 @@ export function pushQueryBuilderFromRxSchema(
     const operationName = ucfirst(queryName);
 
     const variableName = collectionName + prefixes.pushRow;
-    const returnFields = generateGQLOutputFields({ schema: input.schema, spaceCount: 2 })
+    const returnFields = generateGQLOutputFields({ schema: input.schema, spaceCount: 2, ignoreOutputKeys: input.ignoreOutputKeys })
 
     const builder: RxGraphQLReplicationPushQueryBuilder = (pushRows) => {
         const query = '' +
@@ -169,15 +169,20 @@ function generateGQLOutputFields(options: GenerateGQLOutputFieldsOptions) {
             continue;
         }
 
-        const value = properties[key];
-        if (value.type === "array" && value.items) {
-            outputFields.push(
-                LINE_SPACING + NESTED_SPACING + key + " {",
-                generateGQLOutputFields({ schema: value.items as any, spaceCount, depth: depth + 1 }),
-                LINE_SPACING + NESTED_SPACING + "}"
-            );
+        /**
+         * A GraphQL list field is selected like its item type,
+         * so arrays are unwrapped down to their item schema.
+         */
+        let value = properties[key];
+        while (hasType(value, "array") && value.items) {
+            value = value.items as any;
         }
-        if (value.type === "object") {
+        /**
+         * A GraphQL selection set must not be empty,
+         * so an object without known properties
+         * is selected as a leaf field like a scalar.
+         */
+        if (hasType(value, "object") && value.properties && Object.keys(value.properties).length > 0) {
             outputFields.push(
                 LINE_SPACING + NESTED_SPACING + key + " {",
                 generateGQLOutputFields({ schema: value, spaceCount, depth: depth + 1 }),
@@ -191,5 +196,6 @@ function generateGQLOutputFields(options: GenerateGQLOutputFieldsOptions) {
     return outputFields.join('\n');
 }
 
-
-
+function hasType(schemaPart: any, type: string): boolean {
+    return Array.isArray(schemaPart.type) ? schemaPart.type.includes(type) : schemaPart.type === type;
+}

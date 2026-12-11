@@ -8,9 +8,9 @@ import {
     WebsocketMessageType
 } from './websocket-types.ts';
 
-import ReconnectingWebSocket from 'reconnecting-websocket';
+import { ReconnectingWebSocket } from './reconnecting-websocket.ts';
 
-import { WebSocket } from 'ws';
+import { WebSocket, type ClientOptions } from 'ws';
 import {
     errorToPlainJson,
     randomToken,
@@ -18,16 +18,22 @@ import {
 } from '../../plugins/utils/index.ts';
 import {
     filter,
-    map,
-    Subject,
     firstValueFrom,
-    BehaviorSubject
+    Subject,
+    Subscription,
+    BehaviorSubject,
+    concatMap
 } from 'rxjs';
 import type {
     RxError,
     RxReplicationWriteToMasterRow
 } from '../../types/index.d.ts';
 import { newRxError } from '../../rx-error.ts';
+import {
+    deserializeAttachmentsOfDocs,
+    deserializeAttachmentsOfPullResult,
+    serializeAttachmentsOfWriteRows
+} from './websocket-attachments.ts';
 
 export type WebsocketClient = {
     url: string;
@@ -38,43 +44,41 @@ export type WebsocketClient = {
 };
 
 
-export async function createWebSocketClient<RxDocType>(options: WebsocketClientOptions<RxDocType>): Promise<WebsocketClient> {
+/**
+ * Does not wait for the connection. The socket connects in the
+ * background and retries until the server is reachable.
+ */
+function createWebSocketClientInstance<RxDocType>(
+    options: WebsocketClientOptions<RxDocType>,
+    clientOptions?: ClientOptions
+): WebsocketClient {
     const wsClient = new ReconnectingWebSocket(
         options.url,
         [],
-        { WebSocket }
+        { WebSocket, clientOptions }
     );
     const connected$ = new BehaviorSubject<boolean>(false);
     const message$ = new Subject<any>();
     const error$ = new Subject<any>();
     wsClient.onerror = (err: any) => {
-
-        console.log('--- WAS CLIENT GOT ERROR:');
-        console.log(err.error.message);
-
         const emitError = newRxError('RC_STREAM', {
             errors: toArray(err).map((er: any) => errorToPlainJson(er)),
             direction: 'pull'
         });
         error$.next(emitError);
     };
-    await new Promise<void>(res => {
-        wsClient.onopen = () => {
-
-            if (options.headers) {
-                const authMessage: WebsocketMessageType = {
-                    collection: options.collection.name,
-                    id: randomToken(10),
-                    params: [options.headers],
-                    method: 'auth'
-                };
-                wsClient.send(JSON.stringify(authMessage));
-            }
-
-            connected$.next(true);
-            res();
-        };
-    });
+    wsClient.onopen = () => {
+        if (options.headers) {
+            const authMessage: WebsocketMessageType = {
+                collection: options.collection.name,
+                id: randomToken(10),
+                params: [options.headers],
+                method: 'auth'
+            };
+            wsClient.send(JSON.stringify(authMessage));
+        }
+        connected$.next(true);
+    };
     wsClient.onclose = () => {
         connected$.next(false);
     };
@@ -91,13 +95,30 @@ export async function createWebSocketClient<RxDocType>(options: WebsocketClientO
         message$,
         error$
     };
+}
 
+export async function createWebSocketClient<RxDocType>(
+    options: WebsocketClientOptions<RxDocType>,
+    clientOptions?: ClientOptions
+): Promise<WebsocketClient> {
+    const websocketClient = createWebSocketClientInstance(options, clientOptions);
+    await firstValueFrom(websocketClient.connected$.pipe(filter(isConnected => isConnected)));
+    return websocketClient;
 }
 
 export async function replicateWithWebsocketServer<RxDocType, CheckpointType>(
     options: WebsocketClientOptions<RxDocType>
 ): Promise<RxReplicationState<RxDocType, CheckpointType>> {
-    const websocketClient = await createWebSocketClient(options);
+    const {
+        replicationIdentifier: _replicationIdentifier,
+        collection: _collection,
+        url: _url,
+        batchSize: _batchSize,
+        live: _live,
+        headers: _headers,
+        ...clientOptions
+    } = options;
+    const websocketClient = createWebSocketClientInstance(options, clientOptions);
     const wsClient = websocketClient.socket;
     const messages$ = websocketClient.message$;
 
@@ -107,6 +128,67 @@ export async function replicateWithWebsocketServer<RxDocType, CheckpointType>(
         const count = requestCounter++;
         return options.collection.database.token + '|' + requestFlag + '|' + count;
     }
+
+    /**
+     * Sends the request to the server and awaits the answer.
+     * When the client is not connected, the request is sent
+     * as soon as the connection is open again.
+     * @throws with an RxError if the connection is lost
+     * after the request was sent, because the answer
+     * of the server can then never arrive.
+     */
+    function sendRequestAndAwaitAnswer(
+        method: WebsocketMessageType['method'],
+        params: any[]
+    ): Promise<any> {
+        const requestId = getRequestId();
+        const request: WebsocketMessageType = {
+            id: requestId,
+            collection: options.collection.name,
+            method,
+            params
+        };
+        return new Promise<any>((res, rej) => {
+            let sent = false;
+            const subs: Subscription[] = [];
+            function finish(fn: () => void) {
+                subs.forEach(sub => sub.unsubscribe());
+                fn();
+            }
+            subs.push(
+                messages$.pipe(
+                    filter((msg: WebsocketMessageResponseType) => msg.id === requestId)
+                ).subscribe((msg: WebsocketMessageResponseType) => finish(() => res(msg.result)))
+            );
+            const rejectDisconnected = () => finish(() => rej(newRxError('RC_WEBSOCKET_DISCONNECTED', {
+                url: options.url,
+                collection: options.collection.name,
+                args: {
+                    method,
+                    id: requestId
+                }
+            })));
+            subs.push(
+                websocketClient.connected$.subscribe({
+                    next: (isConnected: boolean) => {
+                        /**
+                         * The socket can already be closing while connected$
+                         * still emits true. Then the request is not sent now
+                         * but after the next reconnect.
+                         */
+                        if (isConnected && !sent && wsClient.readyState === 1) {
+                            sent = true;
+                            wsClient.send(JSON.stringify(request));
+                        } else if (!isConnected && sent) {
+                            rejectDisconnected();
+                        }
+                    },
+                    complete: rejectDisconnected
+                })
+            );
+        });
+    }
+
     const replicationState = replicateRxCollection<RxDocType, CheckpointType>({
         collection: options.collection,
         replicationIdentifier: options.replicationIdentifier,
@@ -115,43 +197,19 @@ export async function replicateWithWebsocketServer<RxDocType, CheckpointType>(
             batchSize: options.batchSize,
             stream$: messages$.pipe(
                 filter((msg: WebsocketMessageResponseType) => msg.id === 'stream' && msg.collection === options.collection.name),
-                map((msg: WebsocketMessageResponseType) => msg.result)
+                concatMap((msg: WebsocketMessageResponseType) => deserializeAttachmentsOfPullResult<RxDocType, CheckpointType>(msg.result))
             ),
             async handler(lastPulledCheckpoint: CheckpointType | undefined, batchSize: number) {
-                const requestId = getRequestId();
-                const request: WebsocketMessageType = {
-                    id: requestId,
-                    collection: options.collection.name,
-                    method: 'masterChangesSince',
-                    params: [lastPulledCheckpoint, batchSize]
-                };
-                wsClient.send(JSON.stringify(request));
-                const result = await firstValueFrom(
-                    messages$.pipe(
-                        filter((msg: WebsocketMessageResponseType) => msg.id === requestId),
-                        map((msg: WebsocketMessageResponseType) => msg.result)
-                    )
-                );
+                const result = await sendRequestAndAwaitAnswer('masterChangesSince', [lastPulledCheckpoint, batchSize]);
+                await deserializeAttachmentsOfDocs<RxDocType>(result.documents);
                 return result;
             }
         },
         push: {
             batchSize: options.batchSize,
-            handler(docs: RxReplicationWriteToMasterRow<RxDocType>[]) {
-                const requestId = getRequestId();
-                const request: WebsocketMessageType = {
-                    id: requestId,
-                    collection: options.collection.name,
-                    method: 'masterWrite',
-                    params: [docs]
-                };
-                wsClient.send(JSON.stringify(request));
-                return firstValueFrom(
-                    messages$.pipe(
-                        filter((msg: WebsocketMessageResponseType) => msg.id === requestId),
-                        map((msg: WebsocketMessageResponseType) => msg.result)
-                    )
-                );
+            async handler(docs: RxReplicationWriteToMasterRow<RxDocType>[]) {
+                const conflicts = await sendRequestAndAwaitAnswer('masterWrite', [await serializeAttachmentsOfWriteRows(docs)]);
+                return deserializeAttachmentsOfDocs<RxDocType>(conflicts);
             }
         }
     });
@@ -182,6 +240,20 @@ export async function replicateWithWebsocketServer<RxDocType, CheckpointType>(
         }
     });
 
-    options.collection.onClose.push(() => websocketClient.socket.close());
+    const closeSocket = () => websocketClient.socket.close();
+    replicationState.onCancel.push(() => {
+        options.collection.onClose = options.collection.onClose.filter(fn => fn !== closeSocket);
+        closeSocket();
+    });
+    options.collection.onClose.push(closeSocket);
+    /**
+     * Closing the socket does not emit on connected$,
+     * so pending requests are rejected by completing it.
+     */
+    replicationState.canceled$.subscribe(canceled => {
+        if (canceled) {
+            websocketClient.connected$.complete();
+        }
+    });
     return replicationState;
 }

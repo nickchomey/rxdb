@@ -1,4 +1,4 @@
-import { Observable } from 'rxjs';
+import { Observable, defer } from 'rxjs';
 import {
     distinctUntilChanged,
     filter,
@@ -7,7 +7,6 @@ import {
     startWith
 } from 'rxjs';
 import { overwritable } from '../../overwritable.ts';
-import { getDocumentDataOfRxChangeEvent } from '../../rx-change-event.ts';
 import {
     basePrototype,
     createRxDocumentConstructor
@@ -18,7 +17,6 @@ import {
 } from '../../rx-error.ts';
 import {
     getWrappedStorageInstance,
-    getWrittenDocumentsFromBulkWriteResponse,
     writeSingle
 } from '../../rx-storage-helper.ts';
 import type {
@@ -36,6 +34,8 @@ import type {
     RxStorageChangeEvent
 } from '../../types/';
 import {
+    clone,
+    deepEqual,
     ensureNotFalsy,
     flatClone,
     getFromMapOrThrow,
@@ -47,10 +47,11 @@ import {
     getLocalDocStateByParent,
     LOCAL_DOC_STATE_BY_PARENT,
     LOCAL_DOC_STATE_BY_PARENT_RESOLVED,
-    RX_LOCAL_DOCUMENT_SCHEMA
+    RX_LOCAL_DOCUMENT_SCHEMA,
+    throwLocalDocumentWriteError
 } from './local-documents-helper.ts';
 import { isRxDatabase } from '../../rx-database.ts';
-import { DocumentCache } from '../../doc-cache.ts';
+import { DocumentCache, isNewerDocumentState } from '../../doc-cache.ts';
 import { IncrementalWriteQueue } from '../../incremental-write.ts';
 
 const RxDocumentParent = createRxDocumentConstructor() as any;
@@ -92,16 +93,28 @@ const RxLocalDocumentPrototype: any = {
         const state = getFromMapOrThrow(LOCAL_DOC_STATE_BY_PARENT_RESOLVED, this.parent);
 
         const id = this.primary;
-        return _this.parent.eventBulks$.pipe(
-            filter((bulk: RxChangeEventBulk<any>) => !!bulk.isLocal),
+        /**
+         * When the parent is the RxDatabase,
+         * the eventBulks$ stream contains events from all collections.
+         * Local documents on the database and on a collection can share the same id
+         * so we must filter out events that belong to a collection-level local doc
+         * to not leak their state into the database-level local doc observable.
+         */
+        const parentIsDatabase = isRxDatabase(_this.parent);
+        return defer(() => _this.parent.eventBulks$.pipe(
+            filter((bulk: RxChangeEventBulk<any>) =>
+                !!bulk.isLocal &&
+                (parentIsDatabase ? !bulk.collectionName : true)
+            ),
             map((bulk: RxChangeEventBulk<any>) => bulk.events.find((ev: RxStorageChangeEvent<any>) => ev.documentId === id)),
             filter((event: RxStorageChangeEvent<any> | undefined) => !!event),
-            map((changeEvent: any) => getDocumentDataOfRxChangeEvent(ensureNotFalsy(changeEvent))),
-            startWith(state.docCache.getLatestDocumentData(this.primary)),
-            distinctUntilChanged((prev: any, curr: any) => prev._rev === curr._rev),
-            map((docData: any) => state.docCache.getCachedRxDocument(docData)),
+            map((changeEvent: any) => ensureNotFalsy(changeEvent).documentData),
+            startWith(state.docCache.getLatestDocumentData(id)),
+            distinctUntilChanged((prev: any, curr: any) => prev._rev === curr._rev || !isNewerDocumentState(curr, prev)),
+            map((docData: any) => state.docCache.getCachedRxDocument(docData))
+        )).pipe(
             shareReplay(RXJS_SHARE_REPLAY_DEFAULTS)
-        ) as Observable<any>;;
+        ) as Observable<any>;
     },
     get $$(): any {
         const _this: RxLocalDocumentClass = this as any;
@@ -109,7 +122,7 @@ const RxLocalDocumentPrototype: any = {
         const reactivity = db.getReactivityFactory();
         return reactivity.fromObservable(
             _this.$,
-            _this.getLatest()._data,
+            _this.getLatest(),
             db
         );
     },
@@ -146,22 +159,11 @@ const RxLocalDocumentPrototype: any = {
     },
     get$(this: RxDocument, objPath: string) {
         objPath = 'data.' + objPath;
-
-        if (overwritable.isDevMode()) {
-            if (objPath.includes('.item.')) {
-                throw newRxError('LD3', {
-                    objPath
-                });
-            }
-            if (objPath === this.primaryPath) {
-                throw newRxError('LD4');
-            }
-        }
         return this.$
             .pipe(
                 map((localDocument: any) => localDocument._data),
                 map((data: any) => getProperty(data, objPath)),
-                distinctUntilChanged()
+                distinctUntilChanged(deepEqual)
             );
     },
     get$$(this: RxDocument, objPath: string) {
@@ -192,28 +194,69 @@ const RxLocalDocumentPrototype: any = {
             Object
                 .entries(patch)
                 .forEach(([k, v]) => {
-                    docData[k] = v;
+                    if (typeof v === 'undefined') {
+                        delete docData[k];
+                    } else {
+                        docData[k] = v;
+                    }
                 });
             return docData;
         });
     },
-    async _saveData(this: RxLocalDocument<any>, newData: RxDocumentData<RxLocalDocumentData>) {
+    async modify<DocData>(
+        this: RxLocalDocument<any, DocData>,
+        mutationFunction: LocalDocumentModifyFunction<any>
+    ) {
+        const newData: RxDocumentData<RxLocalDocumentData<any>> = clone(this._data);
+        newData.data = await mutationFunction(newData.data, this);
+        return (this as any)._saveData(newData);
+    },
+    patch(patch: Partial<any>) {
+        return this.modify((docData: any) => {
+            Object
+                .entries(patch)
+                .forEach(([k, v]) => {
+                    if (typeof v === 'undefined') {
+                        delete docData[k];
+                    } else {
+                        docData[k] = v;
+                    }
+                });
+            return docData;
+        });
+    },
+    async _saveData(
+        this: RxLocalDocument<any>,
+        newData: RxDocumentData<RxLocalDocumentData>
+    ): Promise<RxLocalDocument<any>> {
         const state = await getLocalDocStateByParent(this.parent);
         const oldData: RxDocumentData<RxLocalDocumentData> = this._data;
-        newData.id = (this as any).id;
-        const writeRows = [{
-            previous: oldData,
-            document: newData
-        }];
-        return state.storageInstance.bulkWrite(writeRows, 'local-document-save-data')
-            .then((res) => {
-                if (res.error[0]) {
-                    throw res.error[0];
-                }
-                const success = getWrittenDocumentsFromBulkWriteResponse(this.collection.schema.primaryPath, writeRows, res)[0];
-                newData = flatClone(newData);
-                newData._rev = success._rev;
+
+        // deleted documents cannot be changed
+        if (oldData._deleted) {
+            throw newRxError('DOC11', {
+                id: this.primary,
+                document: this
             });
+        }
+        newData = flatClone(newData);
+        newData.id = this.primary;
+        try {
+            const writeResult = await writeSingle(state.storageInstance, {
+                previous: oldData,
+                document: newData
+            }, 'local-document-save-data');
+            return state.docCache.getCachedRxDocument(writeResult) as any;
+        } catch (error: any) {
+            if (error && error.status === 409) {
+                throw newRxError('CONFLICT', {
+                    id: this.primary,
+                    writeError: error,
+                    data: newData
+                });
+            }
+            throw error;
+        }
     },
 
     async remove(this: RxLocalDocument<any>): Promise<RxLocalDocument<any>> {
@@ -224,7 +267,20 @@ const RxLocalDocumentPrototype: any = {
             previous: this._data,
             document: writeData
         }, 'local-document-remove')
-            .then((writeResult) => state.docCache.getCachedRxDocument(writeResult) as any);
+            .then(
+                (writeResult) => state.docCache.getCachedRxDocument(writeResult) as any,
+                err => throwLocalDocumentWriteError(this.parent, this.primary, err)
+            );
+    },
+    async incrementalRemove(this: RxLocalDocument<any>): Promise<RxLocalDocument<any>> {
+        const state = await getLocalDocStateByParent(this.parent);
+        return state.incrementalWriteQueue.addWrite(
+            this._data as any,
+            (docData) => {
+                docData._deleted = true;
+                return docData;
+            }
+        ).then(result => state.docCache.getCachedRxDocument(result as any) as any);
     }
 };
 

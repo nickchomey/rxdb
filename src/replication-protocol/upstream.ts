@@ -21,6 +21,7 @@ import {
     batchArray,
     clone,
     ensureNotFalsy,
+    flatClone,
     getHeightOfRevision,
     PROMISE_RESOLVE_FALSE
 } from '../plugins/utils/index.ts';
@@ -32,6 +33,7 @@ import {
     resolveConflictError
 } from './conflicts.ts';
 import {
+    MASTER_WRITE_NOT_SENT,
     stripAttachmentsDataFromMetaWriteRows,
     writeDocToDocState
 } from './helper.ts';
@@ -89,7 +91,7 @@ export async function startReplicationUpstream<RxDocType, CheckpointType>(
         checkpoint?: CheckpointType;
         docs: ById<RxDocumentData<RxDocType>>;
     } = {
-        docs: {}
+        docs: Object.create(null)
     };
 
     const sub = state.input.forkInstance.changeStream()
@@ -161,6 +163,15 @@ export async function startReplicationUpstream<RxDocType, CheckpointType>(
              */
             if (promises.size > 3) {
                 await Promise.race(Array.from(promises));
+                /**
+                 * The replication might have been canceled while we waited
+                 * for the master, for example when a schema migration is interrupted.
+                 * The forkInstance can already be closed at this point,
+                 * so we must not read from it anymore.
+                 */
+                if (state.events.canceled.getValue()) {
+                    break;
+                }
             }
             const upResult = await getChangedDocumentsSince(
                 state.input.forkInstance,
@@ -230,9 +241,13 @@ export async function startReplicationUpstream<RxDocType, CheckpointType>(
                 }
 
                 if (taskWithTime.task === 'RESYNC') {
-                    state.events.active.up.next(false);
+                    /**
+                     * The upstream must stay active while the checkpoint iteration
+                     * pushes, so that the downstream delays the stream events
+                     * of the pushed documents until their assumed master state is stored.
+                     */
                     await upstreamInitialSync();
-                    return;
+                    return processTasks();
                 }
 
                 /**
@@ -282,13 +297,14 @@ export async function startReplicationUpstream<RxDocType, CheckpointType>(
         });
         nonPersistedFromMaster.checkpoint = checkpoint;
 
+        let upDocsById: ById<RxDocumentData<RxDocType>> = Object.create(null);
         persistenceQueue = persistenceQueue.then(async () => {
             if (state.events.canceled.getValue()) {
                 return false;
             }
 
-            const upDocsById: ById<RxDocumentData<RxDocType>> = nonPersistedFromMaster.docs;
-            nonPersistedFromMaster.docs = {};
+            upDocsById = nonPersistedFromMaster.docs;
+            nonPersistedFromMaster.docs = Object.create(null);
             const useCheckpoint = nonPersistedFromMaster.checkpoint;
             const docIds = Object.keys(upDocsById);
             /**
@@ -313,15 +329,25 @@ export async function startReplicationUpstream<RxDocType, CheckpointType>(
                 return false;
             }
 
-            const assumedMasterState = await getAssumedMasterState(
-                state,
-                docIds
-            );
+            const [assumedMasterState, currentForkStates] = await Promise.all([
+                getAssumedMasterState(
+                    state,
+                    docIds
+                ),
+                state.input.forkInstance.findDocumentsById(docIds, true)
+            ]);
+            /**
+             * An earlier cycle can have written a resolved conflict to the fork
+             * after these document states were read, so the current fork state is pushed.
+             */
+            currentForkStates.forEach(doc => {
+                upDocsById[(doc as any)[state.primaryPath]] = doc;
+            });
 
-            const writeRowsToMaster: ById<RxReplicationWriteToMasterRow<RxDocType>> = {};
+            const writeRowsToMaster: ById<RxReplicationWriteToMasterRow<RxDocType>> = Object.create(null);
             const writeRowsToMasterIds: string[] = [];
-            const writeRowsToMeta: BulkWriteRowById<RxStorageReplicationMeta<RxDocType, any>> = {};
-            const forkStateById: ById<RxDocumentData<RxDocType>> = {};
+            const writeRowsToMeta: BulkWriteRowById<RxStorageReplicationMeta<RxDocType, any>> = Object.create(null);
+            const forkStateById: ById<RxDocumentData<RxDocType>> = Object.create(null);
 
             await Promise.all(
                 docIds.map(async (docId) => {
@@ -386,7 +412,12 @@ export async function startReplicationUpstream<RxDocType, CheckpointType>(
 
             const writeRowsArray = Object.values(writeRowsToMaster);
             const conflictIds: Set<string> = new Set();
-            const conflictsById: ById<WithDeleted<RxDocType>> = {};
+            const conflictsById: ById<WithDeleted<RxDocType>> = Object.create(null);
+            /**
+             * The replicationHandler.masterWrite() can change the rows.
+             * The conflict handler must get the states of the fork.
+             */
+            const writeRowsBeforeMasterWrite: ById<RxReplicationWriteToMasterRow<RxDocType>> = Object.create(null);
 
             /**
              * To always respect the push.batchSize,
@@ -395,6 +426,7 @@ export async function startReplicationUpstream<RxDocType, CheckpointType>(
              * called with more documents than what the batchSize limits.
              */
             const writeBatches = batchArray(writeRowsArray, state.input.pushBatchSize);
+            const notSentDocIds = new Set<string>();
             await Promise.all(
                 writeBatches.map(async (writeBatch) => {
 
@@ -411,7 +443,16 @@ export async function startReplicationUpstream<RxDocType, CheckpointType>(
                             })
                         );
                     }
+                    const batchDocIds = writeBatch.map(row => {
+                        const docId: string = (row.newDocumentState as any)[state.primaryPath];
+                        writeRowsBeforeMasterWrite[docId] = flatClone(row);
+                        return docId;
+                    });
                     const masterWriteResult = await replicationHandler.masterWrite(writeBatch);
+                    if (masterWriteResult === MASTER_WRITE_NOT_SENT) {
+                        batchDocIds.forEach(docId => notSentDocIds.add(docId));
+                        return;
+                    }
                     masterWriteResult.forEach(conflictDoc => {
                         const id = (conflictDoc as any)[state.primaryPath];
                         conflictIds.add(id);
@@ -420,18 +461,48 @@ export async function startReplicationUpstream<RxDocType, CheckpointType>(
                 })
             );
 
+            if (state.events.canceled.getValue()) {
+                nonPersistedFromMaster.docs = Object.assign(upDocsById, nonPersistedFromMaster.docs);
+                return false;
+            }
+
+            /**
+             * When the replication is paused during a push retry,
+             * masterWrite() returns MASTER_WRITE_NOT_SENT for the batches
+             * that were not sent. Only the documents of these batches
+             * must not be marked as pushed. They are put back into the
+             * non-persisted list and no checkpoint is stored in this cycle,
+             * so that a later cycle, which stores a checkpoint behind them, pushes them too.
+             * The documents of the other batches have reached the master
+             * and are processed like in every other cycle.
+             */
+            if (notSentDocIds.size > 0) {
+                const notSentDocs: ById<RxDocumentData<RxDocType>> = Object.create(null);
+                notSentDocIds.forEach(docId => {
+                    notSentDocs[docId] = upDocsById[docId];
+                });
+                nonPersistedFromMaster.docs = Object.assign(notSentDocs, nonPersistedFromMaster.docs);
+            }
+
             const useWriteRowsToMeta: BulkWriteRow<RxStorageReplicationMeta<RxDocType, any>>[] = [];
 
             writeRowsToMasterIds.forEach(docId => {
-                if (!conflictIds.has(docId)) {
-                    state.events.processed.up.next(writeRowsToMaster[docId]);
+                if (!conflictIds.has(docId) && !notSentDocIds.has(docId)) {
+                    /**
+                     * Skip the processed.up emission for rows that were
+                     * filtered out by the replicationHandler.masterWrite()
+                     * wrapper (e.g. via a push modifier returning null).
+                     * Such rows have their newDocumentState set to null to
+                     * signal they were not actually sent to the master.
+                     * We still persist their meta state so that the upstream
+                     * does not keep retrying them.
+                     */
+                    if (writeRowsToMaster[docId].newDocumentState !== null) {
+                        state.events.processed.up.next(writeRowsToMaster[docId]);
+                    }
                     useWriteRowsToMeta.push(writeRowsToMeta[docId]);
                 }
             });
-
-            if (state.events.canceled.getValue()) {
-                return false;
-            }
 
             if (!state.skipStoringPullMeta && useWriteRowsToMeta.length > 0) {
                 await state.input.metaInstance.bulkWrite(
@@ -451,12 +522,12 @@ export async function startReplicationUpstream<RxDocType, CheckpointType>(
             if (conflictIds.size > 0) {
                 state.stats.up.persistToMasterHadConflicts = state.stats.up.persistToMasterHadConflicts + 1;
                 const conflictWriteFork: BulkWriteRow<RxDocType>[] = [];
-                const conflictWriteMeta: BulkWriteRowById<RxStorageReplicationMeta<RxDocType, any>> = {};
+                const conflictWriteMeta: BulkWriteRowById<RxStorageReplicationMeta<RxDocType, any>> = Object.create(null);
                 await Promise.all(
                     Object
                         .entries(conflictsById)
                         .map(([docId, realMasterState]) => {
-                            const writeToMasterRow = writeRowsToMaster[docId];
+                            const writeToMasterRow = writeRowsBeforeMasterWrite[docId];
                             const input = {
                                 newDocumentState: writeToMasterRow.newDocumentState,
                                 assumedMasterState: writeToMasterRow.assumedMasterState,
@@ -487,6 +558,14 @@ export async function startReplicationUpstream<RxDocType, CheckpointType>(
                             });
                         })
                 );
+
+                /**
+                 * The replication might have been canceled while the conflicts
+                 * were resolved. Then the storage instances might already be closed.
+                 */
+                if (state.events.canceled.getValue()) {
+                    return false;
+                }
 
                 if (conflictWriteFork.length > 0) {
                     hadConflictWrites = true;
@@ -532,7 +611,7 @@ export async function startReplicationUpstream<RxDocType, CheckpointType>(
                                 conflictWriteMeta[docId]
                             );
                         });
-                    if (useMetaWrites.length > 0) {
+                    if (useMetaWrites.length > 0 && !state.events.canceled.getValue()) {
                         await state.input.metaInstance.bulkWrite(
                             stripAttachmentsDataFromMetaWriteRows(state, useMetaWrites),
                             'replication-up-write-conflict-meta'
@@ -547,10 +626,23 @@ export async function startReplicationUpstream<RxDocType, CheckpointType>(
              * but to ensure order on parallel checkpoint writes,
              * we have to use a queue.
              */
-            rememberCheckpointBeforeReturn();
+            if (notSentDocIds.size === 0) {
+                rememberCheckpointBeforeReturn();
+            }
 
             return hadConflictWrites;
         }).catch(unhandledError => {
+            /**
+             * The documents of a failed cycle are not persisted to the master.
+             * They are added back to the non-persisted list so that
+             * the next cycle processes them together with its own documents
+             * and no up-checkpoint is stored that skips them.
+             */
+            Object.entries(upDocsById).forEach(([docId, docData]) => {
+                if (!nonPersistedFromMaster.docs[docId]) {
+                    nonPersistedFromMaster.docs[docId] = docData;
+                }
+            });
             state.events.error.next(unhandledError);
             return false;
         });

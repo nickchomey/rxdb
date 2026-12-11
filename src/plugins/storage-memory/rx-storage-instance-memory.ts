@@ -8,6 +8,7 @@ import {
 } from '../../custom-index.ts';
 import { getPrimaryFieldOfPrimaryKey } from '../../rx-schema-helper.ts';
 import {
+    applySkipAndLimitToCount,
     categorizeBulkWriteRows
 } from '../../rx-storage-helper.ts';
 import type {
@@ -60,7 +61,7 @@ import type {
     RxStorageMemoryInstanceCreationOptions,
     RxStorageMemorySettings
 } from './memory-types.ts';
-import { getQueryMatcher, getSortComparator } from '../../rx-query-helper.ts';
+import { createTopKDocumentsCollector, getQueryMatcher, getSortComparator, sortAndSliceDocuments } from '../../rx-query-helper.ts';
 import { newRxError } from '../../rx-error.ts';
 
 /**
@@ -291,7 +292,12 @@ export class RxStorageInstanceMemory<RxDocType> implements RxStorageInstance<
         const query = preparedQuery.query;
 
         const skip = query.skip ? query.skip : 0;
-        const limit = query.limit ? query.limit : Infinity;
+        /**
+         * Use typeof so an explicit `limit: 0` from the mango query is
+         * honored. The previous truthy check treated `0` as "no limit"
+         * and returned all matching documents.
+         */
+        const limit = typeof query.limit === 'number' ? query.limit : Infinity;
         const skipPlusLimit = skip + limit;
 
         let queryMatcher: QueryMatcher<RxDocumentData<RxDocType>> | false = false;
@@ -341,6 +347,15 @@ export class RxStorageInstanceMemory<RxDocType> implements RxStorageInstance<
         let rows: RxDocumentData<RxDocType>[] = [];
 
         /**
+         * When the index does not provide the sort order,
+         * only the first skip+limit documents in sort order
+         * are kept via a top-k selection instead of sorting all matches.
+         */
+        const sortComparator = mustManuallyResort
+            ? getSortComparator(this.schema, preparedQuery.query)
+            : undefined;
+
+        /**
          * @performance
          * If the selector is satisfied by the index,
          * we can extract all documents in the range without
@@ -359,6 +374,23 @@ export class RxStorageInstanceMemory<RxDocType> implements RxStorageInstance<
                     rows[i] = docsWithIndex[indexOfLower + i][1];
                 }
             }
+            if (sortComparator) {
+                rows = sortAndSliceDocuments<RxDocumentData<RxDocType>>(rows, sortComparator, skip, query.limit);
+            }
+        } else if (sortComparator) {
+            const collector = createTopKDocumentsCollector<RxDocumentData<RxDocType>>(sortComparator, skip, query.limit);
+            while (indexOfLower <= indexOfUpper) {
+                const currentRow = docsWithIndex[indexOfLower];
+                if (!currentRow) {
+                    break;
+                }
+                const currentDoc = currentRow[1];
+                if (queryMatcher(currentDoc)) {
+                    collector.push(currentDoc);
+                }
+                indexOfLower++;
+            }
+            rows = collector.getResult();
         } else {
             let done = false;
             while (!done) {
@@ -375,9 +407,7 @@ export class RxStorageInstanceMemory<RxDocType> implements RxStorageInstance<
                     rows.push(currentDoc);
                 }
 
-                if (
-                    (rows.length >= skipPlusLimit && !mustManuallyResort)
-                ) {
+                if (rows.length >= skipPlusLimit) {
                     done = true;
                 }
 
@@ -385,13 +415,8 @@ export class RxStorageInstanceMemory<RxDocType> implements RxStorageInstance<
             }
         }
 
-        if (mustManuallyResort) {
-            const sortComparator = getSortComparator(this.schema, preparedQuery.query);
-            rows = rows.sort(sortComparator);
-        }
-
         // apply skip and limit boundaries.
-        if (skip !== 0 || rows.length > skipPlusLimit) {
+        if (!mustManuallyResort && (skip !== 0 || rows.length > skipPlusLimit)) {
             rows = rows.slice(skip, skipPlusLimit);
         }
 
@@ -446,15 +471,59 @@ export class RxStorageInstanceMemory<RxDocType> implements RxStorageInstance<
 
             const count = Math.max(0, indexOfUpper - indexOfLower + 1);
             return Promise.resolve({
-                count,
+                count: applySkipAndLimitToCount(count, preparedQuery.query),
                 mode: 'fast'
             });
         }
 
-        return this.query(preparedQuery).then(result => ({
-            count: result.documents.length,
+        const queryMatcher = getQueryMatcher(
+            this.schema,
+            preparedQuery.query
+        );
+        const queryPlanFields: string[] = queryPlan.index;
+        const index: string[] = queryPlanFields;
+        const lowerBound: any[] = queryPlan.startKeys;
+        const lowerBoundString = getStartIndexStringFromLowerBound(
+            this.schema,
+            index,
+            lowerBound
+        );
+        const upperBound: any[] = queryPlan.endKeys;
+        const upperBoundString = getStartIndexStringFromUpperBound(
+            this.schema,
+            index,
+            upperBound
+        );
+        const indexName = getMemoryIndexName(index);
+        if (!this.internals.byIndex[indexName]) {
+            throw newRxError('SNH', { args: { indexName } });
+        }
+        const docsWithIndex = this.internals.byIndex[indexName].docsWithIndex;
+
+        let indexOfLower = queryPlan.inclusiveStart
+            ? boundGEByIndexString(docsWithIndex, lowerBoundString)
+            : boundGTByIndexString(docsWithIndex, lowerBoundString);
+
+        const indexOfUpper = queryPlan.inclusiveEnd
+            ? boundLEByIndexString(docsWithIndex, upperBoundString)
+            : boundLTByIndexString(docsWithIndex, upperBoundString);
+
+        let count = 0;
+        while (indexOfLower <= indexOfUpper) {
+            const currentRow = docsWithIndex[indexOfLower];
+            if (!currentRow) {
+                break;
+            }
+            if (queryMatcher(currentRow[1])) {
+                count++;
+            }
+            indexOfLower++;
+        }
+
+        return Promise.resolve({
+            count: applySkipAndLimitToCount(count, preparedQuery.query),
             mode: 'fast' as const
-        }));
+        });
     }
 
     cleanup(minimumDeletedTime: number): Promise<boolean> {
@@ -491,7 +560,12 @@ export class RxStorageInstanceMemory<RxDocType> implements RxStorageInstance<
                     this.internals,
                     currentDoc[1]
                 );
-                indexOfLower++;
+                /**
+                 * Do NOT increment indexOfLower after removal.
+                 * removeDocFromState() splices the element out of the array,
+                 * so the next element shifts into the current position.
+                 * Incrementing would skip it.
+                 */
             }
         }
         return PROMISE_RESOLVE_TRUE;

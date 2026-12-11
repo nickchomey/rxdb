@@ -5,18 +5,16 @@ description: Experience a powerful JSON database with RxDB, built for JavaScript
 image: /headers/json-database.jpg
 ---
 
+import {Faq, FaqItem} from '@site/src/components/faq';
 import { PerformanceChart } from '@site/src/components/performance-chart';
 import { PERFORMANCE_DATA_BROWSER, PERFORMANCE_METRICS } from '@site/src/components/performance-data';
+import {CenteredImage} from '@site/src/components/centered-image';
 
 # RxDB - JSON Database for JavaScript
 
 Storing data as **JSON documents** in a **[NoSQL](./in-memory-nosql-database.md)** database is not just a trend; it's a practical choice. JSON data is highly compatible with various tools and is human-readable, making it an excellent fit for modern applications. JSON documents offer more flexibility compared to traditional SQL table rows, as they can contain nested data structures. This article introduces [RxDB](https://rxdb.info/), an open-source, flexible, performant, and battle-tested NoSQL JSON database specifically designed for **JavaScript** applications.
 
-<center>
-    <a href="https://rxdb.info/">
-        <img src="../files/logo/rxdb_javascript_database.svg" alt="JSON Database" width="220" />
-    </a>
-</center>
+<RxdbLogo alt="JSON Database" />
 
 ## Why Choose a JSON Database?
 - **JavaScript Friendliness**: JavaScript, a prevalent language for web development, naturally uses JSON for data representation. Using a JSON database aligns seamlessly with JavaScript's native data format.
@@ -30,7 +28,7 @@ Storing data as **JSON documents** in a **[NoSQL](./in-memory-nosql-database.md)
 ## Storage and Access Options for JSON Documents
 When incorporating JSON documents into your application, you have several storage and access options to consider:
 
-- **Local In-App Database with In-Memory Storage**: Ideal for lightweight applications or temporary data storage, this option keeps data in memory, ensuring fast read and write operations. However, data is not persistet beyond the current application session, making it suitable for temporary data storage. With RxDB, the [memory RxStorage](../rx-storage-memory.md) can be utilized to create an in-memory database.
+- **Local In-App Database with In-Memory Storage**: Ideal for lightweight applications or temporary data storage, this option keeps data in memory, ensuring fast read and write operations. However, data is not persisted beyond the current application session, making it suitable for temporary data storage. With RxDB, the [memory RxStorage](../rx-storage-memory.md) can be utilized to create an in-memory database.
 
 - **Local In-App Database with Persistent Storage**: Suitable for applications requiring data retention across sessions. Data is stored on the user's device or inside of the Node.js application, offering persistence between application sessions. It balances speed and data retention, making it versatile for various applications. With RxDB, a whole range of persistent storages is available. As example, for browser there is the [IndexedDB storage](../rx-storage-indexeddb.md). For server side applications, the [Node.js Filesystem storage](../rx-storage-filesystem-node.md) can be used. There are [many more storages](../rx-storage.md) for React-Native, Flutter, Capacitors.js and others.
 
@@ -48,7 +46,7 @@ When your application's schema evolves, RxDB provides [migration strategies](../
 
 ```javascript
 // RxDB Schema example
-const mySchema = {
+const todoSchema = {
     version: 0,
     primaryKey: 'id', // <- define the primary key for your documents
     type: 'object',
@@ -58,18 +56,19 @@ const mySchema = {
             maxLength: 100 // <- the primary key must have set maxLength
         },
         name: {
-            type: 'string',
-            maxLength: 100
+            type: 'string'
         },
         done: {
-            type: 'boolean'
+            type: 'boolean',
+            default: false
         },
-        timestamp: {
+        dueAt: {
             type: 'string',
-            format: 'date-time'
+            format: 'date-time',
+            maxLength: 30
         }
     },
-    required: ['id', 'name', 'done', 'timestamp']
+    required: ['id', 'name', 'done', 'dueAt']
 }
 ```
 
@@ -80,9 +79,7 @@ RxDB offers versatile storage solutions for browser-based applications:
 
 - **Observable Queries**: With RxDB, you can create observable [queries](../rx-query.md) that work seamlessly across multiple browser tabs, providing real-time updates and synchronization.
 
-<p align="center">
-  <img src="../files/multiwindow.gif" alt="multi tab support" width="450" />
-</p>
+<CenteredImage src="../files/multiwindow.gif" alt="multi tab support" width={450} height={284} />
 
 ## RxDB JSON Database Performance
 
@@ -92,7 +89,7 @@ Certainly! Let's delve deeper into the performance aspects of RxDB when it comes
 
 2. **Scalability:** As your application grows and your [JSON dataset](./json-based-database.md) expands, RxDB scales gracefully. Its performance remains consistent, enabling you to handle increasingly larger volumes of data without compromising on speed or responsiveness. This scalability is essential for applications that need to accommodate growing user bases and evolving data needs.
 
-3. **Reduced Latency:** RxDB's streamlined data access mechanisms significantly reduce latency when working with JSON data. Whether you're reading from the database, making updates, or synchronizing data between clients and servers, RxDB's optimized operations help minimize the delays often associated with data access. Observed queries are optimized with the [EventReduce algorithm](https://github.com/pubkey/event-reduce) to provide nearly-instand UI updates on data changes.
+3. **Reduced Latency:** RxDB's streamlined data access mechanisms significantly reduce latency when working with JSON data. Whether you're reading from the database, making updates, or synchronizing data between clients and servers, RxDB's optimized operations help minimize the delays often associated with data access. Observed queries are optimized with the [EventReduce algorithm](https://github.com/pubkey/event-reduce) to provide nearly instant UI updates on data changes.
 
 4. **RxStorage Layer**: Because RxDB allows you to swap out the storage layer. A storage with the most optimal performance can be chosen for each runtime while not touching other database code. Depending on the access patterns, you can pick exactly the storage that is best:
 
@@ -107,6 +104,31 @@ For mobile app developers working with React Native, RxDB offers a convenient so
 
 ## Using SQLite as a JSON Database
 In some cases, you might want to use SQLite as a backend storage solution for your JSON data. RxDB can be configured [to work with SQLite](../rx-storage-sqlite.md), providing the benefits of both a relational database system and JSON document storage. This hybrid approach can be advantageous when dealing with complex data relationships while retaining the flexibility of JSON data representation.
+
+## FAQ
+
+<Faq>
+<FaqItem question="What is a JSON database?">
+
+A JSON database stores each record as a JSON document instead of as a row in a table. A document can contain nested objects and arrays, and documents are found by queries on their fields. MongoDB and CouchDB are JSON databases on the server. RxDB is a JSON database that runs on the client.
+
+</FaqItem>
+<FaqItem question="Can I use a JSON file as a database?">
+
+For small data with a single process, yes. Each write has to rewrite the whole file, there are no indexes, and two writes at the same time can overwrite each other. A JSON database keeps the document format and adds indexes, queries, and safe writes.
+
+</FaqItem>
+<FaqItem question="What is the difference between a JSON database and a SQL database?">
+
+A SQL database stores rows in tables with fixed columns and joins the tables in queries. A JSON database stores whole documents and reads them without joins. Many SQL databases also have JSON columns, for example the JSONB type of PostgreSQL. The article about [JSON-based databases](./json-based-database.md) compares the approaches.
+
+</FaqItem>
+<FaqItem question="Which JSON database can I use in JavaScript?">
+
+It depends on where the data lives. On a server, MongoDB and CouchDB are common. In the browser, in Node.js, and in React Native, RxDB stores JSON documents locally, validates them against a [JSON schema](../rx-schema.md), and can [sync](../replication.md) them with a backend.
+
+</FaqItem>
+</Faq>
 
 ## Follow Up
 To further explore RxDB and get started with using it in your frontend applications, consider the following resources:

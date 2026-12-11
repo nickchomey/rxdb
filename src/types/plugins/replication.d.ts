@@ -130,7 +130,7 @@ export type ReplicationOptions<RxDocType, CheckpointType> = {
      * Like 'my-rest-replication-to-https://example.com/api/sync'
      */
     replicationIdentifier: string;
-    collection: RxCollection<RxDocType, unknown, unknown, unknown>;
+    collection: RxCollection<RxDocType, any, any, any>;
     /**
      * Define a custom property that is used
      * to flag a document as being deleted.
@@ -173,3 +173,13 @@ export type ReplicationOptions<RxDocType, CheckpointType> = {
      */
     autoStart?: boolean;
 };
+
+/**
+ * Defines how awaitInSync() and awaitInitialReplication()
+ * behave when the replication is canceled or removed
+ * before the awaited state is reached.
+ * - 'resolve': the promise resolves
+ * - 'reject': the promise rejects with RC_CANCELED
+ * - 'pending': the promise never resolves
+ */
+export type ReplicationAwaitOnCancel = 'resolve' | 'reject' | 'pending';

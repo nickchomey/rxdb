@@ -1,5 +1,5 @@
 ---
-title: RxDB LocalStorage - The Easiest Way to Persist Data in Your Web App
+title: RxDB LocalStorage - The Easiest Way to Persist Data on the Web
 slug: rx-storage-localstorage.html
 description: Discover how to quickly set up RxDB's LocalStorage-based storage as the recommended default. Learn its benefits, limitations, and why it’s perfect for demos, prototypes, and lightweight applications.
 image: /headers/rx-storage-localstorage.jpg
@@ -20,7 +20,7 @@ RxDB can persist data in various ways. One of the simplest methods is using the 
 
 1. **Simplicity**: No complicated configurations or external dependencies - LocalStorage is already built into the browser.
 2. **Fast for small Datasets**: Writing and Reading small sets of data from localStorage is really fast as shown in [these benchmarks](./articles/localstorage-indexeddb-cookies-opfs-sqlite-wasm.md#performance-comparison).
-4.  **Ease of Setup**: Just import the plugin, import it, and pass `getRxStorageLocalstorage()` into `createRxDatabase()`. That’s it!
+3. **Ease of Setup**: Just import the plugin and pass `getRxStorageLocalstorage()` into `createRxDatabase()`. That’s it!
 
 ## Limitations
 
@@ -43,7 +43,7 @@ import { getRxStorageLocalstorage } from 'rxdb/plugins/storage-localstorage';
 
 ### Create a Database
 ```ts
-const db = await createRxDatabase({
+const myDatabase = await createRxDatabase({
     name: 'exampledb',
     storage: getRxStorageLocalstorage()
 });
@@ -52,19 +52,19 @@ const db = await createRxDatabase({
 ### Add a Collection
 
 ```ts
-await db.addCollections({
-  tasks: {
+await myDatabase.addCollections({
+  todos: {
     schema: {
-      title: 'tasks schema',
+      title: 'todo schema',
       version: 0,
       primaryKey: 'id',
       type: 'object',
       properties: {
         id: { type: 'string', maxLength: 100 },
-        title: { type: 'string' },
-        done: { type: 'boolean' }
+        name: { type: 'string' },
+        done: { type: 'boolean', default: false }
       },
-      required: ['id', 'title', 'done']
+      required: ['id', 'name', 'done']
     }
   }
 });
@@ -73,12 +73,12 @@ await db.addCollections({
 ### Insert a document
 
 ```ts
-await db.tasks.insert({ id: 'task-01', title: 'Get started with RxDB', done: false });
+await myDatabase.todos.insert({ id: 'todo1', name: 'Learn RxDB', done: false });
 ```
 
 ### Query documents
 ```ts
-const nonDoneTasks = await db.tasks.find({
+const notDoneTodos = await myDatabase.todos.find({
     selector: {
         done: {
             $eq: false
@@ -103,7 +103,7 @@ import {
     getLocalStorageMock
 } from 'rxdb/plugins/storage-localstorage';
 
-const db = await createRxDatabase({
+const myDatabase = await createRxDatabase({
     name: 'exampledb',
     storage: getRxStorageLocalstorage({
         localStorage: getLocalStorageMock()

@@ -1,7 +1,7 @@
 import type { RxDocumentData } from "../../types/index.d.ts";
 
 export type DenoKVSettings = {
-    consistencyLevel: "strong" | "eventual";
+    consistencyLevel?: "strong" | "eventual";
     openKvPath?: string;
     batchSize?: number;
 };
@@ -15,5 +15,5 @@ export type DenoKVIndexMeta<RxDocType> = {
     indexId: string;
     indexName: string;
     index: string[];
-    getIndexableString: (doc: RxDocumentData<RxDocType>) => string;
+    getIndexableString(doc: RxDocumentData<RxDocType>): string;
 };

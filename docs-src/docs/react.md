@@ -1,5 +1,5 @@
 ---
-title: React
+title: React RxDB integration
 slug: react.html
 description: Integrate RxDB with React and React Native using dedicated hooks and context providers for reactive, real-time data binding in functional components.
 image: /headers/react.jpg
@@ -7,8 +7,9 @@ image: /headers/react.jpg
 
 import {Tabs} from '@site/src/components/tabs';
 import {Steps} from '@site/src/components/steps';
+import {HeadlineWithIcon} from '@site/src/components/headline-with-icon';
 
-# React
+# <HeadlineWithIcon h1 icon={<img src="/files/icons/react.svg" alt="React" />}>Using RxDB with React</HeadlineWithIcon>
 
 RxDB provides first-class support for both React and React Native via a dedicated React integration. This integration makes it possible to use RxDB inside functional components using React Context and hooks, without manually subscribing to observables or managing cleanup logic.
 
@@ -48,7 +49,7 @@ import {
     getRxStorageLocalstorage
 } from 'rxdb/plugins/storage-localstorage';
 
-async function getDatabase() {
+export async function getDatabase() {
     const db = await createRxDatabase({
         name: 'heroesreactdb',
         storage: getRxStorageLocalstorage()
@@ -80,11 +81,12 @@ The database itself is created outside of React, usually in a separate module. T
 ```tsx
 import React, { useEffect, useState } from 'react';
 import { RxDatabaseProvider } from 'rxdb/plugins/react';
+import type { RxDatabase } from 'rxdb';
 import { getDatabase } from './Database';
 
 
 const App = () => {
-    const [database, setDatabase] = useState();
+    const [database, setDatabase] = useState<RxDatabase>();
 
     useEffect(() => {
         const initDb = async () => {
@@ -102,7 +104,7 @@ const App = () => {
 
     return (
         <RxDatabaseProvider database={database}>
-            {/* your application */}
+            <div>{/* your application */}</div>
         </RxDatabaseProvider>
     );
 };
@@ -118,18 +120,19 @@ import { useRxCollection } from 'rxdb/plugins/react';
 const collection = useRxCollection('heroes');
 ```
 
-The hook returns the collection once it becomes available. During the initial render, the value may be `undefined`, so components must handle this case.
+The hook returns the collection once it becomes available. During the initial render, the value is `null`, so components must handle this case.
 
 This hook does not subscribe to any data. It only provides access to the collection instance.
 
 ### Queries
 
-To render query results in your component, use the `useRxQuery` hook. 
+To render query results in your component, use the `useRxQuery` hook. In TypeScript, a query object with a `sort` that is defined outside of the hook call has to be typed, for example as `UseRxQueryOptions`. Without the type, the sort direction `'asc'` is widened to `string` and the call does not compile.
 
 ```tsx
 import { useRxQuery } from 'rxdb/plugins/react';
+import type { UseRxQueryOptions } from 'rxdb/plugins/react';
 
-const query = {
+const query: UseRxQueryOptions = {
     collection: 'heroes',
     query: {
         selector: {},
@@ -160,8 +163,9 @@ The hook accepts a query description object and returns the current results toge
 
 ```tsx
 import { useLiveRxQuery } from 'rxdb/plugins/react';
+import type { UseRxQueryOptions } from 'rxdb/plugins/react';
 
-const query = {
+const query: UseRxQueryOptions = {
     collection: 'heroes',
     query: {
         selector: {},
@@ -193,6 +197,52 @@ The returned documents are fully reactive RxDB documents and can be modified or 
 </Steps>
 
 
+## Single document subscription
+
+The `useRxDocument` hook subscribes to a single document by its primary key and re-renders whenever that document changes. It accepts an `RxCollection` instance directly for full type safety.
+
+```tsx
+import { useRxCollection } from 'rxdb/plugins/react';
+import { useRxDocument } from 'rxdb/plugins/react';
+
+const HeroDetail = ({ heroId }: { heroId: string }) => {
+    const collection = useRxCollection('heroes');
+    const { result: hero, loading } = useRxDocument(collection, heroId);
+
+    if (loading || !hero) {
+        return <span>Loading...</span>;
+    }
+
+    return <span>{hero.name} ({hero.color})</span>;
+};
+```
+
+## Replication status
+
+The `useReplicationStatus` hook subscribes to an `RxReplicationState` and exposes its status as React state. This is useful for showing sync indicators in the UI.
+
+```tsx
+import { useReplicationStatus } from 'rxdb/plugins/react';
+import type { RxReplicationState } from 'rxdb/plugins/replication';
+
+type Props = { replicationState: RxReplicationState<any, any> };
+
+const SyncIndicator = ({ replicationState }: Props) => {
+    const status = useReplicationStatus(replicationState);
+    const { syncing, error, lastSyncedAt, canceled } = status;
+
+    if (canceled) return <span>Sync stopped</span>;
+    if (error) return <span>Sync error: {error.message}</span>;
+    if (syncing) return <span>Syncing...</span>;
+    if (lastSyncedAt) {
+        const time = new Date(lastSyncedAt).toLocaleTimeString();
+        return <span>Last synced: {time}</span>;
+    }
+
+    return <span>Idle</span>;
+};
+```
+
 ## React Native compatibility
 
 All hooks and providers described on this page work the same way in React Native. The React integration does not rely on any browser-specific APIs.
@@ -201,7 +251,7 @@ The only platform-specific part of a React Native setup is database creation, wh
 
 ## Signals
 
-In addition to the React hooks shown on this page, RxDB also supports alternative reactivity models such as [signals](./reactivity.md#react). RxDB's core reactivity system can be configured to expose reactive values using different primitives instead of RxJS observables, which makes it possible to integrate RxDB with signal-based approaches in React or other frameworks. This is an advanced capability and is independent of the React integration described here. For more details about how RxDB's reactivity system works and how custom reactivity can be configured, see the [Reactivity documentation](./reactivity.md).
+In addition to the React hooks shown on this page, RxDB also supports alternative reactivity models such as [signals](./reactivity.md). RxDB's core reactivity system can be configured to expose reactive values using different primitives instead of RxJS observables, which makes it possible to integrate RxDB with signal-based approaches in React or other frameworks. This is how the integrations for [Angular](./angular.md) and [Vue](./vue.md) work, while [Svelte](./svelte.md) uses the observables directly as stores. This is an advanced capability and is independent of the React integration described here. For more details about how RxDB's reactivity system works and how custom reactivity can be configured, see the [Reactivity documentation](./reactivity.md).
 
 ## Follow Up
 

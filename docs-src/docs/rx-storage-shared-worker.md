@@ -6,6 +6,7 @@ image: /headers/rx-storage-shared-worker.jpg
 ---
 
 import {PremiumBlock} from '@site/src/components/premium-block';
+import {Faq, FaqItem} from '@site/src/components/faq';
 
 # SharedWorker RxStorage 
 
@@ -44,8 +45,6 @@ import {
     createRxDatabase
 } from 'rxdb';
 import { getRxStorageSharedWorker } from 'rxdb-premium/plugins/storage-worker';
-import { getRxStorageIndexedDB } from 'rxdb/plugins/storage-indexeddb';
-
 
 const database = await createRxDatabase({
     name: 'mydatabase',
@@ -54,9 +53,11 @@ const database = await createRxDatabase({
             /**
              * Contains any value that can be used as parameter
              * to the SharedWorker constructor of thread.js
-             * Most likely you want to put the path to the shared-worker.js file in here.
+             * Most likely you want to put the path to
+             * the shared-worker.js file in here.
              * 
-             * @link https://developer.mozilla.org/en-US/docs/Web/API/SharedWorker?retiredLocale=de
+             * @link https://developer.mozilla.org/
+             * en-US/docs/Web/API/SharedWorker
              */
             workerInput: 'path/to/shared-worker.js',
             /**
@@ -77,7 +78,7 @@ const database = await createRxDatabase({
 
 The `shared-worker.js` must be a self containing JavaScript file that contains all dependencies in a bundle.
 To make it easier for you, RxDB ships with pre-bundles worker files that are ready to use.
-You can find them in the folder `node_modules/rxdb-premium/dist/workers` after you have installed the [RxDB Premium 👑 Plugin](/premium/). From there you can copy them to a location where it can be served from the webserver and then use their path to create the `RxDatabase`
+You can find them in the folder `node_modules/rxdb-premium/dist/workers` after you have installed the [RxDB Premium <PremiumIcon /> Plugin](/premium/). From there you can copy them to a location where it can be served from the webserver and then use their path to create the `RxDatabase`
 
 Any valid `worker.js` JavaScript file can be used both, for normal Workers and SharedWorkers.
 
@@ -96,7 +97,7 @@ const database = await createRxDatabase({
              * file from node_modules/rxdb-premium/dist/workers
              * is reachable from the webserver.
              */
-            workerInput: '/indexeddb.shared-worker.js'
+            workerInput: '/indexeddb.worker.js'
         }
     )
 });
@@ -118,7 +119,7 @@ When you know that you only ever create your RxDatabase inside of the shared wor
 
 ## Replication with SharedWorker
 
-When a SharedWorker RxStorage is used, it is recommended to run the replication **inside** of the worker. This is the best option for performance. You can do that by opening another [RxDatabase](./rx-database.md) inside of it and starting the replication there. If you are not concerned about performance, you can still start replication on the main thread instead. But you should never run replication on both the main thread **and** the worker.
+When a SharedWorker RxStorage is used, it is recommended to run the [replication](./replication.md) **inside** of the worker. This is the best option for performance. You can do that by opening another [RxDatabase](./rx-database.md) inside of it and starting the replication there. If you are not concerned about performance, you can still start replication on the main thread instead. But you should never run replication on both the main thread **and** the worker.
 
 ```ts
 // shared-worker.ts
@@ -127,14 +128,8 @@ import { exposeWorkerRxStorage } from 'rxdb-premium/plugins/storage-worker';
 import { 
     getRxStorageIndexedDB
 } from 'rxdb-premium/plugins/storage-indexeddb';
-import {
-    createRxDatabase,
-    addRxPlugin
-} from 'rxdb';
-import {
-    RxDBReplicationGraphQLPlugin
-} from 'rxdb/plugins/replication-graphql';
-addRxPlugin(RxDBReplicationGraphQLPlugin);
+import { createRxDatabase } from 'rxdb';
+import { replicateGraphQL } from 'rxdb/plugins/replication-graphql';
 
 const baseStorage = getRxStorageIndexedDB();
 
@@ -147,14 +142,17 @@ exposeWorkerRxStorage({
  * Then create a normal RxDatabase and RxCollections
  * and start the replication.
  */
-const database = await createRxDatabase({
+const myDatabase = await createRxDatabase({
     name: 'mydatabase',
     storage: baseStorage
 });
-await db.addCollections({
-    humans: {/* ... */}
+await myDatabase.addCollections({
+    todos: {/* ... */}
 });
-const replicationState = db.humans.syncGraphQL({/* ... */});
+const replicationState = replicateGraphQL({
+    collection: myDatabase.todos,
+    /* ... */
+});
 ```
 
 
@@ -164,16 +162,19 @@ const replicationState = db.humans.syncGraphQL({/* ... */});
 
 ## FAQ
 
-<details>
-    <summary>Can I use this plugin with a Service Worker?</summary>
+<Faq>
+<FaqItem question="Can I use this plugin with a Service Worker?">
+
     <div>
     No. A Service Worker <a href="https://developer.mozilla.org/en-US/docs/Web/API/Service_Worker_API">is not the same</a> as a Shared Worker. While you can use RxDB inside of a ServiceWorker, you cannot use the ServiceWorker as a RxStorage that gets accessed by an outside RxDatabase instance.
     </div>
-</details>
 
-<details>
-    <summary>How does SharedWorker help synchronize states across multiple tabs?</summary>
+</FaqItem>
+<FaqItem question="How does SharedWorker help synchronize states across multiple tabs?">
+
     <div>
     The `SharedWorker` API spawns exactly one isolated JavaScript background thread that is shared globally across all open browser tabs targeting the same origin. When you attach <b><a href="./rx-database.md">RxDB</a></b> to a Shared Worker, you eliminate redundant IndexedDB socket connections and expensive JSON serialization across individual tabs. Only the background worker executes resource-heavy database intensive CRUD operations, broadcasting the ultra-lightweight result differentials down to the passive UI tabs simultaneously.
     </div>
-</details>
+
+</FaqItem>
+</Faq>
