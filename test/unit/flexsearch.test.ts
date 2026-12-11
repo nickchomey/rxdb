@@ -1,6 +1,6 @@
 import assert from 'assert';
 import AsyncTestUtil from 'async-test-util';
-import config, { describeParallel } from './config.ts';
+import config from './config.ts';
 
 import {
     addRxPlugin,
@@ -120,7 +120,7 @@ async function readMetaState(db: Awaited<ReturnType<typeof createDatabase>>['db'
     return docs[0];
 }
 
-describeParallel('flexsearch.test.ts', () => {
+describe('flexsearch.test.ts', () => {
     it('passes through collections without fts fields', async () => {
         const db = await createRxDatabase<Collections>({
             name: randomToken(10),
