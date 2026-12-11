@@ -102,7 +102,6 @@ function buildRewrittenSelector(
     if (!Object.prototype.hasOwnProperty.call(selector, '$fts')) {
         return undefined;
     }
-    const rewriteStart = performance.now();
     const ftsValue = selector.$fts;
 
     // Normalize $fts value to string or FlexSearchSearchOptions:
@@ -140,10 +139,7 @@ function buildRewrittenSelector(
     // the $fts condition and returning unrelated documents.
     let matchingIds: string[] = [];
     if (state) {
-        const searchStart = performance.now();
         matchingIds = searchFlexIds(state, queryOrOptions);
-        const searchDuration = performance.now() - searchStart;
-        console.log(`[FlexSearch] Query hook search: ${matchingIds.length} IDs found in ${searchDuration.toFixed(2)}ms`);
     }
     const baseSelector = flatClone(selector);
     delete baseSelector.$fts;
@@ -169,10 +165,6 @@ function buildRewrittenSelector(
         } as MangoQuerySelector<Record<string, unknown>>;
     }
 
-    const totalDuration = performance.now() - rewriteStart;
-    if (totalDuration > 2) {
-        console.log(`[FlexSearch] Query rewrite complete in ${totalDuration.toFixed(2)}ms`);
-    }
     return {
         ...baseSelector,
         ...idSelector
@@ -191,56 +183,54 @@ function buildRewrittenSelector(
  * - Enriched:  [{ field, result: [{ id, doc }, ...] }, ...]  (enrich: true)
  * - Merged:    [{ id, field[], ... }, ...]  (merge: true)
  * - Flat:      [id, ...]  (Index search, or pluck)
+ *
+ * FlexSearch errors are not caught here: they propagate to the
+ * query caller instead of being masked as an empty result.
  */
 export function searchFlexIds(
     state: FlexSearchRuntimeState,
     queryOrOptions: string | FlexSearchSearchOptions = ''
 ): string[] {
-    try {
-        const searchResult = state.index.search(queryOrOptions as any);
+    const searchResult = state.index.search(queryOrOptions as any);
 
-        if (!Array.isArray(searchResult) || searchResult.length === 0) {
-            return [];
-        }
-
-        const idSet = new Set<string>();
-        const firstRow = searchResult[0];
-
-        if (typeof firstRow === 'string' || typeof firstRow === 'number') {
-            // Flat format: plain ID array (Index search or pluck)
-            for (const id of searchResult as unknown[]) {
-                if (typeof id === 'string' || typeof id === 'number') {
-                    idSet.add(String(id));
-                }
-            }
-        } else if (firstRow && typeof firstRow === 'object') {
-            const first = firstRow as Record<string, unknown>;
-            if ('result' in first && Array.isArray(first.result)) {
-                // Standard Document format: [{ field, result: [id, ...] }, ...]
-                // Also handles enrich:true where result items are { id, doc }
-                for (const row of searchResult as Array<{ result: unknown[] }>) {
-                    for (const item of row.result) {
-                        if (typeof item === 'string' || typeof item === 'number') {
-                            idSet.add(String(item));
-                        } else if (item && typeof item === 'object') {
-                            const v = item as Record<string, unknown>;
-                            if (v.id !== undefined) idSet.add(String(v.id));
-                        }
-                    }
-                }
-            } else if (first.id !== undefined) {
-                // Merged format (merge:true): [{ id, field[], doc? }, ...]
-                for (const item of searchResult as Array<Record<string, unknown>>) {
-                    if (item.id !== undefined) idSet.add(String(item.id));
-                }
-            }
-        }
-
-        return Array.from(idSet);
-    } catch (error) {
-        console.error('[FlexSearch] search failed', error);
+    if (!Array.isArray(searchResult) || searchResult.length === 0) {
         return [];
     }
+
+    const idSet = new Set<string>();
+    const firstRow = searchResult[0];
+
+    if (typeof firstRow === 'string' || typeof firstRow === 'number') {
+        // Flat format: plain ID array (Index search or pluck)
+        for (const id of searchResult as unknown[]) {
+            if (typeof id === 'string' || typeof id === 'number') {
+                idSet.add(String(id));
+            }
+        }
+    } else if (firstRow && typeof firstRow === 'object') {
+        const first = firstRow as Record<string, unknown>;
+        if ('result' in first && Array.isArray(first.result)) {
+            // Standard Document format: [{ field, result: [id, ...] }, ...]
+            // Also handles enrich:true where result items are { id, doc }
+            for (const row of searchResult as Array<{ result: unknown[] }>) {
+                for (const item of row.result) {
+                    if (typeof item === 'string' || typeof item === 'number') {
+                        idSet.add(String(item));
+                    } else if (item && typeof item === 'object') {
+                        const v = item as Record<string, unknown>;
+                        if (v.id !== undefined) idSet.add(String(v.id));
+                    }
+                }
+            }
+        } else if (first.id !== undefined) {
+            // Merged format (merge:true): [{ id, field[], doc? }, ...]
+            for (const item of searchResult as Array<Record<string, unknown>>) {
+                if (item.id !== undefined) idSet.add(String(item.id));
+            }
+        }
+    }
+
+    return Array.from(idSet);
 }
 
 /**

@@ -1174,4 +1174,67 @@ describe('flexsearch.test.ts', () => {
 
         await db.remove();
     });
+
+    it('does not log on the $fts query hot path', async () => {
+        const { db, collection } = await createDatabase({});
+        await collection.insert({
+            passportId: 'log-1',
+            firstName: 'Quiet',
+            lastName: 'Query',
+            age: 28
+        });
+        await AsyncTestUtil.waitUntil(async () => {
+            const docs = await collection.find({
+                selector: { $fts: 'Quiet' as never }
+            }).exec();
+            return docs.length === 1;
+        });
+
+        const logged: string[] = [];
+        const originalLog = console.log;
+        console.log = (...args: unknown[]) => {
+            logged.push(args.map(arg => String(arg)).join(' '));
+        };
+        try {
+            const docs = await collection.find({
+                selector: { $fts: 'Quiet' as never }
+            }).exec();
+            assert.strictEqual(docs.length, 1);
+        } finally {
+            console.log = originalLog;
+        }
+        const flexLogs = logged.filter(line => line.startsWith('[FlexSearch]'));
+        assert.deepStrictEqual(flexLogs, []);
+
+        await db.remove();
+    });
+
+    it('propagates FlexSearch search errors instead of returning empty results', async () => {
+        const { db, collection } = await createDatabase({});
+        await collection.insert({
+            passportId: 'err-1',
+            firstName: 'Boom',
+            lastName: 'Search',
+            age: 28
+        });
+
+        const state = getFlexSearchState(db.name, 'humans');
+        assert.ok(state);
+        (state.index as any).search = () => {
+            throw new Error('simulated search failure');
+        };
+
+        let thrown: any;
+        try {
+            await collection.find({
+                selector: { $fts: 'Boom' as never }
+            }).exec();
+        } catch (err) {
+            thrown = err;
+        }
+        assert.ok(thrown, 'expected search failure to throw');
+        assert.strictEqual(thrown.message, 'simulated search failure');
+
+        await db.remove();
+    });
 });
