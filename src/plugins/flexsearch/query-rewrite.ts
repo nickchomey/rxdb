@@ -5,7 +5,7 @@
 
 import { flatClone } from '../utils/index.ts';
 import type { MangoQuerySelector } from '../../types/index.d.ts';
-import type { RxPluginPrePrepareQueryArgs } from '../../types/rx-plugin.d.ts';
+import type { RxPluginPrePrepareQueryArgs, RxPluginPrePrepareRxQueryArgs } from '../../types/rx-plugin.d.ts';
 import type { FlexSearchRuntimeState, FlexSearchSearchOptions } from './types.ts';
 import { getFlexSearchState } from './runtime.ts';
 
@@ -47,8 +47,54 @@ export function rewriteFtsSelector(args: RxPluginPrePrepareQueryArgs): void {
         return;
     }
 
+    // Extract collection from RxQuery (exists at runtime)
+    const collection = (args.rxQuery as any).collection as RxQueryWithCollection['collection'];
+
+    const rewritten = buildRewrittenSelector(
+        args.mangoQuery.selector as FlexSearchSelector,
+        collection.database.name,
+        collection.name
+    );
+    if (!rewritten) {
+        return;
+    }
+    args.mangoQuery.selector = rewritten;
+    syncRewrittenMangoQuery(args);
+}
+
+/**
+ * Rewrites $fts in a query object at RxQuery creation time
+ * (prePrepareRxQuery hook). Trunk's exec path builds the
+ * event-reduce query matcher from the normalized query before
+ * getPreparedQuery() runs the prePrepareQuery hooks, so the
+ * rewrite has to happen before the RxQuery is constructed.
+ */
+export function rewriteFtsQueryObject(args: RxPluginPrePrepareRxQueryArgs): void {
+    const queryObj = args.queryObj;
+    if (!queryObj || typeof queryObj !== 'object' || Array.isArray(queryObj)) {
+        return;
+    }
+    const selector = (queryObj as { selector?: FlexSearchSelector }).selector;
+    if (!selector || typeof selector !== 'object') {
+        return;
+    }
+    const collection = args.collection as unknown as RxQueryWithCollection['collection'];
+    const rewritten = buildRewrittenSelector(
+        selector,
+        collection.database.name,
+        collection.name
+    );
+    if (rewritten) {
+        (queryObj as { selector: unknown }).selector = rewritten;
+    }
+}
+
+function buildRewrittenSelector(
+    selector: FlexSearchSelector,
+    databaseName: string,
+    collectionName: string
+): MangoQuerySelector<Record<string, unknown>> | undefined {
     const rewriteStart = performance.now();
-    const selector = args.mangoQuery.selector as FlexSearchSelector;
     const ftsValue = selector?.$fts;
 
     // Normalize $fts value to string or FlexSearchSearchOptions:
@@ -67,17 +113,15 @@ export function rewriteFtsSelector(args: RxPluginPrePrepareQueryArgs): void {
         return;
     }
 
-    // Extract collection from RxQuery (exists at runtime)
-    const collection = (args.rxQuery as any).collection as RxQueryWithCollection['collection'];
-
     const state = getFlexSearchState(
-        collection.database.name,
-        collection.name
+        databaseName,
+        collectionName
     );
     if (!state) {
         // Collection doesn't have FTS enabled, remove $fts and pass through
-        delete selector.$fts;
-        return;
+        const passThroughSelector = flatClone(selector);
+        delete passThroughSelector.$fts;
+        return passThroughSelector as MangoQuerySelector<Record<string, unknown>>;
     }
 
     const searchStart = performance.now();
@@ -97,7 +141,7 @@ export function rewriteFtsSelector(args: RxPluginPrePrepareQueryArgs): void {
     if (Object.prototype.hasOwnProperty.call(baseSelector, state.primaryPath)) {
         const primarySelector = baseSelector[state.primaryPath];
         delete baseSelector[state.primaryPath];
-        args.mangoQuery.selector = {
+        return {
             $and: [
                 baseSelector,
                 {
@@ -106,20 +150,16 @@ export function rewriteFtsSelector(args: RxPluginPrePrepareQueryArgs): void {
                 idSelector
             ]
         } as MangoQuerySelector<Record<string, unknown>>;
-        syncRewrittenMangoQuery(args);
-        return;
     }
-
-    args.mangoQuery.selector = {
-        ...baseSelector,
-        ...idSelector
-    };
-    syncRewrittenMangoQuery(args);
 
     const totalDuration = performance.now() - rewriteStart;
     if (totalDuration > 2) {
         console.log(`[FlexSearch] Query rewrite complete in ${totalDuration.toFixed(2)}ms`);
     }
+    return {
+        ...baseSelector,
+        ...idSelector
+    };
 }
 
 /**

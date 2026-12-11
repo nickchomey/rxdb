@@ -34,7 +34,7 @@ import { computeSchemaHash, extractFlexSearchConfig, getFlexSearchMetaSchema, st
 import { createFlexSearchIndex, catchUpFromCheckpoint } from './indexing.ts';
 import { initializeIndexState, schedulePersistence, enqueueStateWork } from './persistence.ts';
 import { removeFlexSearchState, setFlexSearchState, getFlexSearchState } from './runtime.ts';
-import { rewriteFtsSelector, searchFlexIds } from './query-rewrite.ts';
+import { rewriteFtsQueryObject, rewriteFtsSelector, searchFlexIds } from './query-rewrite.ts';
 
 // Constants
 const FLEXSEARCH_META_COLLECTION_PREFIX = '_rxdb_flexsearch_meta_';
@@ -232,6 +232,11 @@ export const RxDBFlexSearchPlugin: RxPlugin = {
     },
     overwritable: {},
     hooks: {
+        prePrepareRxQuery: {
+            after: (args) => {
+                rewriteFtsQueryObject(args);
+            }
+        },
         prePrepareQuery: {
             after: (args: RxPluginPrePrepareQueryArgs) => {
                 rewriteFtsSelector(args);
