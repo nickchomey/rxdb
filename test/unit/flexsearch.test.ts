@@ -13,6 +13,9 @@ import {
     RxJsonSchema
 } from '../../plugins/core/index.mjs';
 import { RxDBAttachmentsPlugin } from '../../plugins/attachments/index.mjs';
+import { wrappedKeyEncryptionCryptoJsStorage } from '../../plugins/encryption-crypto-js/index.mjs';
+import { wrappedValidateAjvStorage } from '../../plugins/validate-ajv/index.mjs';
+import { getRxStorageMemory } from '../../plugins/storage-memory/index.mjs';
 import {
     getFlexSearchState,
     RxDBFlexSearchPlugin,
@@ -379,8 +382,13 @@ describe('flexsearch.test.ts', () => {
         await waitForPersistence();
         const persistedMeta = await readMetaState(first.db);
         assert.ok(persistedMeta);
-        assert.ok(Array.isArray(persistedMeta.serialized));
+        assert.strictEqual(typeof persistedMeta.serialized, 'string');
         assert.ok((persistedMeta.serialized?.length ?? 0) > 0);
+        const wrapper = JSON.parse(persistedMeta.serialized as string);
+        assert.strictEqual(wrapper.version, 2);
+        assert.strictEqual(typeof wrapper.payload, 'string');
+        assert.ok(wrapper.payload.length > 0);
+        assert.strictEqual(wrapper.schemaHash, getFlexSearchState(first.db.name, 'humans')?.schemaHash);
         assert.strictEqual(persistedMeta.checkpointId, 'p1');
 
         await first.db.close();
@@ -489,7 +497,7 @@ describe('flexsearch.test.ts', () => {
         const previous = (await metaStorage.findDocumentsById([FTS_META_DOC_ID], true))[0];
         assert.ok(previous);
         const corrupted = clone(previous) as FlexSearchMetaDocumentData;
-        corrupted.serialized = [1, 2, 3, 4, 5];
+        corrupted.serialized = '{"version":2,"payload":"not-valid-bulk-json{{{"';
         corrupted._meta.lwt = previous._meta.lwt + 1;
         corrupted._rev = createRevision(first.db.token, previous);
         const corruptedWrite = await metaStorage.bulkWrite([
@@ -528,9 +536,131 @@ describe('flexsearch.test.ts', () => {
         const repairedMeta = await readMetaState(second.db);
         assert.ok(repairedMeta);
         const repairedMetaTyped = repairedMeta as FlexSearchMetaDocumentData;
-        assert.ok(Array.isArray(repairedMetaTyped.serialized));
+        assert.strictEqual(typeof repairedMetaTyped.serialized, 'string');
         assert.ok((repairedMetaTyped.serialized?.length ?? 0) > 0);
         assert.notStrictEqual(repairedMetaTyped.serialized, corrupted.serialized);
+
+        await second.db.remove();
+    });
+
+    it('marks the snapshot payload encrypted when a password is present', async () => {
+        const name = randomToken(10);
+        const password = 'myLongAndStupidPassword';
+        const storage = wrappedFlexSearchStorage({
+            storage: wrappedValidateAjvStorage({
+                storage: wrappedKeyEncryptionCryptoJsStorage({
+                    storage: getRxStorageMemory()
+                })
+            }),
+            persistence: {
+                minDebounce: 20,
+                maxDebounce: 120
+            }
+        });
+        const createEncryptedDatabase = async () => {
+            const db = await createRxDatabase<Collections>({
+                name,
+                storage,
+                password,
+                multiInstance: false
+            });
+            const collections = await db.addCollections({
+                humans: {
+                    schema: getSchemaWithFts(['firstName'])
+                }
+            });
+            return { db, collection: collections.humans };
+        };
+
+        const first = await createEncryptedDatabase();
+        const state = getFlexSearchState(first.db.name, 'humans');
+        assert.ok(state);
+        assert.ok(state.metaStorage);
+        assert.deepStrictEqual(
+            (state.metaStorage.schema as { encrypted?: string[] }).encrypted,
+            ['serialized']
+        );
+
+        await first.collection.insert({
+            passportId: 'enc-1',
+            firstName: 'Secretive',
+            lastName: 'Snapshot',
+            age: 52
+        });
+        await waitForPersistence();
+        const persistedMeta = await readMetaState(first.db);
+        assert.ok(persistedMeta);
+        assert.strictEqual(typeof persistedMeta.serialized, 'string');
+        await first.db.close();
+
+        const second = await createEncryptedDatabase();
+        await AsyncTestUtil.waitUntil(async () => {
+            const docs = await second.collection.find({
+                selector: { $fts: 'Secret' as never }
+            }).exec();
+            return docs.length === 1;
+        });
+        const restored = await second.collection.find({
+            selector: { $fts: 'Secret' as never }
+        }).exec();
+        assert.strictEqual(restored.length, 1);
+        assert.strictEqual(restored[0].passportId, 'enc-1');
+
+        await second.db.remove();
+    });
+
+    it('rebuilds instead of restoring when wrapper config drifted', async () => {
+        const name = randomToken(10);
+
+        const first = await createDatabase({
+            name,
+            persistence: {
+                minDebounce: 20,
+                maxDebounce: 120
+            },
+            defaultIndexOptions: { cache: false } as never
+        });
+        await first.collection.insert({
+            passportId: 'drift-1',
+            firstName: 'Drifty',
+            lastName: 'Config',
+            age: 38
+        });
+        await waitForPersistence();
+        const firstMeta = await readMetaState(first.db);
+        assert.ok(firstMeta);
+        await first.db.close();
+
+        const second = await createDatabase({
+            name,
+            persistence: {
+                minDebounce: 20,
+                maxDebounce: 120
+            },
+            defaultIndexOptions: { cache: true } as never
+        });
+
+        await AsyncTestUtil.waitUntil(async () => {
+            const docs = await second.collection.find({
+                selector: { $fts: 'Drift' as never }
+            }).exec();
+            return docs.length === 1;
+        });
+        const docs = await second.collection.find({
+            selector: { $fts: 'Drift' as never }
+        }).exec();
+        assert.strictEqual(docs.length, 1);
+        assert.strictEqual(docs[0].passportId, 'drift-1');
+
+        // The drifted fingerprint must not have been restored: the
+        // rebuilt index re-persists under the new schema hash.
+        const secondMeta = await readMetaState(second.db);
+        assert.ok(secondMeta);
+        assert.notStrictEqual(secondMeta.schemaHash, firstMeta.schemaHash);
+        assert.strictEqual(
+            secondMeta.schemaHash,
+            getFlexSearchState(second.db.name, 'humans')?.schemaHash
+        );
 
         await second.db.remove();
     });

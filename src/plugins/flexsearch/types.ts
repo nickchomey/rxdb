@@ -125,9 +125,23 @@ export type FlexSearchWrapperConfig = {
     debug?: boolean;
 };
 
+/**
+ * Versioned wrapper around the bulk-JSON index payload stored in the
+ * meta document's `serialized` string field. The payload itself is the
+ * data-only output of FlexSearch's exportDocumentBulk(false) (a JSON
+ * array of [key, data] entries): restoring it never executes stored code.
+ */
+export type FlexSearchSnapshotWrapper = {
+    version: number;
+    schemaHash: string;
+    flexsearchVersion: string;
+    checkpoint?: RxStorageDefaultCheckpoint;
+    payload: string;
+};
+
 export type FlexSearchMetaDocument = {
     id: string;
-    serialized?: number[];
+    serialized?: string;
     checkpointId?: string;
     checkpointLwt?: number;
     version: number;
@@ -177,6 +191,22 @@ export type FlexSearchRuntimeState = {
     dynamicDebounceMs?: number;
     schemaHash: string;
     metaDocumentId: string;
+    /**
+     * Per-field FlexSearch configs extracted from the schema, retained
+     * so snapshot restore can build a scratch index with exactly the
+     * same shape before swapping it in.
+     */
+    fieldConfigs: Array<{ field: string; config: FlexSearchFieldConfig }>;
+    defaultIndexOptions?: Partial<FlexSearchFieldConfig>;
 };
 
-export const FLEXSEARCH_META_VERSION = 1;
+export const FLEXSEARCH_META_VERSION = 2;
+
+/**
+ * Version of the FlexSearch library this plugin was built against.
+ * The fork exports no runtime version, so this mirrors `version` in
+ * the sibling flexsearch package.json and is part of the snapshot
+ * fingerprint: a payload written by another library version is not
+ * restored. Bump together with the flexsearch dependency.
+ */
+export const FLEXSEARCH_LIB_VERSION = '0.8.215';

@@ -115,7 +115,7 @@ export function wrappedFlexSearchStorage<Internals, InstanceCreationOptions>(
                     databaseInstanceToken: params.databaseInstanceToken,
                     databaseName: params.databaseName,
                     collectionName: FLEXSEARCH_META_COLLECTION_PREFIX + params.collectionName,
-                    schema: getFlexSearchMetaSchema(),
+                    schema: getFlexSearchMetaSchema(params.password),
                     options: params.options,
                     multiInstance: params.multiInstance,
                     password: params.password,
@@ -135,8 +135,10 @@ export function wrappedFlexSearchStorage<Internals, InstanceCreationOptions>(
                 // Replaced synchronously below, before the state is
                 // observable to any awaiter outside this tick.
                 ready: Promise.resolve(),
-                schemaHash: computeSchemaHash(params.schema),
-                metaDocumentId: FLEXSEARCH_META_DOC_ID
+                schemaHash: computeSchemaHash(params.schema, defaultIndexOptions),
+                metaDocumentId: FLEXSEARCH_META_DOC_ID,
+                fieldConfigs: ftsConfig.fields,
+                defaultIndexOptions: defaultIndexOptions ?? {}
             };
 
             setFlexSearchState(params.databaseName, params.collectionName, state);

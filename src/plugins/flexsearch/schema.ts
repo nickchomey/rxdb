@@ -7,7 +7,7 @@ import { fillWithDefaultSettings, getPrimaryFieldOfPrimaryKey } from '../../rx-s
 import { flatClone } from '../utils/index.ts';
 import type { RxDocumentData, RxJsonSchema } from '../../types/index.d.ts';
 import type { FlexSearchFieldConfig, FlexSearchMetaDocument } from './types.ts';
-import { FLEXSEARCH_META_VERSION } from './types.ts';
+import { FLEXSEARCH_LIB_VERSION, FLEXSEARCH_META_VERSION } from './types.ts';
 
 /**
  * Extracts FlexSearch configuration from schema field definitions.
@@ -64,9 +64,16 @@ export function stripFlexSearchSchemaKeywords<RxDocType>(
 /**
  * Generates the schema for FlexSearch metadata storage.
  * Stores serialized index snapshots and checkpoints.
+ *
+ * When a password is present the snapshot payload is declared as an
+ * encrypted path (`encrypted: ['serialized']`). The encryption storage
+ * wrapper then encrypts the payload string at rest (it JSON-stringifies
+ * the value before AES), replacing the property definition with a plain
+ * string schema. Without an encryption-wrapped storage the declaration
+ * is inert and the string payload is stored as-is.
  */
-export function getFlexSearchMetaSchema(): RxJsonSchema<RxDocumentData<FlexSearchMetaDocument>> {
-    return fillWithDefaultSettings<FlexSearchMetaDocument>({
+export function getFlexSearchMetaSchema(password?: string): RxJsonSchema<RxDocumentData<FlexSearchMetaDocument>> {
+    const schema = fillWithDefaultSettings<FlexSearchMetaDocument>({
         title: 'RxDBFlexSearchMeta',
         primaryKey: 'id',
         type: 'object',
@@ -78,10 +85,7 @@ export function getFlexSearchMetaSchema(): RxJsonSchema<RxDocumentData<FlexSearc
                 maxLength: 120
             },
             serialized: {
-                type: 'array',
-                items: {
-                    type: 'number'
-                }
+                type: 'string'
             },
             checkpointId: {
                 type: 'string'
@@ -113,17 +117,56 @@ export function getFlexSearchMetaSchema(): RxJsonSchema<RxDocumentData<FlexSearc
         ],
         required: ['id', 'version', 'timestamp']
     });
+    if (password) {
+        schema.encrypted = ['serialized'];
+    }
+    return schema;
 }
 
 /**
- * Computes a hash of the schema to detect breaking changes.
- * Used to invalidate persisted snapshots when schema changes.
+ * Removes function values (and keys holding only functions) from an
+ * index-options value so the result is JSON-stable for fingerprinting.
+ * Function-valued options (score, custom encoder/filter) affect the
+ * built index but cannot be represented in a stored fingerprint.
  */
-export function computeSchemaHash<RxDocType>(schema: RxJsonSchema<RxDocType>): string {
+function stripFunctionsForFingerprint(value: unknown): unknown {
+    if (typeof value === 'function') {
+        return undefined;
+    }
+    if (Array.isArray(value)) {
+        return value.map(item => stripFunctionsForFingerprint(item) ?? null);
+    }
+    if (value && typeof value === 'object') {
+        const result: Record<string, unknown> = {};
+        Object.entries(value as Record<string, unknown>).forEach(([key, entryValue]) => {
+            const stripped = stripFunctionsForFingerprint(entryValue);
+            if (stripped !== undefined) {
+                result[key] = stripped;
+            }
+        });
+        return result;
+    }
+    return value;
+}
+
+/**
+ * Computes a fingerprint of everything that shapes the built index:
+ * the schema, the wrapper's default index options (minus functions),
+ * the meta format version and the FlexSearch library version.
+ * A snapshot whose fingerprint differs is never restored; the index
+ * is rebuilt from storage instead.
+ */
+export function computeSchemaHash<RxDocType>(
+    schema: RxJsonSchema<RxDocType>,
+    defaultIndexOptions?: Partial<FlexSearchFieldConfig>
+): string {
     return JSON.stringify({
         version: schema.version,
         primaryKey: schema.primaryKey,
         indexes: schema.indexes,
-        properties: schema.properties
+        properties: schema.properties,
+        defaultIndexOptions: stripFunctionsForFingerprint(defaultIndexOptions ?? {}) ?? {},
+        metaVersion: FLEXSEARCH_META_VERSION,
+        flexsearchVersion: FLEXSEARCH_LIB_VERSION
     });
 }

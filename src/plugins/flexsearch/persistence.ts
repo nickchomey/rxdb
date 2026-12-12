@@ -1,9 +1,15 @@
 /**
  * FlexSearch persistence layer.
- * Handles serialization, restoration, debounced persistence, and metadata storage.
+ * Handles snapshot export/import, restoration, debounced persistence,
+ * and metadata storage.
  *
- * CRITICAL: Uses FlexSearch's serialize() API (not export()) per plan specification.
- * serialize() returns a function body string that's faster to restore than export entries.
+ * Snapshots are data-only bulk JSON: exportDocumentBulk(false) yields a
+ * JSON string of [key, data] entries, stored inside a versioned wrapper
+ * (see FlexSearchSnapshotWrapper). Restore imports that payload into a
+ * scratch index and swaps it in only on full success, so a corrupt or
+ * partial payload can never leave a half-injected index behind. No
+ * stored code is ever executed, so no unsafe-eval CSP allowance is
+ * needed.
  */
 
 import {
@@ -13,16 +19,16 @@ import {
     getDefaultRxDocumentMeta,
     now
 } from '../utils/index.ts';
-import { decompress } from 'flexsearch';
 import type { RxStorageDefaultCheckpoint } from '../../types/index.d.ts';
 import type {
     FlexSearchMetaDocument,
     FlexSearchMetaDocumentData,
     FlexSearchPersistenceConfig,
-    FlexSearchRuntimeState
+    FlexSearchRuntimeState,
+    FlexSearchSnapshotWrapper
 } from './types.ts';
-import { FLEXSEARCH_META_VERSION } from './types.ts';
-import { catchUpFromCheckpoint } from './indexing.ts';
+import { FLEXSEARCH_LIB_VERSION, FLEXSEARCH_META_VERSION } from './types.ts';
+import { catchUpFromCheckpoint, createFlexSearchIndex } from './indexing.ts';
 
 
 function logDebug(state: FlexSearchRuntimeState, message: string): void {
@@ -30,6 +36,80 @@ function logDebug(state: FlexSearchRuntimeState, message: string): void {
         return;
     }
     console.log(`[FlexSearch Example][${state.collectionName}] ${message}`);
+}
+
+type FlexIndex = FlexSearchRuntimeState['index'];
+
+/**
+ * Exports an index as bulk JSON via exportDocumentBulk(false).
+ * The sibling flexsearch dist predates the bulk methods (it exposes
+ * the entry-level export()/import(key, data) pair but not
+ * exportDocumentBulk), so when the bulk method is absent we collect
+ * the same [key, data] entries via export() and stringify them —
+ * byte-identical payload format to exportDocumentBulk(false).
+ * Delete this fallback once the rebuilt dist lands.
+ */
+async function exportIndexBulkPayload(index: FlexIndex): Promise<string> {
+    if (typeof index.exportDocumentBulk === 'function') {
+        const result = await index.exportDocumentBulk(false);
+        return typeof result === 'string'
+            ? result
+            : new TextDecoder().decode(result);
+    }
+    const entries = new Map<string, unknown>();
+    index.export((key, data) => {
+        entries.set(key, data);
+    });
+    return JSON.stringify([...entries]);
+}
+
+/**
+ * Imports a bulk-JSON payload produced by exportIndexBulkPayload.
+ * Uses importDocumentBulk when available; otherwise applies the same
+ * entries one by one via the entry-level import(key, data) API.
+ */
+async function importIndexBulkPayload(index: FlexIndex, payload: string): Promise<void> {
+    if (typeof index.importDocumentBulk === 'function') {
+        await index.importDocumentBulk(payload, false);
+        return;
+    }
+    const entries = JSON.parse(payload) as Array<[string, string]>;
+    if (!Array.isArray(entries)) {
+        throw new Error('FlexSearch snapshot payload is not an entry array');
+    }
+    entries.forEach(([key, data]) => {
+        index.import(key, data);
+    });
+}
+
+/**
+ * Parses and validates a stored snapshot wrapper string. Returns
+ * undefined for anything that is not a well-formed wrapper for the
+ * current meta version and schema fingerprint.
+ */
+function parseSnapshotWrapper(
+    state: FlexSearchRuntimeState,
+    serialized: string
+): FlexSearchSnapshotWrapper | undefined {
+    let parsed: unknown;
+    try {
+        parsed = JSON.parse(serialized);
+    } catch {
+        return undefined;
+    }
+    if (!parsed || typeof parsed !== 'object') {
+        return undefined;
+    }
+    const wrapper = parsed as Partial<FlexSearchSnapshotWrapper>;
+    if (
+        wrapper.version !== FLEXSEARCH_META_VERSION ||
+        wrapper.schemaHash !== state.schemaHash ||
+        typeof wrapper.payload !== 'string' ||
+        wrapper.payload.length === 0
+    ) {
+        return undefined;
+    }
+    return wrapper as FlexSearchSnapshotWrapper;
 }
 
 
@@ -46,35 +126,40 @@ export async function initializeIndexState<RxDocType, Internals, InstanceCreatio
     const initStartedAt = now();
     const metaDocument = await readMetaDocument(state);
 
-    const hasCompatibleSnapshot = Boolean(
+    const wrapper = (
         metaDocument &&
         metaDocument.version === FLEXSEARCH_META_VERSION &&
         metaDocument.schemaHash === state.schemaHash &&
-        Array.isArray(metaDocument.serialized) &&
+        typeof metaDocument.serialized === 'string' &&
         metaDocument.serialized.length > 0
-    );
+    )
+        ? parseSnapshotWrapper(state, metaDocument.serialized)
+        : undefined;
 
     let startCheckpoint: RxStorageDefaultCheckpoint | undefined;
     let restoredFromSnapshot = false;
-    if (hasCompatibleSnapshot && metaDocument?.serialized) {
+    if (wrapper && metaDocument) {
         try {
             const restoreStartedAt = now();
             logDebug(
                 state,
-                `Restoring persisted snapshot (${metaDocument.serialized.length.toLocaleString()} bytes) from metadata storage`
+                `Restoring persisted snapshot (${wrapper.payload.length.toLocaleString()} bytes) from metadata storage`
             );
 
-            // Decode persisted snapshot
-            const serializedBody = new TextDecoder().decode(new Uint8Array(metaDocument.serialized));
-
-            // Restore index by executing serialized code with doc parameter
-            // serialize(false) returns JavaScript code like "doc.reg=new Set(...)"
-            const wrapper = new Function('doc', serializedBody);
-            wrapper.call(state.index, state.index);
+            // Import into a scratch index first: only a fully successful
+            // import is swapped in, so a payload that fails part-way can
+            // never leave state.index half-injected.
+            const scratchIndex = createFlexSearchIndex(
+                state.primaryPath,
+                state.fieldConfigs ?? state.indexedFields.map(field => ({ field, config: {} })),
+                state.defaultIndexOptions ?? {}
+            );
+            await importIndexBulkPayload(scratchIndex, wrapper.payload);
+            state.index = scratchIndex;
             restoredFromSnapshot = true;
             logDebug(
                 state,
-                `Snapshot restored and injected in ${(now() - restoreStartedAt).toFixed(2)}ms`
+                `Snapshot restored and swapped in in ${(now() - restoreStartedAt).toFixed(2)}ms`
             );
         } catch (error) {
             // Snapshot is optional; if restore fails we rebuild by catch-up/indexing path below.
@@ -82,12 +167,18 @@ export async function initializeIndexState<RxDocType, Internals, InstanceCreatio
             logDebug(state, `Snapshot restore failed, rebuilding index from storage changes`);
         }
 
-        if (restoredFromSnapshot && metaDocument.checkpointId && typeof metaDocument.checkpointLwt === 'number') {
-            startCheckpoint = {
-                id: metaDocument.checkpointId,
-                lwt: metaDocument.checkpointLwt
-            };
-            state.checkpoint = startCheckpoint;
+        if (restoredFromSnapshot) {
+            if (wrapper.checkpoint && typeof wrapper.checkpoint.id === 'string' && typeof wrapper.checkpoint.lwt === 'number') {
+                startCheckpoint = wrapper.checkpoint;
+            } else if (metaDocument.checkpointId && typeof metaDocument.checkpointLwt === 'number') {
+                startCheckpoint = {
+                    id: metaDocument.checkpointId,
+                    lwt: metaDocument.checkpointLwt
+                };
+            }
+            if (startCheckpoint) {
+                state.checkpoint = startCheckpoint;
+            }
         }
     }
 
@@ -263,26 +354,24 @@ export async function persistIndexSnapshot(
     reason = 'persist'
 ): Promise<void> {
     const serializeStartedAt = now();
-    const serializedResult = state.index.serialize(false);
-
-    // Handle union return type: string | Promise<Uint8Array> | Uint8Array
-    let serializedBody: string;
-    if (typeof serializedResult === 'string') {
-        serializedBody = serializedResult;
-    } else if (serializedResult instanceof Promise) {
-        const resolved = await serializedResult;
-        serializedBody = new TextDecoder().decode(resolved);
-    } else {
-        serializedBody = new TextDecoder().decode(serializedResult);
-    }
-
-    const persistedBytes = new TextEncoder().encode(serializedBody);
+    const payload = await exportIndexBulkPayload(state.index);
     const serializeDuration = now() - serializeStartedAt;
+
+    const wrapper: FlexSearchSnapshotWrapper = {
+        version: FLEXSEARCH_META_VERSION,
+        schemaHash: state.schemaHash,
+        flexsearchVersion: FLEXSEARCH_LIB_VERSION,
+        checkpoint: state.checkpoint
+            ? { id: state.checkpoint.id, lwt: state.checkpoint.lwt }
+            : undefined,
+        payload
+    };
+    const serialized = JSON.stringify(wrapper);
 
     const persistStartedAt = now();
 
     await writeMetaDocument(state, databaseInstanceToken, {
-        serialized: Array.from(persistedBytes),
+        serialized,
         checkpointId: state.checkpoint?.id,
         checkpointLwt: state.checkpoint?.lwt
     });
@@ -290,7 +379,7 @@ export async function persistIndexSnapshot(
 
     logDebug(
         state,
-        `${reason}: serialized ${persistedBytes.length.toLocaleString()} bytes in ${serializeDuration.toFixed(2)}ms and persisted in ${persistDuration.toFixed(2)}ms`
+        `${reason}: serialized ${serialized.length.toLocaleString()} bytes in ${serializeDuration.toFixed(2)}ms and persisted in ${persistDuration.toFixed(2)}ms`
     );
     state.changesSinceLastPersist = 0;
     state.firstChangeAt = undefined;
