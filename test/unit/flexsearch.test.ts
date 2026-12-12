@@ -176,8 +176,8 @@ describe('flexsearch.test.ts', () => {
             { passportId: 'b1', firstName: 'Bob', lastName: 'Builder', age: 44 }
         ]);
 
-        // FlexSearch indexing is asynchronous — the index is updated via a changeStream
-        // subscription that fires after bulkWrite completes, not inline. waitUntil polls
+        // FlexSearch indexing is asynchronous — the index is updated by checkpoint
+        // catch-up queued after bulkWrite completes, not inline. waitUntil polls
         // until the FTS index reflects the writes, acting as a synchronisation barrier
         // before the real assertion. There is no error to catch; the query succeeds
         // immediately but returns 0 results until the index catches up.
@@ -248,7 +248,7 @@ describe('flexsearch.test.ts', () => {
         await db.remove();
     });
 
-    it('updates index only after successful write operations via changeStream', async () => {
+    it('updates index only after successful write operations via checkpoint catch-up', async () => {
         const { db, collection } = await createDatabase();
         const inserted = await collection.insert({
             passportId: 'up-1',

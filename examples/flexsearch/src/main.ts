@@ -72,16 +72,9 @@ async function getDatabase(): Promise<WikiDatabase> {
             await db.addCollections({
                 items: {
                     schema: {
-                        version: 0,
-                                                version: 1,
+                        version: 1,
                         primaryKey: 'id',
-                                                version: 1,
-                                                primaryKey: 'id',
                         type: 'object',
-                                            schema: {
-                                                version: 1,
-                                                primaryKey: 'id',
-                                                type: 'object',
                         properties: {
                             id: {
                                 type: 'string',
@@ -295,11 +288,10 @@ async function addDocument() {
         const db = await getDatabase();
         const id = `custom-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
         await db.items.bulkInsert([{ id, title, content, titleLength: title.length }]);
-    await db.items.bulkInsert([{ id, title, content }]);
 
         docTitleInput.value = '';
         docContentInput.value = '';
-        addDocStatus.textContent = `Added "${title}" — FlexSearch will index it via the change-stream.`;
+        addDocStatus.textContent = `Added "${title}" — FlexSearch will index it via checkpoint catch-up after the write.`;
         addDocStatus.className = 'add-doc-status success';
 
         await updateStatus();

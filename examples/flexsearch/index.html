@@ -16,7 +16,7 @@
             <p class="lede">
                 Load the Wikipedia-derived dataset into IndexedDB via Dexie, search it with the
                 FlexSearch storage wrapper, and reload the page to verify that the index comes back
-                from the persisted compressed snapshot instead of a full rebuild.
+                from the persisted snapshot instead of a full rebuild.
             </p>
         </section>
 
@@ -48,7 +48,7 @@
 
         <section class="add-doc card">
             <h2 class="add-doc-heading">Add Document</h2>
-            <p class="add-doc-hint">Insert a custom document into RxDB — the FlexSearch index updates automatically via the change-stream.</p>
+            <p class="add-doc-hint">Insert a custom document into RxDB — the FlexSearch index updates automatically via checkpoint catch-up after the write.</p>
             <div class="add-doc-form">
                 <div class="add-doc-fields">
                     <div class="field-group">
