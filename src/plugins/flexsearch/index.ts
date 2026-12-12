@@ -106,18 +106,21 @@ export function wrappedFlexSearchStorage<Internals, InstanceCreationOptions>(
                 defaultIndexOptions
             );
 
-            // Create meta storage for snapshots
-            const metaCollectionName = FLEXSEARCH_META_COLLECTION_PREFIX + params.collectionName;
-            const metaStorage = await storage.createStorageInstance({
-                databaseInstanceToken: params.databaseInstanceToken,
-                databaseName: params.databaseName,
-                collectionName: metaCollectionName,
-                schema: getFlexSearchMetaSchema(),
-                options: params.options,
-                multiInstance: params.multiInstance,
-                password: params.password,
-                devMode: params.devMode
-            }) as FlexSearchRuntimeState['metaStorage'];
+            // Create meta storage for snapshots only when persistence was
+            // configured. Without it the wrapper is purely in-memory and
+            // must not create a meta collection or write snapshots.
+            const metaStorage = persistence === undefined
+                ? undefined
+                : await storage.createStorageInstance({
+                    databaseInstanceToken: params.databaseInstanceToken,
+                    databaseName: params.databaseName,
+                    collectionName: FLEXSEARCH_META_COLLECTION_PREFIX + params.collectionName,
+                    schema: getFlexSearchMetaSchema(),
+                    options: params.options,
+                    multiInstance: params.multiInstance,
+                    password: params.password,
+                    devMode: params.devMode
+                }) as FlexSearchRuntimeState['metaStorage'];
 
             // Initialize runtime state
             const state: FlexSearchRuntimeState = {

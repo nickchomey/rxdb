@@ -1266,4 +1266,36 @@ describe('flexsearch.test.ts', () => {
 
         await db.remove();
     });
+
+    it('creates no meta storage and writes no snapshot when persistence is omitted', async () => {
+        const { db, collection } = await createDatabase({});
+        const state = getFlexSearchState(db.name, 'humans');
+        assert.ok(state);
+        assert.strictEqual(state.metaStorage, undefined);
+
+        await collection.insert({
+            passportId: 'mem-1',
+            firstName: 'MemoryOnly',
+            lastName: 'NoSnapshot',
+            age: 36
+        });
+        await state.ready;
+
+        await AsyncTestUtil.waitUntil(async () => {
+            const docs = await collection.find({
+                selector: { $fts: 'MemoryOnly' as never }
+            }).exec();
+            return docs.length === 1;
+        });
+        const docs = await collection.find({
+            selector: { $fts: 'MemoryOnly' as never }
+        }).exec();
+        assert.strictEqual(docs.length, 1);
+        assert.strictEqual(docs[0].passportId, 'mem-1');
+
+        // Still no meta storage after writes: pure in-memory operation.
+        assert.strictEqual(getFlexSearchState(db.name, 'humans')?.metaStorage, undefined);
+
+        await db.remove();
+    });
 });

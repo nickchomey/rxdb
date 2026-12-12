@@ -107,7 +107,10 @@ export async function initializeIndexState<RxDocType, Internals, InstanceCreatio
         );
     }
 
-    if (!restoredFromSnapshot || caughtUpChanges) {
+    // Persisting at init is part of honoring the persistence config:
+    // without meta storage (persistence omitted) the wrapper stays
+    // purely in-memory and must not serialize or write a snapshot.
+    if (state.metaStorage && (!restoredFromSnapshot || caughtUpChanges)) {
         await persistIndexSnapshot(
             state,
             databaseInstanceToken,
