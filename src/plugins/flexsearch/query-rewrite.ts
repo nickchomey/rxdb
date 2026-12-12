@@ -144,31 +144,48 @@ function buildRewrittenSelector(
     const baseSelector = flatClone(selector);
     delete baseSelector.$fts;
 
+    return composePrimaryKeyInSelector(baseSelector, primaryPath, matchingIds);
+}
+
+/**
+ * Composes a primary-key `$in` candidate set into a selector. When the
+ * selector already carries a primary-key constraint, both constraints
+ * are kept under `$and` so the caller's constraint intersects with the
+ * candidate set instead of being overwritten by it. Shared by the
+ * `$fts` selector rewrite and the `collection.fts()` helper. The `$in`
+ * order (the search ranking) is not preserved through storage: the
+ * returned documents follow storage order, not candidate order.
+ */
+export function composePrimaryKeyInSelector(
+    selector: Record<string, unknown>,
+    primaryPath: string,
+    matchingIds: string[]
+): MangoQuerySelector<Record<string, unknown>> {
     const idSelector: MangoQuerySelector<Record<string, unknown>> = {
         [primaryPath]: {
             $in: matchingIds
         }
     };
 
-    // Handle case where selector already has primary key constraint
-    if (Object.prototype.hasOwnProperty.call(baseSelector, primaryPath)) {
-        const primarySelector = baseSelector[primaryPath];
-        delete baseSelector[primaryPath];
+    if (!Object.prototype.hasOwnProperty.call(selector, primaryPath)) {
         return {
-            $and: [
-                baseSelector,
-                {
-                    [primaryPath]: primarySelector
-                },
-                idSelector
-            ]
+            ...selector,
+            ...idSelector
         } as MangoQuerySelector<Record<string, unknown>>;
     }
 
+    const baseSelector = { ...selector };
+    const primarySelector = baseSelector[primaryPath];
+    delete baseSelector[primaryPath];
     return {
-        ...baseSelector,
-        ...idSelector
-    };
+        $and: [
+            baseSelector,
+            {
+                [primaryPath]: primarySelector
+            },
+            idSelector
+        ]
+    } as MangoQuerySelector<Record<string, unknown>>;
 }
 
 /**

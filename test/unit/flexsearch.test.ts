@@ -310,6 +310,45 @@ describe('flexsearch.test.ts', () => {
         await db.remove();
     });
 
+    it('fts() composes a caller-supplied primary-key constraint instead of overwriting it', async () => {
+        const { db, collection } = await createDatabase();
+
+        await collection.bulkInsert([
+            { passportId: 'pk-1', firstName: 'Alice', lastName: 'One', age: 21 },
+            { passportId: 'pk-2', firstName: 'Alice', lastName: 'Two', age: 22 },
+            { passportId: 'pk-3', firstName: 'Bob', lastName: 'Three', age: 23 }
+        ]);
+
+        await AsyncTestUtil.waitUntil(async () => {
+            const docs = await (collection as FlexSearchCollection).fts('Ali').exec();
+            return docs.length === 2;
+        });
+
+        // A caller-supplied $in primary-key constraint intersects with the
+        // FTS candidate set: only pk-2 both matches 'Ali' and is in the $in.
+        const inConstrained = await (collection as FlexSearchCollection)
+            .fts('Ali', { passportId: { $in: ['pk-2', 'pk-3'] } }).exec();
+        assert.deepStrictEqual(getSortedIds(inConstrained), ['pk-2']);
+
+        // A scalar primary-key constraint is composed the same way.
+        const scalarConstrained = await (collection as FlexSearchCollection)
+            .fts('Ali', { passportId: 'pk-1' }).exec();
+        assert.deepStrictEqual(getSortedIds(scalarConstrained), ['pk-1']);
+
+        // A primary-key constraint naming a non-matching document yields
+        // nothing: the constraint must not be overwritten by the FTS $in.
+        const contradictory = await (collection as FlexSearchCollection)
+            .fts('Ali', { passportId: 'pk-3' }).exec();
+        assert.strictEqual(contradictory.length, 0);
+
+        // Other selector fields keep composing alongside the primary key.
+        const withOtherFilter = await (collection as FlexSearchCollection)
+            .fts('Ali', { passportId: { $in: ['pk-1', 'pk-2'] }, age: { $gt: 21 } }).exec();
+        assert.deepStrictEqual(getSortedIds(withOtherFilter), ['pk-2']);
+
+        await db.remove();
+    });
+
     it('isolates indexes across multiple fts-enabled collections', async () => {
         const db = await createRxDatabase<{
             heroes: RxCollection<HumanDocumentType>;

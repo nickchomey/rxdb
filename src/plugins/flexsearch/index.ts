@@ -40,7 +40,7 @@ import { computeSchemaHash, extractFlexSearchConfig, getFlexSearchMetaSchema, st
 import { createFlexSearchIndex, catchUpFromCheckpoint } from './indexing.ts';
 import { flushPersistence, initializeIndexState, schedulePersistence, enqueueStateWork } from './persistence.ts';
 import { removeFlexSearchState, setFlexSearchState, getFlexSearchState } from './runtime.ts';
-import { rewriteFtsQueryObject, rewriteFtsSelector, searchFlexIds } from './query-rewrite.ts';
+import { composePrimaryKeyInSelector, rewriteFtsQueryObject, rewriteFtsSelector, searchFlexIds } from './query-rewrite.ts';
 
 // Constants
 const FLEXSEARCH_META_COLLECTION_PREFIX = '_rxdb_flexsearch_meta_';
@@ -240,13 +240,12 @@ export const RxDBFlexSearchPlugin: RxPlugin = {
 
                     const matchingIds = searchFlexIds(flexSearchState, queryOrOptions);
                     const primaryPath = this.schema.primaryPath as string;
+                    // Compose through the same $and logic as the $fts
+                    // selector path: a caller-supplied primary-key
+                    // constraint in `selector` intersects with the
+                    // candidate set instead of being overwritten.
                     return this.find({
-                        selector: {
-                            ...(selector || {}),
-                            [primaryPath]: {
-                                $in: matchingIds
-                            }
-                        }
+                        selector: composePrimaryKeyInSelector(selector || {}, primaryPath, matchingIds)
                     });
                 };
             }
