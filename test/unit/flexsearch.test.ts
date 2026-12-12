@@ -349,6 +349,71 @@ describe('flexsearch.test.ts', () => {
         await db.remove();
     });
 
+    it('live $ subscription keeps creation-time candidates: new matches do not join it', async () => {
+        // Regression pin for the documented B3-residual limitation: the
+        // $fts rewrite runs at query creation, so a live subscription's
+        // primary-key $in candidate set is frozen. A document inserted
+        // later that matches the search term is indexed (a fresh exec()
+        // finds it) but never joins the already-created subscription.
+        // If a future change makes live $fts queries re-search, this
+        // test fails and the header documentation must be revisited.
+        const { db, collection } = await createDatabase();
+
+        await collection.insert({
+            passportId: 'live-1',
+            firstName: 'Livia',
+            lastName: 'First',
+            age: 20
+        });
+        await AsyncTestUtil.waitUntil(async () => {
+            const docs = await collection.find({
+                selector: { $fts: 'Liv' as never }
+            }).exec();
+            return docs.length === 1;
+        });
+
+        const query = collection.find({
+            selector: { $fts: 'Liv' as never }
+        });
+        const emittedIds: string[][] = [];
+        const sub = query.$.subscribe(docs => {
+            emittedIds.push(getSortedIds(docs as HumanDocumentType[]));
+        });
+        await AsyncTestUtil.waitUntil(() => emittedIds.length > 0);
+        assert.deepStrictEqual(emittedIds[emittedIds.length - 1], ['live-1']);
+
+        await collection.insert({
+            passportId: 'live-2',
+            firstName: 'Livestock',
+            lastName: 'Second',
+            age: 21
+        });
+
+        // The index catches up: a fresh exec() sees both matches.
+        await AsyncTestUtil.waitUntil(async () => {
+            const docs = await collection.find({
+                selector: { $fts: 'Liv' as never }
+            }).exec();
+            return docs.length === 2;
+        });
+        const freshDocs = await collection.find({
+            selector: { $fts: 'Liv' as never }
+        }).exec();
+        assert.deepStrictEqual(getSortedIds(freshDocs), ['live-1', 'live-2']);
+
+        // Give the live subscription a window to (not) react: it must
+        // keep emitting only the creation-time candidate set.
+        await AsyncTestUtil.wait(300);
+        assert.deepStrictEqual(emittedIds[emittedIds.length - 1], ['live-1']);
+        assert.ok(
+            emittedIds.every(ids => !ids.includes('live-2')),
+            'live subscription must not gain the later-inserted match'
+        );
+
+        sub.unsubscribe();
+        await db.remove();
+    });
+
     it('isolates indexes across multiple fts-enabled collections', async () => {
         const db = await createRxDatabase<{
             heroes: RxCollection<HumanDocumentType>;

@@ -1,6 +1,12 @@
 /**
  * FlexSearch query rewriting.
  * Intercepts RxDB queries and rewrites $fts selectors to primaryKey $in filters.
+ *
+ * Limitation: the rewrite captures the candidate id set when the query
+ * is created. A live subscription (query.$) therefore never gains
+ * documents that start matching after creation, even though fresh
+ * exec() calls find them once the index catches up. See the plugin
+ * header in index.ts.
  */
 
 import { flatClone } from '../utils/index.ts';

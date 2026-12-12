@@ -16,6 +16,18 @@
  * - Query rewriting via prePrepareRxQuery/prePrepareQuery hooks
  *   ($fts -> primaryKey $in)
  *
+ * Live-query limitation:
+ * - The $fts rewrite runs at query creation time, so the candidate
+ *   primary-key $in set is frozen for the lifetime of an RxQuery.
+ * - A document inserted later that matches the search term is indexed
+ *   (a fresh exec() finds it), but it never joins an already-created
+ *   live subscription (query.$), because its id is not in the frozen
+ *   candidate set the subscription re-checks on each change event.
+ * - Callers that need live text results must create a new query after
+ *   writes (or re-run exec()); a future fix that re-searches on each
+ *   emission would supersede this limitation and the regression test
+ *   pinning it in test/unit/flexsearch.test.ts.
+ *
  * Modules:
  * - schema.ts: FTS config extraction/validation, schema keyword
  *   stripping, meta schema, snapshot fingerprint
