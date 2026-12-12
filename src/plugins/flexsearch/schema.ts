@@ -24,7 +24,7 @@ const FTS_ENCODER_VALUES = ['Exact', 'Default', 'Normalize', 'LatinBalance', 'La
  * skipping it would leave the field unindexed with no signal.
  * Unknown option keys are tolerated for forward compatibility.
  */
-function validateFtsFieldConfig(fieldName: string, ftsConfig: unknown): FlexSearchFieldConfig {
+export function validateFtsFieldConfig(fieldName: string, ftsConfig: unknown): FlexSearchFieldConfig {
     const malformed = () => newRxError('FTS2', { fieldName, ftsValue: ftsConfig as any });
     if (!ftsConfig || typeof ftsConfig !== 'object' || Array.isArray(ftsConfig)) {
         throw malformed();
@@ -72,6 +72,12 @@ function validateFtsFieldConfig(fieldName: string, ftsConfig: unknown): FlexSear
     return ftsConfig as FlexSearchFieldConfig;
 }
 
+/**
+ * @deprecated Prefer per-collection field configuration in the wrapper
+ * config (`collections`), which keeps the `fts` keyword out of authored
+ * schemas. Keyword extraction is kept as a fallback for collections not
+ * named in the wrapper config.
+ */
 export function extractFlexSearchConfig<RxDocType>(schema: RxJsonSchema<RxDocType>): {
     fields: Array<{ field: string; config: FlexSearchFieldConfig }>;
     primaryPath: string;
@@ -216,7 +222,8 @@ function stripFunctionsForFingerprint(value: unknown): unknown {
 export function computeSchemaHash<RxDocType>(
     schema: RxJsonSchema<RxDocType>,
     defaultIndexOptions?: Partial<FlexSearchFieldConfig>,
-    tagFields?: string[]
+    tagFields?: string[],
+    fieldConfigs?: Array<{ field: string; config: FlexSearchFieldConfig }>
 ): string {
     return JSON.stringify({
         version: schema.version,
@@ -225,6 +232,12 @@ export function computeSchemaHash<RxDocType>(
         properties: schema.properties,
         defaultIndexOptions: stripFunctionsForFingerprint(defaultIndexOptions ?? {}) ?? {},
         tagFields: tagFields ?? [],
+        // Resolved field configs: when fields come from the wrapper
+        // config they are not in the schema properties, so without this
+        // a field-config change would wrongly restore an old snapshot.
+        // Including the schema-extracted configs too changes the hash
+        // once for existing snapshots (they rebuild, never corrupt).
+        fieldConfigs: stripFunctionsForFingerprint(fieldConfigs ?? []) ?? [],
         metaVersion: FLEXSEARCH_META_VERSION,
         flexsearchVersion: FLEXSEARCH_LIB_VERSION
     });

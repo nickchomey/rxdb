@@ -273,6 +273,11 @@ export function enqueueStateWork(
 ): Promise<void> {
     const current = state.writeQueue ?? Promise.resolve();
     const next = current.then(work).catch(error => {
+        // Mark the state failed (an adapter gate can fall back instead
+        // of serving a stale index) but keep the queue serving: the
+        // checkpoint only advances on success, so the next catch-up
+        // re-applies every change since it.
+        state.failed = true;
         console.error('[FlexSearch] queued work failed', error);
     });
     state.writeQueue = next;

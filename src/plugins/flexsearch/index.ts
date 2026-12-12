@@ -2,7 +2,11 @@
  * RxDB FlexSearch Plugin
  *
  * Full-text search integration using FlexSearch as a storage wrapper.
- * Automatically indexes collections with `fts` config on schema fields.
+ * Indexes collections named in the wrapper `collections` config, or
+ * (deprecated fallback) collections with `fts` config on schema fields.
+ * An optional `docToIndexedDocument` transform shapes indexed documents
+ * at both indexing call sites (checkpoint catch-up and fan-out
+ * reindexing via enqueueReindex); see types.ts.
  *
  * Architecture:
  * - Storage wrapper intercepts createStorageInstance()
@@ -48,8 +52,9 @@ import type { RxPluginPrePrepareQueryArgs } from '../../types/rx-plugin.d.ts';
 import type { FlexSearchRuntimeState, FlexSearchSearchOptions, FlexSearchWrapperConfig } from './types.ts';
 
 // Module imports
-import { computeSchemaHash, extractFlexSearchConfig, getFlexSearchMetaSchema, stripFlexSearchSchemaKeywords } from './schema.ts';
-import { createFlexSearchIndex, catchUpFromCheckpoint } from './indexing.ts';
+import { getPrimaryFieldOfPrimaryKey } from '../../rx-schema-helper.ts';
+import { computeSchemaHash, extractFlexSearchConfig, getFlexSearchMetaSchema, stripFlexSearchSchemaKeywords, validateFtsFieldConfig } from './schema.ts';
+import { createFlexSearchIndex, catchUpFromCheckpoint, reindexDocument } from './indexing.ts';
 import { flushPersistence, initializeIndexState, schedulePersistence, enqueueStateWork } from './persistence.ts';
 import { removeFlexSearchState, setFlexSearchState, getFlexSearchState } from './runtime.ts';
 import { composePrimaryKeyInSelector, rewriteFtsQueryObject, rewriteFtsSelector, searchFlexIds } from './query-rewrite.ts';
@@ -84,7 +89,7 @@ type FlexSearchCollectionPrototype = {
 export function wrappedFlexSearchStorage<Internals, InstanceCreationOptions>(
     config: FlexSearchWrapperConfig
 ): RxStorage<Internals, InstanceCreationOptions> {
-    const { storage, persistence, defaultIndexOptions, defaultSearchLimit, tagFields, debug } = config;
+    const { storage, persistence, defaultIndexOptions, defaultSearchLimit, tagFields, debug, collections, docToIndexedDocument, createTransformContext, onWrite } = config;
     const wrappedStorageName = storage.name.startsWith('validate-')
         ? storage.name.replace('validate-', 'validate-flexsearch-')
         : `flexsearch-${storage.name}`;
@@ -94,8 +99,29 @@ export function wrappedFlexSearchStorage<Internals, InstanceCreationOptions>(
         async createStorageInstance<RxDocType>(
             params: RxStorageInstanceCreationParams<RxDocType, InstanceCreationOptions>
         ): Promise<WrappedStorageInstance<RxDocType, Internals, InstanceCreationOptions>> {
-            // Extract FTS config from schema
-            const ftsConfig = extractFlexSearchConfig(params.schema);
+            // Resolve FTS config: wrapper collections config first (no
+            // `fts` keyword in the authored schema), schema keyword
+            // extraction as the deprecated fallback for collections the
+            // wrapper config does not name.
+            const collectionConfig = collections?.[params.collectionName];
+            let ftsConfig: ReturnType<typeof extractFlexSearchConfig>;
+            let resolvedTagFields = tagFields ?? [];
+            let resolvedDocToIndexedDocument = docToIndexedDocument;
+            let resolvedCreateTransformContext = createTransformContext;
+            if (collectionConfig && collectionConfig.fields.length > 0) {
+                ftsConfig = {
+                    primaryPath: getPrimaryFieldOfPrimaryKey(params.schema.primaryKey),
+                    fields: collectionConfig.fields.map(row => ({
+                        field: row.field,
+                        config: validateFtsFieldConfig(row.field, row.config ?? {})
+                    }))
+                };
+                resolvedTagFields = collectionConfig.tagFields ?? resolvedTagFields;
+                resolvedDocToIndexedDocument = collectionConfig.docToIndexedDocument ?? resolvedDocToIndexedDocument;
+                resolvedCreateTransformContext = collectionConfig.createTransformContext ?? resolvedCreateTransformContext;
+            } else {
+                ftsConfig = extractFlexSearchConfig(params.schema);
+            }
             if (!ftsConfig) {
                 // No FTS fields - pass through unchanged
                 return await storage.createStorageInstance(params as any) as WrappedStorageInstance<
@@ -122,7 +148,7 @@ export function wrappedFlexSearchStorage<Internals, InstanceCreationOptions>(
                 ftsConfig.primaryPath,
                 ftsConfig.fields,
                 defaultIndexOptions,
-                tagFields ?? []
+                resolvedTagFields
             );
 
             // Create meta storage for snapshots only when persistence was
@@ -155,11 +181,14 @@ export function wrappedFlexSearchStorage<Internals, InstanceCreationOptions>(
                 // observable to any awaiter outside this tick.
                 ready: Promise.resolve(),
                 databaseInstanceToken: params.databaseInstanceToken,
-                tagFields: tagFields ?? [],
-                schemaHash: computeSchemaHash(params.schema, defaultIndexOptions, tagFields),
+                tagFields: resolvedTagFields,
+                schemaHash: computeSchemaHash(params.schema, defaultIndexOptions, resolvedTagFields, ftsConfig.fields),
                 metaDocumentId: FLEXSEARCH_META_DOC_ID,
                 fieldConfigs: ftsConfig.fields,
-                defaultIndexOptions: defaultIndexOptions ?? {}
+                defaultIndexOptions: defaultIndexOptions ?? {},
+                docToIndexedDocument: resolvedDocToIndexedDocument,
+                createTransformContext: resolvedCreateTransformContext,
+                onWrite
             };
 
             setFlexSearchState(params.databaseName, params.collectionName, state);
@@ -281,7 +310,75 @@ export const RxDBFlexSearchPlugin: RxPlugin = {
 /**
  * Re-export runtime state utilities for testing and debugging.
  */
-export { getFlexSearchState } from './runtime.ts';
+export { getFlexSearchState, awaitFlexSearchIdle } from './runtime.ts';
+
+export type FlexSearchReindexOptions = {
+    /**
+     * A transform-context value the caller already built for a batch
+     * (for example inside an onWrite fan-out), passed through to the
+     * transform instead of building a fresh context per document.
+     */
+    contextValue?: unknown;
+};
+
+function preparedReindexContext(
+    state: FlexSearchRuntimeState,
+    options?: FlexSearchReindexOptions
+): { databaseName: string; collectionName: string; context: unknown } | undefined {
+    return options?.contextValue !== undefined
+        ? {
+            databaseName: state.databaseName,
+            collectionName: state.collectionName,
+            context: options.contextValue
+        }
+        : undefined;
+}
+
+/**
+ * Fan-out/reindex channel: re-indexes one raw stored document through
+ * the collection transform on that collection's write queue, so it is
+ * serialised against catch-ups and persisted snapshots. Awaiting the
+ * returned promise (or awaitFlexSearchIdle) covers the reindex. A
+ * deleted document or a null transform result removes it from the
+ * index. No-op when the collection has no FTS state.
+ *
+ * Do not await this from inside the same collection's queued unit
+ * (for example its onWrite fan-out): that deadlocks against the unit
+ * itself. Use reindexDocumentInline there instead.
+ */
+export async function enqueueReindex(
+    databaseName: string,
+    collectionName: string,
+    documentData: Record<string, unknown>,
+    options?: FlexSearchReindexOptions
+): Promise<void> {
+    const state = getFlexSearchState(databaseName, collectionName);
+    if (!state) {
+        return;
+    }
+    await enqueueStateWork(state, async () => {
+        await reindexDocument(state, documentData, preparedReindexContext(state, options));
+    });
+}
+
+/**
+ * Re-indexes one document inline, without queueing. For callers
+ * already running inside that collection's queued catch-up unit (the
+ * onWrite fan-out for same-collection referrers), where queueing and
+ * awaiting enqueueReindex would deadlock. No-op without FTS state.
+ */
+export async function reindexDocumentInline(
+    databaseName: string,
+    collectionName: string,
+    documentData: Record<string, unknown>,
+    options?: FlexSearchReindexOptions
+): Promise<void> {
+    const state = getFlexSearchState(databaseName, collectionName);
+    if (!state) {
+        return;
+    }
+    await reindexDocument(state, documentData, preparedReindexContext(state, options));
+}
 
 /**
  * Ranked candidate ids for a search, before storage: deduplicated in

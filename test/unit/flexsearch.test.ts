@@ -17,12 +17,18 @@ import { wrappedKeyEncryptionCryptoJsStorage } from '../../plugins/encryption-cr
 import { wrappedValidateAjvStorage } from '../../plugins/validate-ajv/index.mjs';
 import { getRxStorageMemory } from '../../plugins/storage-memory/index.mjs';
 import {
+    awaitFlexSearchIdle,
+    enqueueReindex,
     getFlexSearchState,
+    reindexDocumentInline,
     RxDBFlexSearchPlugin,
     searchFlexIds,
     wrappedFlexSearchStorage,
+    type FlexSearchCollectionConfig,
     type FlexSearchMetaDocumentData,
-    type FlexSearchSearchOptions
+    type FlexSearchSearchOptions,
+    type FlexSearchTransformContext,
+    type FlexSearchWriteEvent
 } from '../../plugins/flexsearch/index.mjs';
 import {
     schemaObjects,
@@ -94,6 +100,10 @@ async function createDatabase(
         defaultSearchLimit?: number;
         tagFields?: string[];
         multiInstance?: boolean;
+        collections?: Record<string, FlexSearchCollectionConfig>;
+        docToIndexedDocument?: FlexSearchCollectionConfig['docToIndexedDocument'];
+        createTransformContext?: FlexSearchCollectionConfig['createTransformContext'];
+        onWrite?: (event: FlexSearchWriteEvent) => void | Promise<void>;
     } = {}
 ) {
     const db = await createRxDatabase<Collections>({
@@ -103,6 +113,10 @@ async function createDatabase(
             persistence: input.persistence,
             defaultSearchLimit: input.defaultSearchLimit,
             tagFields: input.tagFields,
+            collections: input.collections,
+            docToIndexedDocument: input.docToIndexedDocument,
+            createTransformContext: input.createTransformContext,
+            onWrite: input.onWrite,
             defaultIndexOptions: input.defaultIndexOptions as never
         }),
         multiInstance: input.multiInstance ?? false
@@ -1726,5 +1740,286 @@ describe('flexsearch.test.ts', () => {
         });
 
         await db.remove();
+    });
+
+    it('indexes via wrapper collections config and docToIndexedDocument transform', async () => {
+        const transformCalls: string[] = [];
+        const docToIndexedDocument = (
+            documentData: Record<string, unknown>,
+            _context: FlexSearchTransformContext
+        ) => {
+            const passportId = String(documentData.passportId);
+            transformCalls.push(passportId);
+            if (passportId === 'hook-2') {
+                return null;
+            }
+            return {
+                passportId,
+                text: `${String(documentData.firstName)} ${String(documentData.lastName)} derivedzz`
+            };
+        };
+        const { db, collection } = await createDatabase({
+            // Plain schema without any fts keyword: field config lives in
+            // the wrapper collections config.
+            schema: schemas.human,
+            collections: {
+                humans: {
+                    fields: [{ field: 'text', config: { tokenize: 'forward', resolution: 9 } }],
+                    docToIndexedDocument
+                }
+            }
+        });
+        const state = getFlexSearchState(db.name, 'humans');
+        assert.ok(state, 'wrapper-configured collection must have FTS state without schema fts keyword');
+
+        await collection.bulkInsert([
+            { passportId: 'hook-1', firstName: 'Alice', lastName: 'One', age: 21 },
+            { passportId: 'hook-2', firstName: 'Alice', lastName: 'Two', age: 22 }
+        ]);
+
+        await AsyncTestUtil.waitUntil(async () => {
+            const docs = await (collection as FlexSearchCollection).fts('derivedzz').exec();
+            return docs.length === 1;
+        });
+        const derived = await (collection as FlexSearchCollection).fts('derivedzz').exec();
+        assert.deepStrictEqual(getSortedIds(derived), ['hook-1']);
+        assert.ok(transformCalls.includes('hook-1'), 'transform must run at the write catch-up site');
+
+        // hook-2 returned null from the transform: never indexed.
+        const allAlice = await (collection as FlexSearchCollection).fts('Alice').exec();
+        assert.deepStrictEqual(getSortedIds(allAlice), ['hook-1']);
+
+        await db.remove();
+    });
+
+    it('applies docToIndexedDocument at the initial catch-up on reopen', async () => {
+        const name = randomToken(10);
+        const docToIndexedDocument = (documentData: Record<string, unknown>) => ({
+            passportId: String(documentData.passportId),
+            text: `${String(documentData.firstName)} reopenzz`
+        });
+        const collections = {
+            humans: {
+                fields: [{ field: 'text', config: { tokenize: 'forward', resolution: 9 } }],
+                docToIndexedDocument
+            }
+        };
+        const first = await createDatabase({ name, schema: schemas.human, collections });
+        await first.collection.insert({
+            passportId: 'reopen-1',
+            firstName: 'Carol',
+            lastName: 'Reopen',
+            age: 30
+        });
+        await AsyncTestUtil.waitUntil(async () => {
+            const docs = await (first.collection as FlexSearchCollection).fts('reopenzz').exec();
+            return docs.length === 1;
+        });
+        await first.db.close();
+
+        const second = await createDatabase({ name, schema: schemas.human, collections });
+        const state = getFlexSearchState(second.db.name, 'humans');
+        assert.ok(state);
+        await state.ready;
+        const docs = await (second.collection as FlexSearchCollection).fts('reopenzz').exec();
+        assert.strictEqual(docs.length, 1);
+        assert.strictEqual(docs[0].passportId, 'reopen-1');
+
+        await second.db.remove();
+    });
+
+    it('createTransformContext supplies per-catch-up context to the transform', async () => {
+        const docToIndexedDocument = (
+            documentData: Record<string, unknown>,
+            context: FlexSearchTransformContext
+        ) => {
+            const ctx = context.context as { label?: string } | undefined;
+            return {
+                passportId: String(documentData.passportId),
+                text: `${String(documentData.firstName)} ${ctx?.label ?? 'nolabel'}`
+            };
+        };
+        const { db, collection } = await createDatabase({
+            schema: schemas.human,
+            collections: {
+                humans: {
+                    fields: [{ field: 'text', config: { tokenize: 'forward', resolution: 9 } }],
+                    docToIndexedDocument,
+                    createTransformContext: async () => ({ label: 'ctxlabelzz' })
+                }
+            }
+        });
+
+        await collection.insert({
+            passportId: 'ctx-1',
+            firstName: 'Dave',
+            lastName: 'Context',
+            age: 40
+        });
+        await AsyncTestUtil.waitUntil(async () => {
+            const docs = await (collection as FlexSearchCollection).fts('ctxlabelzz').exec();
+            return docs.length === 1;
+        });
+        const docs = await (collection as FlexSearchCollection).fts('ctxlabelzz').exec();
+        assert.strictEqual(docs[0].passportId, 'ctx-1');
+
+        await db.remove();
+    });
+
+    it('enqueueReindex re-indexes a document through the transform on the write queue', async () => {
+        const docToIndexedDocument = (documentData: Record<string, unknown>) => ({
+            passportId: String(documentData.passportId),
+            text: `${String(documentData.firstName)} ${String(documentData.lastName)}`
+        });
+        const { db, collection } = await createDatabase({
+            schema: schemas.human,
+            collections: {
+                humans: {
+                    fields: [{ field: 'text', config: { tokenize: 'forward', resolution: 9 } }],
+                    docToIndexedDocument
+                }
+            }
+        });
+
+        await collection.insert({
+            passportId: 'reidx-1',
+            firstName: 'Erin',
+            lastName: 'Original',
+            age: 25
+        });
+        await AsyncTestUtil.waitUntil(async () => {
+            const docs = await (collection as FlexSearchCollection).fts('Original').exec();
+            return docs.length === 1;
+        });
+
+        // The label the document references changed elsewhere: the adapter
+        // re-indexes the raw document with the new derived text, without
+        // a storage write. Awaiting the returned promise (and the idle
+        // helper) must cover the queued reindex.
+        await enqueueReindex(db.name, 'humans', {
+            passportId: 'reidx-1',
+            firstName: 'Erin',
+            lastName: 'Reindexedzz',
+            age: 25,
+            _deleted: false
+        });
+        await awaitFlexSearchIdle(db.name, 'humans');
+
+        const docs = await (collection as FlexSearchCollection).fts('Reindexedzz').exec();
+        assert.deepStrictEqual(getSortedIds(docs), ['reidx-1']);
+
+        await db.remove();
+    });
+
+    it('onWrite fan-out receives applied documents and inline reindex runs inside the queued unit', async () => {
+        const events: FlexSearchWriteEvent[] = [];
+        const docToIndexedDocument = (documentData: Record<string, unknown>) => ({
+            passportId: String(documentData.passportId),
+            text: `${String(documentData.firstName)} ${String(documentData.lastName)}`
+        });
+        const { db, collection } = await createDatabase({
+            schema: schemas.human,
+            collections: {
+                humans: {
+                    fields: [{ field: 'text', config: { tokenize: 'forward', resolution: 9 } }],
+                    docToIndexedDocument
+                }
+            },
+            onWrite: async (event) => {
+                events.push(event);
+                const trigger = event.documents.find(doc => doc.passportId === 'fan-1');
+                if (trigger) {
+                    // Same collection, already inside this collection's
+                    // queued catch-up unit: queueing and awaiting would
+                    // deadlock, so the fan-out uses the inline variant.
+                    await reindexDocumentInline(event.databaseName, event.collectionName, {
+                        passportId: 'fan-2',
+                        firstName: 'Fanoutzz',
+                        lastName: 'Referrer',
+                        age: 33,
+                        _deleted: false
+                    });
+                }
+            }
+        });
+
+        await collection.insert({
+            passportId: 'fan-2',
+            firstName: 'Plain',
+            lastName: 'Referrer',
+            age: 33
+        });
+        await AsyncTestUtil.waitUntil(async () => {
+            const docs = await (collection as FlexSearchCollection).fts('Plain').exec();
+            return docs.length === 1;
+        });
+
+        await collection.insert({
+            passportId: 'fan-1',
+            firstName: 'Triggerzz',
+            lastName: 'Changed',
+            age: 34
+        });
+        await AsyncTestUtil.waitUntil(async () => {
+            const docs = await (collection as FlexSearchCollection).fts('Fanoutzz').exec();
+            return docs.length === 1;
+        });
+        const fanned = await (collection as FlexSearchCollection).fts('Fanoutzz').exec();
+        assert.strictEqual(fanned[0].passportId, 'fan-2');
+        assert.ok(
+            events.some(event => event.documents.some(doc => doc.passportId === 'fan-1')),
+            'onWrite must receive the applied trigger document'
+        );
+
+        await db.remove();
+    });
+
+    it('retained ready promise and write queue can be awaited by an adapter', async () => {
+        const { db, collection } = await createDatabase({});
+        const state = getFlexSearchState(db.name, 'humans');
+        assert.ok(state);
+
+        await state.ready;
+        const readyPromise = state.ready;
+        // Retained for the state's lifetime: awaiting again after it
+        // settled resolves on the same promise instead of hanging.
+        await state.ready;
+        assert.strictEqual(state.ready, readyPromise);
+
+        await collection.insert({
+            passportId: 'await-1',
+            firstName: 'Awaited',
+            lastName: 'Write',
+            age: 29
+        });
+        // The write queue covers the queued catch-up for that write.
+        await state.writeQueue;
+        const docs = await (collection as FlexSearchCollection).fts('Awaited').exec();
+        assert.strictEqual(docs.length, 1);
+        assert.strictEqual(docs[0].passportId, 'await-1');
+
+        await awaitFlexSearchIdle(db.name, 'humans');
+        const again = await (collection as FlexSearchCollection).fts('Awaited').exec();
+        assert.strictEqual(again.length, 1);
+
+        await db.remove();
+    });
+
+    it('throws for malformed field config in wrapper collections config', async () => {
+        let thrown: any;
+        try {
+            await createDatabase({
+                schema: schemas.human,
+                collections: {
+                    humans: {
+                        fields: [{ field: 'text', config: { tokenize: { forward: true } as never } }]
+                    }
+                }
+            });
+        } catch (err) {
+            thrown = err;
+        }
+        assert.ok(thrown, 'expected malformed wrapper field config to throw');
+        assert.strictEqual(thrown.code, 'FTS2');
     });
 });

@@ -79,6 +79,31 @@ export async function removeFlexSearchState(
 }
 
 /**
+ * Waits until the collection's retained `ready` promise and every
+ * queued write-queue unit (catch-ups, fan-out reindexes) have settled.
+ * This is the adapter-facing idle barrier: search-after-write awaits
+ * it instead of reaching into the state. No-op without FTS state.
+ * Loops because settling one unit can enqueue the next (fan-out).
+ */
+export async function awaitFlexSearchIdle(
+    databaseName: string,
+    collectionName: string
+): Promise<void> {
+    const state = getFlexSearchState(databaseName, collectionName);
+    if (!state) {
+        return;
+    }
+    let queued: Promise<void> | undefined;
+    do {
+        await state.ready;
+        queued = state.writeQueue;
+        if (queued) {
+            await queued;
+        }
+    } while (state.writeQueue !== queued);
+}
+
+/**
  * Generates the runtime state key for a collection.
  * Format: "{databaseName}::{collectionName}"
  */

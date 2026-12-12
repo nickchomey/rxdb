@@ -110,6 +110,78 @@ export type FlexSearchPersistenceConfig = {
     adaptive?: boolean;
 };
 
+/**
+ * What a document transform receives beside the raw stored document:
+ * the owning database and collection, plus the per-catch-up context
+ * value built by `createTransformContext` (undefined when none was
+ * configured). Adapters narrowing the context to their own shape is
+ * their responsibility, exactly as with their stored documents.
+ */
+export type FlexSearchTransformContext = {
+    databaseName: string;
+    collectionName: string;
+    context: unknown;
+};
+
+/**
+ * Shapes one raw stored document into the document handed to the
+ * FlexSearch index. Applied at every indexing call site: checkpoint
+ * catch-up (initial build and write catch-ups) and fan-out reindexing
+ * (`enqueueReindex` / `reindexDocumentInline`). Return null to leave
+ * the document out of the index; a deleted document never reaches the
+ * transform. The returned document should carry the primary-key field;
+ * when it does not, the plugin injects the raw document's primary value.
+ * May be async.
+ *
+ * Note: persisted snapshots store already-transformed documents and the
+ * snapshot fingerprint cannot include function identity, so changing a
+ * transform's shape requires a schema/config change that moves the
+ * fingerprint (or deleting the snapshot) to take effect on reopen.
+ */
+export type FlexSearchDocToIndexedDocument = (
+    documentData: Record<string, unknown>,
+    context: FlexSearchTransformContext
+) => FlexSearchIndexedDocument | null | Promise<FlexSearchIndexedDocument | null>;
+
+/**
+ * Builds the transform context once per catch-up batch (and once per
+ * reindex). May be async. When the resolved value is an object with
+ * `degraded: true`, the plugin sets `state.contextDegraded` for that
+ * batch: an adapter convention for "context could not be built, index
+ * contents are best-effort", letting a search gate fall back instead
+ * of serving candidates indexed without the context.
+ */
+export type FlexSearchCreateTransformContext = (
+    databaseName: string,
+    collectionName: string
+) => unknown | Promise<unknown>;
+
+/**
+ * One write batch handed to the wrapper's `onWrite` fan-out callback
+ * after a catch-up has applied it, before the next queued unit runs.
+ */
+export type FlexSearchWriteEvent = {
+    databaseName: string;
+    collectionName: string;
+    /** Raw stored documents the catch-up applied, deletes included. */
+    documents: Array<Record<string, unknown>>;
+};
+
+/**
+ * Per-collection FTS configuration held in the wrapper config, so no
+ * `fts` keyword has to enter an authored schema. When a collection is
+ * named here its fields are indexed even without schema `fts` config;
+ * collections not named fall back to schema keyword extraction
+ * (deprecated, kept for compatibility).
+ */
+export type FlexSearchCollectionConfig = {
+    fields: Array<{ field: string; config?: FlexSearchFieldConfig }>;
+    /** Document fields registered as FlexSearch tags for this collection. */
+    tagFields?: string[];
+    docToIndexedDocument?: FlexSearchDocToIndexedDocument;
+    createTransformContext?: FlexSearchCreateTransformContext;
+};
+
 export type FlexSearchWrapperConfig = {
     storage: RxStorage<unknown, unknown>;
     persistence?: FlexSearchPersistenceConfig;
@@ -129,6 +201,31 @@ export type FlexSearchWrapperConfig = {
      */
     tagFields?: string[];
     debug?: boolean;
+    /**
+     * Per-collection field/transform configuration keyed by collection
+     * name. Naming a collection here enables FTS indexing for it without
+     * any `fts` keyword in its schema. Per-collection settings win over
+     * the wrapper-level `docToIndexedDocument` / `createTransformContext`
+     * defaults below and over the top-level `tagFields`.
+     */
+    collections?: Record<string, FlexSearchCollectionConfig>;
+    /**
+     * Default document transform for collections whose own config does
+     * not supply one, including schema-keyword-configured collections.
+     */
+    docToIndexedDocument?: FlexSearchDocToIndexedDocument;
+    /** Default transform-context builder; see FlexSearchCollectionConfig. */
+    createTransformContext?: FlexSearchCreateTransformContext;
+    /**
+     * Fan-out callback run inside the write queue after each catch-up
+     * applies a batch, with the raw documents applied. Use it to
+     * re-index referrers whose derived text went stale (see
+     * enqueueReindex). For same-collection referrers use
+     * reindexDocumentInline: queueing and awaiting enqueueReindex from
+     * inside this callback would deadlock against its own queue unit.
+     * Runs for the initial catch-up as well as write catch-ups.
+     */
+    onWrite?: (event: FlexSearchWriteEvent) => void | Promise<void>;
 };
 
 /**
@@ -205,6 +302,20 @@ export type FlexSearchRuntimeState = {
      */
     fieldConfigs: Array<{ field: string; config: FlexSearchFieldConfig }>;
     defaultIndexOptions?: Partial<FlexSearchFieldConfig>;
+    /**
+     * Resolved document transform for this collection (per-collection
+     * config wins over the wrapper-level default). Undefined indexes
+     * raw stored documents as before.
+     */
+    docToIndexedDocument?: FlexSearchDocToIndexedDocument;
+    /** Resolved transform-context builder for this collection. */
+    createTransformContext?: FlexSearchCreateTransformContext;
+    /** Wrapper fan-out callback, retained so catch-up can invoke it. */
+    onWrite?: (event: FlexSearchWriteEvent) => void | Promise<void>;
+    /** Set when the latest catch-up ran with a degraded transform context. */
+    contextDegraded?: boolean;
+    /** Set when a queued unit failed; the queue itself keeps serving. */
+    failed?: boolean;
 };
 
 export const FLEXSEARCH_META_VERSION = 2;

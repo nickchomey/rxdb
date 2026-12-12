@@ -17,7 +17,8 @@ import type {
 import type {
     FlexSearchFieldConfig,
     FlexSearchIndexedDocument,
-    FlexSearchRuntimeState
+    FlexSearchRuntimeState,
+    FlexSearchTransformContext
 } from './types.ts';
 
 const CATCHUP_BATCH_SIZE = 200;
@@ -46,7 +47,93 @@ export function createFlexSearchIndex(
 }
 
 /**
+ * Builds the transform context for one catch-up batch, when configured.
+ * A resolved object carrying `degraded: true` marks the batch degraded
+ * on the state (see FlexSearchCreateTransformContext).
+ */
+async function transformContextFor(
+    state: FlexSearchRuntimeState
+): Promise<FlexSearchTransformContext> {
+    const contextValue = state.createTransformContext
+        ? await state.createTransformContext(state.databaseName, state.collectionName)
+        : undefined;
+    state.contextDegraded = Boolean(
+        contextValue &&
+        typeof contextValue === 'object' &&
+        (contextValue as { degraded?: unknown }).degraded === true
+    );
+    return {
+        databaseName: state.databaseName,
+        collectionName: state.collectionName,
+        context: contextValue
+    };
+}
+
+/**
+ * Shapes one stored document for the index at an indexing call site:
+ * deleted documents and transform-null results return null (remove);
+ * without a transform the raw stored document is indexed as before.
+ */
+async function indexedDocumentFor(
+    state: FlexSearchRuntimeState,
+    documentData: Record<string, unknown>,
+    context: FlexSearchTransformContext,
+    primaryValue: string
+): Promise<FlexSearchIndexedDocument | null> {
+    if (documentData._deleted === true) {
+        return null;
+    }
+    const transform = state.docToIndexedDocument;
+    if (!transform) {
+        return documentData as unknown as FlexSearchIndexedDocument;
+    }
+    const indexed = await transform(documentData, context);
+    if (indexed !== null && !(state.primaryPath in indexed)) {
+        indexed[state.primaryPath] = primaryValue;
+    }
+    return indexed;
+}
+
+/** Applies one raw document to the index through the transform, if any. */
+async function applyDocument(
+    state: FlexSearchRuntimeState,
+    documentData: Record<string, unknown>,
+    context: FlexSearchTransformContext
+): Promise<void> {
+    const primaryValue = getPrimaryValue(documentData as RxDocumentData<unknown>, state.primaryPath);
+    if (!primaryValue) {
+        return;
+    }
+    const indexed = await indexedDocumentFor(state, documentData, context, primaryValue);
+    if (indexed === null) {
+        state.index.remove(primaryValue);
+    } else {
+        state.index.add(indexed);
+    }
+}
+
+/**
+ * Re-indexes one raw stored document through the collection transform
+ * (the fan-out entry point behind enqueueReindex): a deleted document
+ * or a null transform result leaves the index. A prepared context
+ * (built by the fan-out for a whole batch) may be supplied.
+ */
+export async function reindexDocument(
+    state: FlexSearchRuntimeState,
+    documentData: Record<string, unknown>,
+    preparedContext?: FlexSearchTransformContext
+): Promise<void> {
+    const context = preparedContext ?? await transformContextFor(state);
+    await applyDocument(state, documentData, context);
+}
+
+/**
  * Catches up the index from a checkpoint by applying all changes since that point.
+ * The document transform (when configured) is applied here — the
+ * checkpoint catch-up call site shared by the initial build and write
+ * catch-ups — and by reindexDocument, the fan-out call site. After the
+ * checkpoint advances, the wrapper `onWrite` fan-out (when configured)
+ * receives every raw document applied, deletes included.
  * Returns true if any changes were applied.
  */
 export async function catchUpFromCheckpoint<RxDocType, Internals, InstanceCreationOptions>(
@@ -55,7 +142,7 @@ export async function catchUpFromCheckpoint<RxDocType, Internals, InstanceCreati
     startCheckpoint?: RxStorageDefaultCheckpoint
 ): Promise<boolean> {
     let checkpoint = startCheckpoint;
-    let hasChanges = false;
+    const applied: Array<Record<string, unknown>> = [];
 
     while (true) {
         const changed = await getChangedDocumentsSince(
@@ -64,18 +151,35 @@ export async function catchUpFromCheckpoint<RxDocType, Internals, InstanceCreati
             checkpoint
         );
         if (changed.documents.length > 0) {
-            hasChanges = true;
-            changed.documents.forEach(documentData => {
-                const primaryValue = getPrimaryValue(documentData, state.primaryPath);
-                if (!primaryValue) {
-                    return;
+            if (!state.docToIndexedDocument) {
+                // Fast path, unchanged from before transforms existed:
+                // indexing stays synchronous per batch, so a query
+                // issued during init observes the same completion
+                // timing it always did.
+                changed.documents.forEach(documentData => {
+                    applied.push(documentData as unknown as Record<string, unknown>);
+                    const primaryValue = getPrimaryValue(documentData, state.primaryPath);
+                    if (!primaryValue) {
+                        return;
+                    }
+                    if (documentData._deleted) {
+                        state.index.remove(primaryValue);
+                    } else {
+                        state.index.add(documentData as unknown as FlexSearchIndexedDocument);
+                    }
+                });
+            } else {
+                // Build the context per batch, after the changed documents
+                // are read: a context built when the catch-up started can
+                // predate the writes this catch-up then applies, indexing
+                // them without the data those writes themselves introduced.
+                const context = await transformContextFor(state);
+                for (const documentData of changed.documents) {
+                    const raw = documentData as unknown as Record<string, unknown>;
+                    applied.push(raw);
+                    await applyDocument(state, raw, context);
                 }
-                if (documentData._deleted) {
-                    state.index.remove(primaryValue);
-                } else {
-                    state.index.add(documentData as unknown as FlexSearchIndexedDocument);
-                }
-            });
+            }
         }
 
         const previousCheckpoint = checkpoint;
@@ -111,6 +215,15 @@ export async function catchUpFromCheckpoint<RxDocType, Internals, InstanceCreati
             id: checkpoint.id,
             lwt: checkpoint.lwt
         };
+    }
+
+    const hasChanges = applied.length > 0;
+    if (hasChanges && state.onWrite) {
+        await state.onWrite({
+            databaseName: state.databaseName,
+            collectionName: state.collectionName,
+            documents: applied
+        });
     }
 
     return hasChanges;
