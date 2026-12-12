@@ -38,7 +38,9 @@ export function setFlexSearchState(
 
 /**
  * Removes and cleans up FlexSearch runtime state.
- * Unsubscribes from change streams, clears timers, and closes storage.
+ * Clears the persistence timer, drains the write queue, and closes
+ * the meta storage. Callers that must persist the tail first (the
+ * instance close hook) flush via flushPersistence before this runs.
  */
 export async function removeFlexSearchState(
     databaseName: string,
@@ -49,9 +51,6 @@ export async function removeFlexSearchState(
     if (!state) {
         return;
     }
-
-    // Unsubscribe from change stream
-    state.changeStreamSubscription?.unsubscribe();
 
     // Clear persistence timer
     if (state.persistenceTimer) {

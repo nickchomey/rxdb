@@ -7,17 +7,23 @@
  * Architecture:
  * - Storage wrapper intercepts createStorageInstance()
  * - Per-collection FlexSearch indexes stored in runtime state
- * - Syncs via changeStream subscription (post-success writes only)
- * - Persists snapshots using serialize() API for fast restoration
- * - Query rewriting via prePrepareQuery hook ($fts -> primaryKey $in)
+ * - After each successful bulkWrite, catches up from the last
+ *   checkpoint over storage change pages on the write queue
+ *   (initialization runs on the same queue as state.ready)
+ * - Persists data-only bulk-JSON snapshots (exportDocumentBulk)
+ *   with their checkpoint in a meta collection; close() flushes
+ *   the pending snapshot before state removal
+ * - Query rewriting via prePrepareRxQuery/prePrepareQuery hooks
+ *   ($fts -> primaryKey $in)
  *
  * Modules:
- * - schema.ts: FTS config extraction, schema keyword stripping
- * - helpers.ts: Utilities (key generation, ID normalization)
- * - indexing.ts: Index creation and change application
- * - persistence.ts: Serialize/restore with serialize() API
+ * - schema.ts: FTS config extraction/validation, schema keyword
+ *   stripping, meta schema, snapshot fingerprint
+ * - indexing.ts: Index creation and checkpoint catch-up
+ * - persistence.ts: Bulk export/import, debounced persistence,
+ *   meta-document read/write with one conflict retry
  * - runtime.ts: State management and lifecycle
- * - query-rewrite.ts: Query hook and selector rewriting
+ * - query-rewrite.ts: Query hooks and selector rewriting
  */
 
 import { wrapRxStorageInstance } from '../../plugin-helpers.ts';
@@ -32,7 +38,7 @@ import type { FlexSearchRuntimeState, FlexSearchSearchOptions, FlexSearchWrapper
 // Module imports
 import { computeSchemaHash, extractFlexSearchConfig, getFlexSearchMetaSchema, stripFlexSearchSchemaKeywords } from './schema.ts';
 import { createFlexSearchIndex, catchUpFromCheckpoint } from './indexing.ts';
-import { initializeIndexState, schedulePersistence, enqueueStateWork } from './persistence.ts';
+import { flushPersistence, initializeIndexState, schedulePersistence, enqueueStateWork } from './persistence.ts';
 import { removeFlexSearchState, setFlexSearchState, getFlexSearchState } from './runtime.ts';
 import { rewriteFtsQueryObject, rewriteFtsSelector, searchFlexIds } from './query-rewrite.ts';
 
@@ -66,7 +72,7 @@ type FlexSearchCollectionPrototype = {
 export function wrappedFlexSearchStorage<Internals, InstanceCreationOptions>(
     config: FlexSearchWrapperConfig
 ): RxStorage<Internals, InstanceCreationOptions> {
-    const { storage, persistence, defaultIndexOptions, defaultSearchLimit, debug } = config;
+    const { storage, persistence, defaultIndexOptions, defaultSearchLimit, tagFields, debug } = config;
     const wrappedStorageName = storage.name.startsWith('validate-')
         ? storage.name.replace('validate-', 'validate-flexsearch-')
         : `flexsearch-${storage.name}`;
@@ -103,7 +109,8 @@ export function wrappedFlexSearchStorage<Internals, InstanceCreationOptions>(
             const flexIndex = createFlexSearchIndex(
                 ftsConfig.primaryPath,
                 ftsConfig.fields,
-                defaultIndexOptions
+                defaultIndexOptions,
+                tagFields ?? []
             );
 
             // Create meta storage for snapshots only when persistence was
@@ -135,7 +142,9 @@ export function wrappedFlexSearchStorage<Internals, InstanceCreationOptions>(
                 // Replaced synchronously below, before the state is
                 // observable to any awaiter outside this tick.
                 ready: Promise.resolve(),
-                schemaHash: computeSchemaHash(params.schema, defaultIndexOptions),
+                databaseInstanceToken: params.databaseInstanceToken,
+                tagFields: tagFields ?? [],
+                schemaHash: computeSchemaHash(params.schema, defaultIndexOptions, tagFields),
                 metaDocumentId: FLEXSEARCH_META_DOC_ID,
                 fieldConfigs: ftsConfig.fields,
                 defaultIndexOptions: defaultIndexOptions ?? {}
@@ -182,6 +191,9 @@ export function wrappedFlexSearchStorage<Internals, InstanceCreationOptions>(
             // Hook cleanup into close/remove
             const originalClose = wrappedInstance.close.bind(wrappedInstance);
             wrappedInstance.close = async () => {
+                // Persist the tail since the last debounced snapshot
+                // before the timer is cleared and state is removed.
+                await flushPersistence(state);
                 await removeFlexSearchState(params.databaseName, params.collectionName);
                 return await originalClose();
             };

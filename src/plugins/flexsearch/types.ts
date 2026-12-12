@@ -1,5 +1,4 @@
 import type { Document as FlexSearchDocument } from 'flexsearch';
-import type { Subscription } from 'rxjs';
 import type { RxStorage, RxStorageDefaultCheckpoint, RxStorageInstance } from '../../types/index.d.ts';
 
 export type FlexSearchIndexValue = string | number | boolean | null;
@@ -122,6 +121,13 @@ export type FlexSearchWrapperConfig = {
      * applies, including for bare string queries.
      */
     defaultSearchLimit?: number;
+    /**
+     * Document fields registered as FlexSearch tags at index creation
+     * (Document `tag` descriptor). Searches can then filter with the
+     * `tag` search option, e.g. fts({ query, tag: { lastName: 'Red' } }).
+     * Tag fields need not be indexed fields themselves.
+     */
+    tagFields?: string[];
     debug?: boolean;
 };
 
@@ -173,7 +179,8 @@ export type FlexSearchRuntimeState = {
     collectionName: string;
     debug?: boolean;
     defaultSearchLimit?: number;
-    changeStreamSubscription?: Subscription;
+    databaseInstanceToken: string;
+    tagFields?: string[];
     /**
      * Resolves when index initialization (snapshot restore or rebuild,
      * including catch-up) has completed. Initialization runs through

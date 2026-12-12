@@ -152,7 +152,8 @@ export async function initializeIndexState<RxDocType, Internals, InstanceCreatio
             const scratchIndex = createFlexSearchIndex(
                 state.primaryPath,
                 state.fieldConfigs ?? state.indexedFields.map(field => ({ field, config: {} })),
-                state.defaultIndexOptions ?? {}
+                state.defaultIndexOptions ?? {},
+                state.tagFields ?? []
             );
             await importIndexBulkPayload(scratchIndex, wrapper.payload);
             state.index = scratchIndex;
@@ -201,6 +202,10 @@ export async function initializeIndexState<RxDocType, Internals, InstanceCreatio
     // Persisting at init is part of honoring the persistence config:
     // without meta storage (persistence omitted) the wrapper stays
     // purely in-memory and must not serialize or write a snapshot.
+    // Initialization itself runs as one unit on the write queue
+    // (state.ready, see index.ts), so this persist is serialized
+    // against timer persists and write catch-ups, which enqueue
+    // behind it — it must not bypass the queue with a parallel write.
     if (state.metaStorage && (!restoredFromSnapshot || caughtUpChanges)) {
         await persistIndexSnapshot(
             state,
@@ -312,36 +317,66 @@ async function writeMetaDocument(
         return;
     }
 
-    const previous = await readMetaDocument(state);
-    const nextDocument: FlexSearchMetaDocumentData = previous ? flatClone(previous) : {
-        id: state.metaDocumentId,
-        version: FLEXSEARCH_META_VERSION,
-        timestamp: now(),
-        schemaHash: state.schemaHash,
-        _attachments: {},
-        _deleted: false,
-        _meta: getDefaultRxDocumentMeta(),
-        _rev: getDefaultRevision()
-    };
+    // Read-modify-write with ONE conflict retry: if another writer
+    // updated the meta document between our read and write (storage
+    // reports a 409 write error), re-read the current revision,
+    // re-stamp, and rewrite the same patch once before giving up.
+    for (let attempt = 0; attempt < 2; attempt++) {
+        const previous = await readMetaDocument(state);
+        const nextDocument: FlexSearchMetaDocumentData = previous ? flatClone(previous) : {
+            id: state.metaDocumentId,
+            version: FLEXSEARCH_META_VERSION,
+            timestamp: now(),
+            schemaHash: state.schemaHash,
+            _attachments: {},
+            _deleted: false,
+            _meta: getDefaultRxDocumentMeta(),
+            _rev: getDefaultRevision()
+        };
 
-    Object.assign(nextDocument, patch);
-    nextDocument.id = state.metaDocumentId;
-    nextDocument.version = FLEXSEARCH_META_VERSION;
-    nextDocument.timestamp = now();
-    nextDocument.schemaHash = state.schemaHash;
-    nextDocument._deleted = false;
-    nextDocument._meta.lwt = now();
-    nextDocument._rev = createRevision(databaseInstanceToken, previous);
+        Object.assign(nextDocument, patch);
+        nextDocument.id = state.metaDocumentId;
+        nextDocument.version = FLEXSEARCH_META_VERSION;
+        nextDocument.timestamp = now();
+        nextDocument.schemaHash = state.schemaHash;
+        nextDocument._deleted = false;
+        nextDocument._meta.lwt = now();
+        nextDocument._rev = createRevision(databaseInstanceToken, previous);
 
-    const writeResult = await state.metaStorage.bulkWrite([
-        {
-            previous,
-            document: nextDocument
+        const writeResult = await state.metaStorage.bulkWrite([
+            {
+                previous,
+                document: nextDocument
+            }
+        ], 'flexsearch-meta-write');
+        if (writeResult.error.length === 0) {
+            return;
         }
-    ], 'flexsearch-meta-write');
-    if (writeResult.error.length > 0) {
-        throw writeResult.error[0];
+        const writeError = writeResult.error[0] as { status?: number };
+        if (writeError.status !== 409 || attempt === 1) {
+            throw writeResult.error[0];
+        }
     }
+}
+
+/**
+ * Flushes a pending snapshot synchronously through the write queue:
+ * clears the debounce timer and persists the current index before
+ * returning. Called from the storage instance's close() so the tail
+ * of writes since the last debounced persist is not lost. A no-op
+ * when persistence is not configured (no meta storage).
+ */
+export async function flushPersistence(state: FlexSearchRuntimeState): Promise<void> {
+    if (!state.metaStorage) {
+        return;
+    }
+    if (state.persistenceTimer) {
+        clearTimeout(state.persistenceTimer);
+        state.persistenceTimer = undefined;
+    }
+    await enqueueStateWork(state, async () => {
+        await persistIndexSnapshot(state, state.databaseInstanceToken, 'flush persist');
+    });
 }
 
 /**

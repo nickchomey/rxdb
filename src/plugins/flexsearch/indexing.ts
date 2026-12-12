@@ -1,15 +1,16 @@
 /**
  * FlexSearch index operations.
- * Handles index creation, document indexing, change stream processing, and catch-up.
+ * Handles index creation, document indexing from storage change pages,
+ * and checkpoint catch-up. Synchronization after writes happens by
+ * catching up from the last checkpoint over bulkWrite results (see
+ * index.ts), not via a change-stream subscription.
  */
 
 import { Document as FlexSearchDocument, type FieldOptions } from 'flexsearch';
 import { getChangedDocumentsSince } from '../../rx-storage-helper.ts';
 import { promiseWait } from '../utils/index.ts';
 import type {
-    EventBulk,
     RxDocumentData,
-    RxStorageChangeEvent,
     RxStorageDefaultCheckpoint,
     RxStorageInstance
 } from '../../types/index.d.ts';
@@ -27,7 +28,8 @@ const CATCHUP_BATCH_SIZE = 200;
 export function createFlexSearchIndex(
     primaryPath: string,
     fields: Array<{ field: string; config: FlexSearchFieldConfig }>,
-    defaultOptions: Partial<FlexSearchFieldConfig> = {}
+    defaultOptions: Partial<FlexSearchFieldConfig> = {},
+    tagFields: string[] = []
 ): FlexSearchRuntimeState['index'] {
     const descriptors: Array<FieldOptions<FlexSearchIndexedDocument, false, false>> = fields.map(row => ({
         field: row.field,
@@ -38,49 +40,10 @@ export function createFlexSearchIndex(
     return new FlexSearchDocument<FlexSearchIndexedDocument>({
         id: primaryPath,
         index: descriptors,
+        ...(tagFields.length > 0 ? { tag: tagFields } : {}),
         store: false
     });
 }
-
-/**
- * Applies a bulk of change events to the FlexSearch index.
- * Updates checkpoint after processing all events.
- */
-export function applyEventBulkToIndex<RxDocType>(
-    state: FlexSearchRuntimeState,
-    eventBulk: EventBulk<RxStorageChangeEvent<RxDocType>, RxStorageDefaultCheckpoint>
-): void {
-    eventBulk.events.forEach(event => {
-        const documentData = event.documentData;
-        const primaryValue = getPrimaryValue(documentData, state.primaryPath);
-        if (!primaryValue) {
-            return;
-        }
-
-        if (event.operation === 'DELETE' || documentData._deleted) {
-            state.index.remove(primaryValue);
-            return;
-        }
-
-        const indexedDocument = documentData as unknown as FlexSearchIndexedDocument;
-        if (event.operation === 'UPDATE') {
-            state.index.update(indexedDocument);
-        } else {
-            state.index.add(indexedDocument);
-        }
-    });
-
-    if (eventBulk.checkpoint) {
-        state.checkpoint = {
-            id: eventBulk.checkpoint.id,
-            lwt: eventBulk.checkpoint.lwt
-        };
-    }
-
-    state.changesSinceLastPersist =
-        (state.changesSinceLastPersist ?? 0) + eventBulk.events.length;
-}
-
 
 /**
  * Catches up the index from a checkpoint by applying all changes since that point.
@@ -120,10 +83,18 @@ export async function catchUpFromCheckpoint<RxDocType, Internals, InstanceCreati
 
         // Safety guard against broken storage implementations that return full batches
         // but never advance checkpoints, which would otherwise loop forever.
+        const checkpointUnchanged = Boolean(
+            checkpoint &&
+            previousCheckpoint &&
+            checkpoint.id === previousCheckpoint.id &&
+            checkpoint.lwt === previousCheckpoint.lwt
+        );
         if (
             changed.documents.length >= CATCHUP_BATCH_SIZE &&
-            !checkpoint &&
-            !previousCheckpoint
+            (
+                (!checkpoint && !previousCheckpoint) ||
+                checkpointUnchanged
+            )
         ) {
             break;
         }

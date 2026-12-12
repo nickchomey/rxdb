@@ -4,6 +4,7 @@
  */
 
 import { fillWithDefaultSettings, getPrimaryFieldOfPrimaryKey } from '../../rx-schema-helper.ts';
+import { newRxError } from '../../rx-error.ts';
 import { flatClone } from '../utils/index.ts';
 import type { RxDocumentData, RxJsonSchema } from '../../types/index.d.ts';
 import type { FlexSearchFieldConfig, FlexSearchMetaDocument } from './types.ts';
@@ -13,6 +14,64 @@ import { FLEXSEARCH_LIB_VERSION, FLEXSEARCH_META_VERSION } from './types.ts';
  * Extracts FlexSearch configuration from schema field definitions.
  * Returns null if no fields have `fts` config.
  */
+const FTS_TOKENIZE_VALUES = ['strict', 'forward', 'reverse', 'bidirectional', 'full', 'tolerant'];
+const FTS_ENCODER_VALUES = ['Exact', 'Default', 'Normalize', 'LatinBalance', 'LatinAdvanced', 'LatinExtra', 'LatinSoundex', 'CJK'];
+
+/**
+ * Validates one field's `fts` config value. A present-but-malformed
+ * config (boolean form, array, wrongly-typed or nested-object option
+ * values) throws FTS2 instead of being silently ignored — silently
+ * skipping it would leave the field unindexed with no signal.
+ * Unknown option keys are tolerated for forward compatibility.
+ */
+function validateFtsFieldConfig(fieldName: string, ftsConfig: unknown): FlexSearchFieldConfig {
+    const malformed = () => newRxError('FTS2', { fieldName, ftsValue: ftsConfig as any });
+    if (!ftsConfig || typeof ftsConfig !== 'object' || Array.isArray(ftsConfig)) {
+        throw malformed();
+    }
+    const config = ftsConfig as Record<string, unknown>;
+    if (config.tokenize !== undefined && !FTS_TOKENIZE_VALUES.includes(config.tokenize as string)) {
+        throw malformed();
+    }
+    if (config.encoder !== undefined && !FTS_ENCODER_VALUES.includes(config.encoder as string)) {
+        throw malformed();
+    }
+    if (config.resolution !== undefined && typeof config.resolution !== 'number') {
+        throw malformed();
+    }
+    if (config.minlength !== undefined && typeof config.minlength !== 'number') {
+        throw malformed();
+    }
+    if (config.cache !== undefined && typeof config.cache !== 'boolean' && typeof config.cache !== 'number') {
+        throw malformed();
+    }
+    if (config.async !== undefined && typeof config.async !== 'boolean') {
+        throw malformed();
+    }
+    if (config.score !== undefined && typeof config.score !== 'function') {
+        throw malformed();
+    }
+    if (config.context !== undefined) {
+        if (typeof config.context === 'boolean') {
+            // valid shorthand form
+        } else if (config.context && typeof config.context === 'object' && !Array.isArray(config.context)) {
+            const context = config.context as Record<string, unknown>;
+            if (context.resolution !== undefined && typeof context.resolution !== 'number') {
+                throw malformed();
+            }
+            if (context.depth !== undefined && typeof context.depth !== 'number') {
+                throw malformed();
+            }
+            if (context.bidirectional !== undefined && typeof context.bidirectional !== 'boolean') {
+                throw malformed();
+            }
+        } else {
+            throw malformed();
+        }
+    }
+    return ftsConfig as FlexSearchFieldConfig;
+}
+
 export function extractFlexSearchConfig<RxDocType>(schema: RxJsonSchema<RxDocType>): {
     fields: Array<{ field: string; config: FlexSearchFieldConfig }>;
     primaryPath: string;
@@ -21,18 +80,16 @@ export function extractFlexSearchConfig<RxDocType>(schema: RxJsonSchema<RxDocTyp
     const fields: Array<{ field: string; config: FlexSearchFieldConfig }> = [];
 
     Object.entries(schema.properties).forEach(([fieldName, fieldDefinition]) => {
-        // Inline extraction of fts config from field definition
         if (!fieldDefinition || typeof fieldDefinition !== 'object') {
             return;
         }
         const fieldRecord = fieldDefinition as Record<string, unknown>;
-        const ftsConfig = fieldRecord.fts;
-        if (!ftsConfig || typeof ftsConfig !== 'object') {
+        if (!('fts' in fieldRecord) || fieldRecord.fts === undefined) {
             return;
         }
         fields.push({
             field: fieldName,
-            config: ftsConfig as FlexSearchFieldConfig
+            config: validateFtsFieldConfig(fieldName, fieldRecord.fts)
         });
     });
 
@@ -158,7 +215,8 @@ function stripFunctionsForFingerprint(value: unknown): unknown {
  */
 export function computeSchemaHash<RxDocType>(
     schema: RxJsonSchema<RxDocType>,
-    defaultIndexOptions?: Partial<FlexSearchFieldConfig>
+    defaultIndexOptions?: Partial<FlexSearchFieldConfig>,
+    tagFields?: string[]
 ): string {
     return JSON.stringify({
         version: schema.version,
@@ -166,6 +224,7 @@ export function computeSchemaHash<RxDocType>(
         indexes: schema.indexes,
         properties: schema.properties,
         defaultIndexOptions: stripFunctionsForFingerprint(defaultIndexOptions ?? {}) ?? {},
+        tagFields: tagFields ?? [],
         metaVersion: FLEXSEARCH_META_VERSION,
         flexsearchVersion: FLEXSEARCH_LIB_VERSION
     });

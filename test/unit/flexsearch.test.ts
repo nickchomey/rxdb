@@ -91,6 +91,7 @@ async function createDatabase(
         };
         defaultIndexOptions?: Partial<FlexSearchSearchOptions>;
         defaultSearchLimit?: number;
+        tagFields?: string[];
         multiInstance?: boolean;
     } = {}
 ) {
@@ -100,6 +101,7 @@ async function createDatabase(
             storage: config.storage.getStorage(),
             persistence: input.persistence,
             defaultSearchLimit: input.defaultSearchLimit,
+            tagFields: input.tagFields,
             defaultIndexOptions: input.defaultIndexOptions as never
         }),
         multiInstance: input.multiInstance ?? false
@@ -1425,6 +1427,153 @@ describe('flexsearch.test.ts', () => {
 
         // Still no meta storage after writes: pure in-memory operation.
         assert.strictEqual(getFlexSearchState(db.name, 'humans')?.metaStorage, undefined);
+
+        await db.remove();
+    });
+
+    it('flushes the pending snapshot on close()', async () => {
+        const { db, collection } = await createDatabase({
+            persistence: {
+                // Debounce far in the future: without a close-flush the
+                // snapshot written at init (empty index) would remain.
+                minDebounce: 60000,
+                maxDebounce: 120000,
+                adaptive: false
+            }
+        });
+        const state = getFlexSearchState(db.name, 'humans');
+        assert.ok(state);
+        assert.ok(state.metaStorage);
+        await state.ready;
+
+        await collection.insert({
+            passportId: 'flush-1',
+            firstName: 'FlushTail',
+            lastName: 'Written',
+            age: 29
+        });
+        await AsyncTestUtil.waitUntil(async () => {
+            const docs = await collection.find({
+                selector: { $fts: 'FlushTail' as never }
+            }).exec();
+            return docs.length === 1;
+        });
+
+        // Count meta writes from here on: the close-flush must persist
+        // the tail document even though the debounce timer never fired.
+        const metaWrites: string[] = [];
+        const metaStorage = state.metaStorage as any;
+        const originalBulkWrite = metaStorage.bulkWrite.bind(metaStorage);
+        metaStorage.bulkWrite = async (rows: any[], context: string) => {
+            rows.forEach(row => {
+                if (typeof row.document?.serialized === 'string') {
+                    metaWrites.push(row.document.serialized);
+                }
+            });
+            return originalBulkWrite(rows, context);
+        };
+
+        await db.close();
+
+        assert.ok(metaWrites.length >= 1, 'expected close() to flush a snapshot');
+        assert.ok(
+            metaWrites.some(serialized => serialized.includes('flush-1')),
+            'flushed snapshot must contain the tail document id'
+        );
+    });
+
+    it('filters by tag when tagFields are configured', async () => {
+        const { db, collection } = await createDatabase({
+            tagFields: ['lastName']
+        });
+        await collection.bulkInsert([
+            { passportId: 'tag-1', firstName: 'Robin', lastName: 'Red', age: 31 },
+            { passportId: 'tag-2', firstName: 'Robin', lastName: 'Blue', age: 32 }
+        ]);
+        await AsyncTestUtil.waitUntil(async () => {
+            const docs = await (collection as FlexSearchCollection).fts('Robin').exec();
+            return docs.length === 2;
+        });
+
+        const tagged = await (collection as FlexSearchCollection)
+            .fts({ query: 'Robin', tag: { lastName: 'Red' } }).exec();
+        assert.strictEqual(tagged.length, 1);
+        assert.strictEqual(tagged[0].passportId, 'tag-1');
+
+        await db.remove();
+    });
+
+    it('throws for malformed fts config in the schema', async () => {
+        const malformedConfigs: unknown[] = [
+            true,
+            { tokenize: { forward: true } },
+            { resolution: 'high' }
+        ];
+        for (const malformed of malformedConfigs) {
+            const schema = getSchemaWithFts(['firstName']);
+            (schema.properties as Record<string, any>).firstName.fts = malformed;
+            let thrown: any;
+            try {
+                await createDatabase({ schema });
+            } catch (err) {
+                thrown = err;
+            }
+            assert.ok(thrown, `expected fts=${JSON.stringify(malformed)} to throw`);
+            assert.strictEqual(thrown.code, 'FTS2');
+        }
+    });
+
+    it('stops catch-up when a full page returns an unchanged checkpoint', async () => {
+        const baseStorage = config.storage.getStorage();
+        const stuckDocs = Array.from({ length: 200 }, (_, i) => ({
+            passportId: `stuck-${i}`,
+            firstName: 'Stuck',
+            lastName: 'Loop',
+            age: 1,
+            _deleted: false,
+            _meta: { lwt: 1 },
+            _rev: '1-1'
+        }));
+        const stuckCheckpoint = { id: 'stuck-199', lwt: 1 };
+        const stuckStorage = Object.assign({}, baseStorage, {
+            createStorageInstance: async (params: any) => {
+                const instance = await baseStorage.createStorageInstance(params);
+                if (params.collectionName === 'humans') {
+                    (instance as any).getChangedDocumentsSince = async () => ({
+                        documents: stuckDocs,
+                        checkpoint: stuckCheckpoint
+                    });
+                }
+                return instance;
+            }
+        });
+        const db = await createRxDatabase<Collections>({
+            name: randomToken(10),
+            storage: wrappedFlexSearchStorage({ storage: stuckStorage as never }),
+            multiInstance: false
+        });
+        const collections = await db.addCollections({
+            humans: {
+                schema: getSchemaWithFts(['firstName'])
+            }
+        });
+        const state = getFlexSearchState(db.name, 'humans');
+        assert.ok(state);
+        // Without the stall guard this ready promise never settles and
+        // the race (and ultimately the test timeout) fails the test.
+        let stallTimer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+            state.ready,
+            new Promise<never>((_, reject) => {
+                stallTimer = setTimeout(() => {
+                    reject(new Error('catch-up did not stop on an unchanged checkpoint'));
+                }, 5000);
+            })
+        ]).finally(() => {
+            if (stallTimer) {
+                clearTimeout(stallTimer);
+            }
+        });
 
         await db.remove();
     });

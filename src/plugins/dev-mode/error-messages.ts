@@ -1561,6 +1561,12 @@ export const ERROR_MESSAGES = {
         fix: 'Use one of these shapes as the $fts value, for example $fts: "searchterm" or $fts: { query: "searchterm", limit: 10 }.',
         docs: ''
     },
+    FTS2: {
+        message: 'Invalid fts config in a flexsearch plugin schema field',
+        cause: 'The fts property of a schema field must be an options object mapping FlexSearch field options to values of the expected type. Boolean, array, or wrongly-typed/nested-object option values are not accepted.',
+        fix: 'Use an options object such as fts: { tokenize: "forward", resolution: 9 }, or remove the fts property to leave the field unindexed.',
+        docs: ''
+    },
 
     /**
      * Should never be thrown, use this for
