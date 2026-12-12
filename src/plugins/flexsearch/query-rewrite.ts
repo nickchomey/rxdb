@@ -209,6 +209,11 @@ export function composePrimaryKeyInSelector(
  *
  * FlexSearch errors are not caught here: they propagate to the
  * query caller instead of being masked as an empty result.
+ *
+ * The returned ids are ranked: deduplicated in search-result order.
+ * That ranking exists only pre-storage — once the ids travel through
+ * a primary-key `$in` selector, storage order takes over and the
+ * `$in` order is not preserved in the returned documents.
  */
 export function searchFlexIds(
     state: FlexSearchRuntimeState,

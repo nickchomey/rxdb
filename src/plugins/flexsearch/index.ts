@@ -284,6 +284,16 @@ export const RxDBFlexSearchPlugin: RxPlugin = {
 export { getFlexSearchState } from './runtime.ts';
 
 /**
+ * Ranked candidate ids for a search, before storage: deduplicated in
+ * the order the FlexSearch Document search produced them. Exported for
+ * adapters that need ranking (for example to re-order results). Note
+ * that carrying these ids through a storage query as a primary-key
+ * `$in` does not preserve this order: storage returns documents in
+ * storage order, so ranked presentation must re-order by these ids.
+ */
+export { searchFlexIds } from './query-rewrite.ts';
+
+/**
  * Export all types.
  */
 export * from './types.ts';

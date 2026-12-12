@@ -19,6 +19,7 @@ import { getRxStorageMemory } from '../../plugins/storage-memory/index.mjs';
 import {
     getFlexSearchState,
     RxDBFlexSearchPlugin,
+    searchFlexIds,
     wrappedFlexSearchStorage,
     type FlexSearchMetaDocumentData,
     type FlexSearchSearchOptions
@@ -411,6 +412,51 @@ describe('flexsearch.test.ts', () => {
         );
 
         sub.unsubscribe();
+        await db.remove();
+    });
+
+    it('exports searchFlexIds returning ranked ids pre-storage', async () => {
+        const { db, collection } = await createDatabase({
+            schema: getSchemaWithFts(['firstName', 'lastName'])
+        });
+
+        await collection.bulkInsert([
+            { passportId: 'rank-1', firstName: 'Targetword', lastName: 'Other', age: 20 },
+            { passportId: 'rank-2', firstName: 'Other', lastName: 'Targetword', age: 21 },
+            { passportId: 'rank-3', firstName: 'Targetword', lastName: 'Targetword', age: 22 }
+        ]);
+
+        await AsyncTestUtil.waitUntil(async () => {
+            const docs = await (collection as FlexSearchCollection).fts('Targetword').exec();
+            return docs.length === 3;
+        });
+
+        const state = getFlexSearchState(db.name, 'humans');
+        assert.ok(state);
+        assert.strictEqual(typeof searchFlexIds, 'function');
+
+        // searchFlexIds returns the deduplicated ids in the order the
+        // FlexSearch Document search produced them (ranked, pre-storage).
+        const rawRows = state.index.search('Targetword' as any) as Array<{ result: unknown[] }>;
+        const expectedOrder: string[] = [];
+        for (const row of rawRows) {
+            for (const item of row.result) {
+                const id = String(item);
+                if (!expectedOrder.includes(id)) {
+                    expectedOrder.push(id);
+                }
+            }
+        }
+        const rankedIds = searchFlexIds(state, 'Targetword');
+        assert.deepStrictEqual(rankedIds, expectedOrder);
+        assert.deepStrictEqual([...rankedIds].sort(), ['rank-1', 'rank-2', 'rank-3']);
+
+        // The same candidate set through storage ($in) returns the same
+        // documents, but storage order is not the ranked order: callers
+        // that need ranking must re-order by searchFlexIds themselves.
+        const storedDocs = await (collection as FlexSearchCollection).fts('Targetword').exec();
+        assert.deepStrictEqual(getSortedIds(storedDocs), ['rank-1', 'rank-2', 'rank-3']);
+
         await db.remove();
     });
 
