@@ -191,7 +191,25 @@ export function searchFlexIds(
     state: FlexSearchRuntimeState,
     queryOrOptions: string | FlexSearchSearchOptions = ''
 ): string[] {
-    const searchResult = state.index.search(queryOrOptions as any);
+    // Apply the wrapper-configured default limit only when the caller
+    // supplied none. Without a configured default the query is passed
+    // through unchanged, so FlexSearch's own default (100) applies to
+    // bare string queries exactly as before.
+    let effectiveQueryOrOptions: string | FlexSearchSearchOptions = queryOrOptions;
+    if (state.defaultSearchLimit !== undefined) {
+        if (typeof queryOrOptions === 'string') {
+            effectiveQueryOrOptions = {
+                query: queryOrOptions,
+                limit: state.defaultSearchLimit
+            };
+        } else if (queryOrOptions.limit === undefined) {
+            effectiveQueryOrOptions = {
+                ...queryOrOptions,
+                limit: state.defaultSearchLimit
+            };
+        }
+    }
+    const searchResult = state.index.search(effectiveQueryOrOptions as any);
 
     if (!Array.isArray(searchResult) || searchResult.length === 0) {
         return [];

@@ -66,7 +66,7 @@ type FlexSearchCollectionPrototype = {
 export function wrappedFlexSearchStorage<Internals, InstanceCreationOptions>(
     config: FlexSearchWrapperConfig
 ): RxStorage<Internals, InstanceCreationOptions> {
-    const { storage, persistence, defaultIndexOptions, debug } = config;
+    const { storage, persistence, defaultIndexOptions, defaultSearchLimit, debug } = config;
     const wrappedStorageName = storage.name.startsWith('validate-')
         ? storage.name.replace('validate-', 'validate-flexsearch-')
         : `flexsearch-${storage.name}`;
@@ -127,6 +127,7 @@ export function wrappedFlexSearchStorage<Internals, InstanceCreationOptions>(
                 databaseName: params.databaseName,
                 collectionName: params.collectionName,
                 debug,
+                defaultSearchLimit,
                 metaStorage,
                 // Replaced synchronously below, before the state is
                 // observable to any awaiter outside this tick.

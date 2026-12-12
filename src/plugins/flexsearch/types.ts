@@ -115,6 +115,13 @@ export type FlexSearchWrapperConfig = {
     storage: RxStorage<unknown, unknown>;
     persistence?: FlexSearchPersistenceConfig;
     defaultIndexOptions?: Partial<FlexSearchFieldConfig>;
+    /**
+     * Search limit applied when a caller supplies no limit of its own
+     * (bare string queries and options objects without a limit).
+     * When unset, FlexSearch's own default of 100 results per field
+     * applies, including for bare string queries.
+     */
+    defaultSearchLimit?: number;
     debug?: boolean;
 };
 
@@ -151,6 +158,7 @@ export type FlexSearchRuntimeState = {
     databaseName: string;
     collectionName: string;
     debug?: boolean;
+    defaultSearchLimit?: number;
     changeStreamSubscription?: Subscription;
     /**
      * Resolves when index initialization (snapshot restore or rebuild,

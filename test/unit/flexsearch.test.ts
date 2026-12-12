@@ -87,6 +87,7 @@ async function createDatabase(
             adaptive?: boolean;
         };
         defaultIndexOptions?: Partial<FlexSearchSearchOptions>;
+        defaultSearchLimit?: number;
         multiInstance?: boolean;
     } = {}
 ) {
@@ -95,6 +96,7 @@ async function createDatabase(
         storage: wrappedFlexSearchStorage({
             storage: config.storage.getStorage(),
             persistence: input.persistence,
+            defaultSearchLimit: input.defaultSearchLimit,
             defaultIndexOptions: input.defaultIndexOptions as never
         }),
         multiInstance: input.multiInstance ?? false
@@ -1234,6 +1236,33 @@ describe('flexsearch.test.ts', () => {
         }
         assert.ok(thrown, 'expected search failure to throw');
         assert.strictEqual(thrown.message, 'simulated search failure');
+
+        await db.remove();
+    });
+
+    it('returns all matches above the FlexSearch default when defaultSearchLimit is configured', async () => {
+        const { db, collection } = await createDatabase({
+            defaultSearchLimit: 500
+        });
+        await collection.bulkInsert(
+            Array.from({ length: 150 }, (_, i) => ({
+                passportId: `bulk-${i}`,
+                firstName: 'BulkMatch',
+                lastName: 'Count',
+                age: 20 + (i % 40)
+            }))
+        );
+
+        await AsyncTestUtil.waitUntil(async () => {
+            const docs = await collection.find({
+                selector: { $fts: 'BulkMatch' as never }
+            }).exec();
+            return docs.length >= 100;
+        });
+        const docs = await collection.find({
+            selector: { $fts: 'BulkMatch' as never }
+        }).exec();
+        assert.strictEqual(docs.length, 150);
 
         await db.remove();
     });
