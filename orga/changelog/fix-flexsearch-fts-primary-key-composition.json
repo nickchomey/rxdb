@@ -1,0 +1,6 @@
+{
+    "$schema": "./schema.json",
+    "text": "FIX FlexSearch plugin `collection.fts()` overwriting a caller-supplied primary-key constraint: the constraint now composes with the FTS candidate `$in` via `$and`, exactly like the `$fts` selector path, so both constraints intersect instead of the caller's being replaced. Added testcases for `$in`, scalar, contradictory and mixed-filter constraints",
+    "links": [],
+    "priority": 5
+}

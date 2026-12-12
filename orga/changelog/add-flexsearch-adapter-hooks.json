@@ -1,0 +1,6 @@
+{
+    "$schema": "./schema.json",
+    "text": "ADD FlexSearch plugin adapter hooks: a `docToIndexedDocument` transform (with a per-catch-up `createTransformContext`) applied at checkpoint catch-up and at fan-out reindexing, an `enqueueReindex` channel on the write queue plus an `onWrite` fan-out callback, per-collection field configuration in the wrapper `collections` config (schema `fts` keyword extraction kept as a deprecated fallback), the exported `searchFlexIds` ranked-id helper, and the `awaitFlexSearchIdle` idle barrier over the retained `ready` promise and the write queue. Added testcases for the transform, context, reindex and wrapper-config paths",
+    "links": [],
+    "priority": 7
+}

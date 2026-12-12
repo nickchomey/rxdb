@@ -142,7 +142,10 @@ export async function catchUpFromCheckpoint<RxDocType, Internals, InstanceCreati
     startCheckpoint?: RxStorageDefaultCheckpoint
 ): Promise<boolean> {
     let checkpoint = startCheckpoint;
+    // Retained only for the onWrite fan-out payload; without onWrite a
+    // large initial build must not accumulate every applied document.
     const applied: Array<Record<string, unknown>> = [];
+    let hasChanges = false;
 
     while (true) {
         const changed = await getChangedDocumentsSince(
@@ -156,8 +159,11 @@ export async function catchUpFromCheckpoint<RxDocType, Internals, InstanceCreati
                 // indexing stays synchronous per batch, so a query
                 // issued during init observes the same completion
                 // timing it always did.
+                hasChanges = true;
                 changed.documents.forEach(documentData => {
-                    applied.push(documentData as unknown as Record<string, unknown>);
+                    if (state.onWrite) {
+                        applied.push(documentData as unknown as Record<string, unknown>);
+                    }
                     const primaryValue = getPrimaryValue(documentData, state.primaryPath);
                     if (!primaryValue) {
                         return;
@@ -173,10 +179,13 @@ export async function catchUpFromCheckpoint<RxDocType, Internals, InstanceCreati
                 // are read: a context built when the catch-up started can
                 // predate the writes this catch-up then applies, indexing
                 // them without the data those writes themselves introduced.
+                hasChanges = true;
                 const context = await transformContextFor(state);
                 for (const documentData of changed.documents) {
                     const raw = documentData as unknown as Record<string, unknown>;
-                    applied.push(raw);
+                    if (state.onWrite) {
+                        applied.push(raw);
+                    }
                     await applyDocument(state, raw, context);
                 }
             }
@@ -217,7 +226,6 @@ export async function catchUpFromCheckpoint<RxDocType, Internals, InstanceCreati
         };
     }
 
-    const hasChanges = applied.length > 0;
     if (hasChanges && state.onWrite) {
         await state.onWrite({
             databaseName: state.databaseName,

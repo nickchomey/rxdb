@@ -28,9 +28,11 @@
  *   live subscription (query.$), because its id is not in the frozen
  *   candidate set the subscription re-checks on each change event.
  * - Callers that need live text results must create a new query after
- *   writes (or re-run exec()); a future fix that re-searches on each
- *   emission would supersede this limitation and the regression test
- *   pinning it in test/unit/flexsearch.test.ts.
+ *   writes: only a new find()/fts() call re-runs the rewrite, while
+ *   exec() on the same RxQuery reuses the frozen candidate set. A
+ *   future fix that re-searches on each emission would supersede this
+ *   limitation and the regression test pinning it in
+ *   test/unit/flexsearch.test.ts.
  *
  * Modules:
  * - schema.ts: FTS config extraction/validation, schema keyword
@@ -49,7 +51,7 @@ import type {
     RxStorageInstanceCreationParams
 } from '../../types/index.d.ts';
 import type { RxPluginPrePrepareQueryArgs } from '../../types/rx-plugin.d.ts';
-import type { FlexSearchRuntimeState, FlexSearchSearchOptions, FlexSearchWrapperConfig } from './types.ts';
+import type { FlexSearchReindexOptions, FlexSearchRuntimeState, FlexSearchSearchOptions, FlexSearchTransformContext, FlexSearchWrapperConfig } from './types.ts';
 
 // Module imports
 import { getPrimaryFieldOfPrimaryKey } from '../../rx-schema-helper.ts';
@@ -108,14 +110,19 @@ export function wrappedFlexSearchStorage<Internals, InstanceCreationOptions>(
             let resolvedTagFields = tagFields ?? [];
             let resolvedDocToIndexedDocument = docToIndexedDocument;
             let resolvedCreateTransformContext = createTransformContext;
-            if (collectionConfig && collectionConfig.fields.length > 0) {
-                ftsConfig = {
-                    primaryPath: getPrimaryFieldOfPrimaryKey(params.schema.primaryKey),
-                    fields: collectionConfig.fields.map(row => ({
-                        field: row.field,
-                        config: validateFtsFieldConfig(row.field, row.config ?? {})
-                    }))
-                };
+            if (collectionConfig) {
+                // A named collection is authoritative, including an
+                // explicit empty fields list (opt out of indexing, no
+                // schema fallback, other settings simply unused).
+                ftsConfig = collectionConfig.fields.length > 0
+                    ? {
+                        primaryPath: getPrimaryFieldOfPrimaryKey(params.schema.primaryKey),
+                        fields: collectionConfig.fields.map(row => ({
+                            field: row.field,
+                            config: validateFtsFieldConfig(row.field, row.config ?? {})
+                        }))
+                    }
+                    : null;
                 resolvedTagFields = collectionConfig.tagFields ?? resolvedTagFields;
                 resolvedDocToIndexedDocument = collectionConfig.docToIndexedDocument ?? resolvedDocToIndexedDocument;
                 resolvedCreateTransformContext = collectionConfig.createTransformContext ?? resolvedCreateTransformContext;
@@ -312,19 +319,10 @@ export const RxDBFlexSearchPlugin: RxPlugin = {
  */
 export { getFlexSearchState, awaitFlexSearchIdle } from './runtime.ts';
 
-export type FlexSearchReindexOptions = {
-    /**
-     * A transform-context value the caller already built for a batch
-     * (for example inside an onWrite fan-out), passed through to the
-     * transform instead of building a fresh context per document.
-     */
-    contextValue?: unknown;
-};
-
 function preparedReindexContext(
     state: FlexSearchRuntimeState,
     options?: FlexSearchReindexOptions
-): { databaseName: string; collectionName: string; context: unknown } | undefined {
+): FlexSearchTransformContext | undefined {
     return options?.contextValue !== undefined
         ? {
             databaseName: state.databaseName,
@@ -340,7 +338,10 @@ function preparedReindexContext(
  * serialised against catch-ups and persisted snapshots. Awaiting the
  * returned promise (or awaitFlexSearchIdle) covers the reindex. A
  * deleted document or a null transform result removes it from the
- * index. No-op when the collection has no FTS state.
+ * index. No-op when the collection has no FTS state. Error contract:
+ * this queued variant resolves (never rejects) when the reindex
+ * throws — the queue logs the failure and sets state.failed — while
+ * reindexDocumentInline propagates the error to its caller.
  *
  * Do not await this from inside the same collection's queued unit
  * (for example its onWrite fan-out): that deadlocks against the unit
@@ -366,6 +367,7 @@ export async function enqueueReindex(
  * already running inside that collection's queued catch-up unit (the
  * onWrite fan-out for same-collection referrers), where queueing and
  * awaiting enqueueReindex would deadlock. No-op without FTS state.
+ * Unlike the queued enqueueReindex, errors propagate to the caller.
  */
 export async function reindexDocumentInline(
     databaseName: string,
@@ -388,7 +390,7 @@ export async function reindexDocumentInline(
  * `$in` does not preserve this order: storage returns documents in
  * storage order, so ranked presentation must re-order by these ids.
  */
-export { searchFlexIds } from './query-rewrite.ts';
+export { searchFlexIds };
 
 /**
  * Export all types.

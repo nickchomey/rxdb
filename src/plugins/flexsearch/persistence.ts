@@ -273,10 +273,15 @@ export function enqueueStateWork(
 ): Promise<void> {
     const current = state.writeQueue ?? Promise.resolve();
     const next = current.then(work).catch(error => {
-        // Mark the state failed (an adapter gate can fall back instead
-        // of serving a stale index) but keep the queue serving: the
-        // checkpoint only advances on success, so the next catch-up
-        // re-applies every change since it.
+        // Mark the state failed (sticky: never cleared by later success,
+        // so an adapter gate can fall back instead of serving a stale
+        // index) but keep the queue serving. Scope of recovery: a unit
+        // that fails while indexing leaves the checkpoint unadvanced,
+        // so the next catch-up re-applies every change since it. A unit
+        // that fails inside the onWrite fan-out is NOT re-applied that
+        // way: catch-up advances the checkpoint before the fan-out
+        // runs, so those referrer reindexes are simply lost until a
+        // later write re-triggers them.
         state.failed = true;
         console.error('[FlexSearch] queued work failed', error);
     });

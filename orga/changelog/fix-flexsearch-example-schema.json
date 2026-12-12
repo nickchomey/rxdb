@@ -1,0 +1,6 @@
+{
+    "$schema": "./schema.json",
+    "text": "FIX the FlexSearch example app: repair its garbled collection schema literal (duplicated keys and a nested schema object), remove a duplicate insert in the add-document flow, and replace stale change-stream wording with the actual checkpoint catch-up mechanism",
+    "links": [],
+    "priority": 2
+}

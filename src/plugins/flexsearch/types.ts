@@ -169,10 +169,13 @@ export type FlexSearchWriteEvent = {
 
 /**
  * Per-collection FTS configuration held in the wrapper config, so no
- * `fts` keyword has to enter an authored schema. When a collection is
- * named here its fields are indexed even without schema `fts` config;
- * collections not named fall back to schema keyword extraction
- * (deprecated, kept for compatibility).
+ * `fts` keyword has to enter an authored schema. A collection named
+ * here is authoritative and overrides schema `fts` config entirely:
+ * its `fields` are indexed even without schema `fts` config, schema
+ * `fts` fields on the same collection are ignored, and an empty
+ * `fields` array explicitly opts the collection out of indexing (no
+ * fallback). Only collections not named fall back to schema keyword
+ * extraction (deprecated, kept for compatibility).
  */
 export type FlexSearchCollectionConfig = {
     fields: Array<{ field: string; config?: FlexSearchFieldConfig }>;
@@ -180,6 +183,20 @@ export type FlexSearchCollectionConfig = {
     tagFields?: string[];
     docToIndexedDocument?: FlexSearchDocToIndexedDocument;
     createTransformContext?: FlexSearchCreateTransformContext;
+};
+
+/**
+ * Options for enqueueReindex / reindexDocumentInline.
+ */
+export type FlexSearchReindexOptions = {
+    /**
+     * A transform-context value the caller already built for a batch
+     * (for example inside an onWrite fan-out), passed through to the
+     * transform instead of building a fresh context per document. With
+     * a prepared context the degraded check does not run, so
+     * state.contextDegraded is left unchanged.
+     */
+    contextValue?: unknown;
 };
 
 export type FlexSearchWrapperConfig = {
@@ -314,7 +331,13 @@ export type FlexSearchRuntimeState = {
     onWrite?: (event: FlexSearchWriteEvent) => void | Promise<void>;
     /** Set when the latest catch-up ran with a degraded transform context. */
     contextDegraded?: boolean;
-    /** Set when a queued unit failed; the queue itself keeps serving. */
+    /**
+     * Set when a queued unit failed; the queue itself keeps serving.
+     * Sticky: once true it is never cleared by later successful units,
+     * so an adapter gate can keep falling back instead of trusting an
+     * index that missed work. See enqueueStateWork for the recovery
+     * scope (indexing failures re-apply; onWrite fan-out failures do not).
+     */
     failed?: boolean;
 };
 

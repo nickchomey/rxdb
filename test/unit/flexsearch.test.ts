@@ -416,8 +416,11 @@ describe('flexsearch.test.ts', () => {
         }).exec();
         assert.deepStrictEqual(getSortedIds(freshDocs), ['live-1', 'live-2']);
 
-        // Give the live subscription a window to (not) react: it must
-        // keep emitting only the creation-time candidate set.
+        // The write queue has settled (index caught up, proven above by
+        // the fresh query). Give the live subscription a bounded window
+        // to (not) react after that barrier: it must keep emitting only
+        // the creation-time candidate set.
+        await awaitFlexSearchIdle(db.name, 'humans');
         await AsyncTestUtil.wait(300);
         assert.deepStrictEqual(emittedIds[emittedIds.length - 1], ['live-1']);
         assert.ok(
@@ -1908,6 +1911,10 @@ describe('flexsearch.test.ts', () => {
         const docs = await (collection as FlexSearchCollection).fts('Reindexedzz').exec();
         assert.deepStrictEqual(getSortedIds(docs), ['reidx-1']);
 
+        // The stale term is gone: reindexing replaced the indexed document.
+        const stale = await (collection as FlexSearchCollection).fts('Original').exec();
+        assert.strictEqual(stale.length, 0);
+
         await db.remove();
     });
 
@@ -2021,5 +2028,170 @@ describe('flexsearch.test.ts', () => {
         }
         assert.ok(thrown, 'expected malformed wrapper field config to throw');
         assert.strictEqual(thrown.code, 'FTS2');
+    });
+
+    it('prepared reindex context passes through and degraded context marks state', async () => {
+        let degraded = false;
+        const docToIndexedDocument = (
+            documentData: Record<string, unknown>,
+            context: FlexSearchTransformContext
+        ) => {
+            const ctx = context.context as { label?: string; degraded?: boolean } | undefined;
+            return {
+                passportId: String(documentData.passportId),
+                text: `${String(documentData.firstName)} ${ctx?.label ?? 'nolabelzz'}`
+            };
+        };
+        const { db, collection } = await createDatabase({
+            schema: schemas.human,
+            collections: {
+                humans: {
+                    fields: [{ field: 'text', config: { tokenize: 'forward', resolution: 9 } }],
+                    docToIndexedDocument,
+                    createTransformContext: async () => degraded ? { degraded: true } : { label: 'goodctxzz' }
+                }
+            }
+        });
+        const state = getFlexSearchState(db.name, 'humans');
+        assert.ok(state);
+
+        await collection.insert({
+            passportId: 'deg-1',
+            firstName: 'Good',
+            lastName: 'Context',
+            age: 20
+        });
+        await awaitFlexSearchIdle(db.name, 'humans');
+        assert.strictEqual(state.contextDegraded, false);
+        const goodDocs = await (collection as FlexSearchCollection).fts('goodctxzz').exec();
+        assert.deepStrictEqual(getSortedIds(goodDocs), ['deg-1']);
+
+        degraded = true;
+        await collection.insert({
+            passportId: 'deg-2',
+            firstName: 'Bad',
+            lastName: 'Context',
+            age: 21
+        });
+        await awaitFlexSearchIdle(db.name, 'humans');
+        assert.strictEqual(state.contextDegraded, true);
+
+        // A prepared context value is passed through to the transform
+        // instead of building a fresh context, and leaves the degraded
+        // flag untouched.
+        await enqueueReindex(db.name, 'humans', {
+            passportId: 'deg-1',
+            firstName: 'Good',
+            lastName: 'Context',
+            age: 20,
+            _deleted: false
+        }, { contextValue: { label: 'preparedzz' } });
+        const preparedDocs = await (collection as FlexSearchCollection).fts('preparedzz').exec();
+        assert.deepStrictEqual(getSortedIds(preparedDocs), ['deg-1']);
+        assert.strictEqual(state.contextDegraded, true);
+
+        await db.remove();
+    });
+
+    it('queued reindex failure resolves and marks state failed (sticky); inline propagates', async () => {
+        const docToIndexedDocument = (documentData: Record<string, unknown>) => {
+            if (documentData.firstName === 'Boomzz') {
+                throw new Error('simulated transform failure');
+            }
+            return {
+                passportId: String(documentData.passportId),
+                text: String(documentData.firstName)
+            };
+        };
+        const { db, collection } = await createDatabase({
+            schema: schemas.human,
+            collections: {
+                humans: {
+                    fields: [{ field: 'text', config: { tokenize: 'forward', resolution: 9 } }],
+                    docToIndexedDocument
+                }
+            }
+        });
+        const state = getFlexSearchState(db.name, 'humans');
+        assert.ok(state);
+
+        await collection.insert({
+            passportId: 'fail-1',
+            firstName: 'Calm',
+            lastName: 'Doc',
+            age: 20
+        });
+        await AsyncTestUtil.waitUntil(async () => {
+            const docs = await (collection as FlexSearchCollection).fts('Calm').exec();
+            return docs.length === 1;
+        });
+        assert.ok(!state.failed);
+
+        // Inline reindex propagates the transform error to the caller.
+        let inlineThrown: any;
+        try {
+            await reindexDocumentInline(db.name, 'humans', {
+                passportId: 'fail-boom',
+                firstName: 'Boomzz',
+                lastName: 'Doc',
+                age: 20,
+                _deleted: false
+            });
+        } catch (err) {
+            inlineThrown = err;
+        }
+        assert.ok(inlineThrown, 'expected inline reindex to propagate the transform error');
+        assert.strictEqual(inlineThrown.message, 'simulated transform failure');
+
+        // Queued reindex resolves instead of rejecting; the failure is
+        // logged by the queue and marks the state failed.
+        const originalError = console.error;
+        const loggedErrors: unknown[] = [];
+        console.error = (...args: unknown[]) => {
+            loggedErrors.push(args);
+        };
+        try {
+            await enqueueReindex(db.name, 'humans', {
+                passportId: 'fail-boom',
+                firstName: 'Boomzz',
+                lastName: 'Doc',
+                age: 20,
+                _deleted: false
+            });
+        } finally {
+            console.error = originalError;
+        }
+        assert.strictEqual(state.failed, true);
+        assert.ok(loggedErrors.length >= 1, 'expected the queued failure to be logged');
+
+        await db.remove();
+    });
+
+    it('empty wrapper fields opts a named collection out of indexing', async () => {
+        const { db, collection } = await createDatabase({
+            // Schema carries fts keyword config, but the wrapper names
+            // the collection with empty fields: authoritative opt-out,
+            // no schema fallback and no FTS state.
+            schema: getSchemaWithFts(['firstName']),
+            collections: {
+                humans: {
+                    fields: []
+                }
+            }
+        });
+        assert.strictEqual(getFlexSearchState(db.name, 'humans'), undefined);
+
+        await collection.insert({
+            passportId: 'opt-1',
+            firstName: 'Alice',
+            lastName: 'Optout',
+            age: 20
+        });
+        const docs = await collection.find({
+            selector: { $fts: 'Ali' as never }
+        }).exec();
+        assert.strictEqual(docs.length, 0);
+
+        await db.remove();
     });
 });
