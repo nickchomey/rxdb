@@ -25,6 +25,13 @@ async function run() {
 
     const pluginsSrcFolderPath = path.join(__dirname, '../src/plugins');
 
+    // Preserve the authored FlexSearch plugin LICENSE across the
+    // recreate below; it does not come from generation.
+    const flexsearchLicensePath = path.join(pluginsFolderPath, 'flexsearch', 'LICENSE');
+    const flexsearchLicense = fs.existsSync(flexsearchLicensePath)
+        ? await fs.promises.readFile(flexsearchLicensePath, 'utf-8')
+        : null;
+
     // recreate plugins folder
     await rimrafSync(pluginsFolderPath, {});
     await fs.promises.mkdir(pluginsFolderPath);
@@ -33,7 +40,7 @@ async function run() {
     const usedPluginNames = new Set();
     const plugins = packageJson.exports;
     Object.keys(plugins)
-        .filter(pluginPath => pluginPath !== '.' && pluginPath !== './package.json')
+        .filter(pluginPath => pluginPath !== '.' && pluginPath !== './package.json' && pluginPath !== './plugin-helpers')
         .forEach((pluginPath) => {
             console.log(pluginPath);
             const pluginName = pluginPath.split('/').pop();
@@ -120,6 +127,14 @@ async function run() {
         });
 
 
+
+    if (flexsearchLicense !== null) {
+        await fs.promises.writeFile(
+            path.join(pluginsFolderPath, 'flexsearch', 'LICENSE'),
+            flexsearchLicense,
+            'utf-8'
+        );
+    }
 
     // ensure we did not forget any plugin
     const pluginsSrc = await fs.promises.readdir(pluginsSrcFolderPath);

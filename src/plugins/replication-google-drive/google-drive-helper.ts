@@ -347,17 +347,28 @@ export async function fillFileIfEtagMatches<T = any>(
         throw await newRxFetchError(res);
     }
 
-    return readJsonFileContent<T>(
+    let result = await readJsonFileContent<T>(
         googleDriveOptions,
         fileId
-    ).then(r => {
-        return {
-            content: r.content,
-            etag: r.etag,
-            status: res.status,
-            serverTime: r.serverTime
-        };
-    });
+    );
+    // Fork hardening (ticket 21): a successful write always assigns a
+    // new etag, so a follow-up read that still reports the If-Match
+    // etag just used is serving a stale snapshot - the v2 metadata
+    // read behind the hidden-header fallback can lag the write it
+    // follows. Returning that stale etag makes the next lock-guarded
+    // write fail its precondition even though nobody else wrote the
+    // file, so re-read a bounded number of times until the post-write
+    // etag surfaces.
+    for (let attempt = 0; res.status === 200 && result.etag === etag && attempt < 4; attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 100 * (attempt + 1)));
+        result = await readJsonFileContent<T>(googleDriveOptions, fileId);
+    }
+    return {
+        content: result.content,
+        etag: result.etag,
+        status: res.status,
+        serverTime: result.serverTime
+    };
 }
 
 export async function deleteIfEtagMatches(

@@ -11,6 +11,10 @@ import { processWalFile } from './upstream.ts';
 
 export type DriveTransaction = {
     etag: string;
+    // Carried so the commit can prove the file still holds this
+    // transaction's marker before retrying a refused clear with a
+    // freshly read etag (see commitTransaction).
+    createdAtClientTime?: number;
 };
 export type TransactionFileContent = {
     createdAtClientTime: number;
@@ -64,7 +68,8 @@ export async function startTransactionTryOnce(
     }
 
     return {
-        etag: writeResult.etag
+        etag: writeResult.etag,
+        createdAtClientTime: newTxContent.createdAtClientTime
     };
 }
 
@@ -207,12 +212,31 @@ export async function commitTransaction(
     }
 
     const transaction: DriveTransaction = transactionInput as any;
-    const writeResult = await fillFileIfEtagMatches<TransactionFileContent>(
+    let writeResult = await fillFileIfEtagMatches<TransactionFileContent>(
         oneDriveState,
         init.transactionFile.fileId,
         transaction.etag,
         undefined
     );
+    // Fork hardening parity with the Google Drive commit retry: a
+    // refused clear is not proof the lock was stolen. While the file
+    // still holds this transaction's own marker, nobody else owns the
+    // lock, so re-read the etag and retry the clear.
+    for (let attempt = 0; writeResult.status !== 200 && writeResult.status !== 201 && attempt < 3; attempt++) {
+        const current = await readJsonFileContent<TransactionFileContent>(
+            oneDriveState,
+            init.transactionFile.fileId
+        );
+        if (!current.content || current.content.createdAtClientTime !== transaction.createdAtClientTime) {
+            break;
+        }
+        writeResult = await fillFileIfEtagMatches<TransactionFileContent>(
+            oneDriveState,
+            init.transactionFile.fileId,
+            current.etag,
+            undefined
+        );
+    }
     if (writeResult.status !== 200 && writeResult.status !== 201) {
         throw newRxError('ODR11', {
             args: {
