@@ -22,6 +22,8 @@ import {
     TRANSACTION_BLOCKED_FLAG,
     getDocumentFiles,
     insertDocumentFiles,
+    deleteFile,
+    runInTransaction,
     docIdFromFileName,
     isTransactionTimedOut,
     fetchDocumentContents,
@@ -354,6 +356,16 @@ describe('replication-google-drive.test.ts', function () {
             let txn = await startTransactionTryOnce(options, options.initData);
             await commitTransaction(options, options.initData, txn);
             txn = await startTransactionTryOnce(options, options.initData);
+            await commitTransaction(options, options.initData, txn);
+        });
+        it('runInTransaction() must release the lock when the inner function throws', async () => {
+            await assertThrows(
+                () => runInTransaction(options, options.initData, PRIMARY_PATH, () => Promise.reject(new Error('inner error'))),
+                Error,
+                'inner error'
+            );
+            const txn = await startTransactionTryOnce(options, options.initData);
+            assert.notDeepStrictEqual(txn, TRANSACTION_BLOCKED_FLAG);
             await commitTransaction(options, options.initData, txn);
         });
         it('should not start transaction if already running', async () => {
@@ -707,6 +719,58 @@ describe('replication-google-drive.test.ts', function () {
                 assert.strictEqual(changesAfterUpdate.documents.length, 1, 'one more change after update');
             });
         });
+        it('fetchChanges() should iterate over more documents with the same modifiedTime than fit into one page', async () => {
+            const insertAmount = 10;
+            const docs = new Array(insertAmount).fill(0).map((_, i) => schemaObjects.humanData('doc-' + i));
+            await insertDocumentFiles(
+                options,
+                options.initData,
+                PRIMARY_PATH,
+                docs
+            );
+            const docFiles = await getDocumentFiles(
+                options,
+                options.initData,
+                docs.map(d => d.passportId)
+            );
+            const sameModifiedTime = new Date().toISOString();
+            for (const file of docFiles.files) {
+                const res = await fetch(options.apiEndpoint + '/drive/v3/files/' + file.id, {
+                    method: 'PATCH',
+                    headers: {
+                        Authorization: 'Bearer ' + options.authToken,
+                        'Content-Type': 'application/json'
+                    },
+                    body: JSON.stringify({ modifiedTime: sameModifiedTime })
+                });
+                assert.ok(res.ok);
+            }
+
+            let lastCheckpoint: GoogleDriveCheckpointType | undefined;
+            let pulled: HumanDocumentType[] = [];
+            let c = 0;
+            while (true) {
+                c++;
+                if (c > insertAmount * 2) {
+                    throw new Error('circuit breaker');
+                }
+                const changesResult = await fetchChanges<HumanDocumentType>(
+                    options,
+                    options.initData,
+                    lastCheckpoint,
+                    1
+                );
+                if (changesResult.documents.length === 0) {
+                    break;
+                }
+                pulled = pulled.concat(changesResult.documents);
+                lastCheckpoint = changesResult.checkpoint;
+            }
+            assert.deepStrictEqual(
+                pulled.map(d => d.passportId).sort(),
+                docs.map(d => d.passportId).sort()
+            );
+        });
 
     });
     describe('upstream', () => {
@@ -1019,6 +1083,41 @@ describe('replication-google-drive.test.ts', function () {
             c2.database.close();
         });
 
+        it('should push an update of a document whose file was deleted on the drive', async () => {
+            const c1 = await humansCollection.create(1);
+            const c2 = await humansCollection.create(0);
+            await syncOnce(c1, options);
+            await syncOnce(c1, options);
+
+            const init = await initDriveStructure(options);
+            const files = await listFilesInFolder(options, init.docsFolderId);
+            assert.strictEqual(files.length, 1);
+            await deleteFile(options, ensureNotFalsy(files[0].id));
+
+            const doc = await c1.findOne().exec(true);
+            await doc.incrementalPatch({ firstName: 'changed' });
+            const replicationState = await replicateGoogleDrive({
+                replicationIdentifier: 'foobar',
+                collection: c1,
+                googleDrive: options,
+                live: false,
+                pull: {},
+                push: {}
+            });
+            const errors: any[] = [];
+            replicationState.error$.subscribe(err => errors.push(err));
+            await Promise.race([replicationState.awaitInitialReplication(), wait(3000)]);
+            await replicationState.cancel();
+            assert.deepStrictEqual(errors, []);
+
+            await syncOnce(c2, options);
+            const doc2 = await c2.findOne(doc.primary).exec(true);
+            assert.strictEqual(doc2.firstName, 'changed');
+
+            c1.database.close();
+            c2.database.close();
+        });
+
         it('should push an update of a document with an attachment when attachments are disabled', async () => {
             const c1 = await humansCollection.createAttachments(0);
             const doc = await c1.insert(schemaObjects.humanData('att-disabled-update', 1));
@@ -1220,6 +1319,91 @@ describe('replication-google-drive.test.ts', function () {
                 options.initData.signalingFolderId
             );
             await state.close();
+        });
+        it('cleanupOldSignalingMessages() should delete the messages that are older than maxAgeMs', async () => {
+            const folderId = options.initData.signalingFolderId;
+            const state = new SignalingState(options, options.initData, { wrtc });
+            await state.sendMessage({ x: 'old1' });
+            await state.sendMessage({ x: 'old2' });
+            await waitUntil(async () => (await listFilesInFolder(options, folderId)).length === 3);
+            await wait(500);
+            await state.sendMessage({ x: 'new' });
+            state.close();
+
+            const deleted = await cleanupOldSignalingMessages(options, folderId, 300);
+            assert.strictEqual(deleted, 3);
+            const files = await listFilesInFolder(options, folderId);
+            assert.strictEqual(files.length, 1);
+            const content = await readMessages(options, options.initData, new Set());
+            assert.deepStrictEqual(content.map(m => m.data), [{ x: 'new' }]);
+        });
+        it('a session should connect to a new session after its signaling messages were cleaned up', async () => {
+            const folderId = options.initData.signalingFolderId;
+            const signalingOptions: SignalingOptions = { wrtc, config: { iceServers: [] } };
+            const stayingState = new SignalingState(options, options.initData, signalingOptions);
+            await waitUntil(async () => (await listFilesInFolder(options, folderId)).length === 1);
+            await wait(50);
+            assert.strictEqual(await cleanupOldSignalingMessages(options, folderId, 0), 1);
+
+            /**
+             * The staying session is only the WebRTC initiator for session ids
+             * that are bigger than its own, so use a new session with a smaller id.
+             */
+            let newState = new SignalingState(options, options.initData, signalingOptions);
+            while (newState.sessionId > stayingState.sessionId) {
+                newState.close();
+                newState = new SignalingState(options, options.initData, signalingOptions);
+            }
+            const isConnectedTo = (state: SignalingState, other: SignalingState) => {
+                const peer = state.peerBySenderId.get(other.sessionId);
+                return !!peer && peer.connected;
+            };
+            await waitUntil(() => isConnectedTo(stayingState, newState) && isConnectedTo(newState, stayingState), 15000);
+            newState.close();
+            stayingState.close();
+        });
+        it('should not cause unhandled rejections when sending signaling messages fails', async () => {
+            const unhandled: any[] = [];
+            const onUnhandled = (err: any) => unhandled.push(err);
+            process.on('unhandledRejection', onUnhandled);
+
+            const offlinePort = await getPort();
+            const offlineServer = startServer(offlinePort);
+            if (!offlineServer.listening) {
+                await new Promise(res => offlineServer.once('listening', res));
+            }
+            const offlineOptions = Object.assign({}, options, {
+                apiEndpoint: 'http://localhost:' + offlinePort
+            });
+            const initData = await initDriveStructure(offlineOptions);
+
+            /**
+             * A sender id that is bigger than every session id,
+             * so the new state is the initiator and sends a signal to it.
+             */
+            const otherSenderId = 'z'.repeat(13);
+            await insertMultipartFile(
+                offlineOptions,
+                initData.signalingFolderId,
+                otherSenderId + '_1794000000000_' + randomToken(12) + '.json',
+                { i: 'exist' }
+            );
+
+            const state = new SignalingState(offlineOptions, initData, { wrtc, config: { iceServers: [] } });
+            const sub = state.resync$.subscribe(() => {
+                offlineServer.close();
+                offlineServer.closeAllConnections();
+            });
+            await waitUntil(() => state.peerBySenderId.has(otherSenderId));
+
+            const stateWhileOffline = new SignalingState(offlineOptions, initData, { wrtc });
+            await wait(1000);
+
+            sub.unsubscribe();
+            state.close();
+            stateWhileOffline.close();
+            process.off('unhandledRejection', onUnhandled);
+            assert.deepStrictEqual(unhandled.map(err => String(err)), []);
         });
         it('should not read new messages on visibilitychange after close()', async () => {
             const g: any = globalThis;
@@ -1439,6 +1623,35 @@ describe('replication-google-drive.test.ts', function () {
 
             collectionA.database.close();
             collectionB.database.close();
+        });
+        it('a write of a live push-only replication should reach a live pulling client', async () => {
+            const collectionA = await humansCollection.createHumanWithTimestamp(0, 'aa' + randomToken(10), false);
+            const collectionB = await humansCollection.createHumanWithTimestamp(0, 'bb' + randomToken(10), false);
+
+            const replicationStateB = await sync(collectionB, options, options.signalingOptions);
+            const replicationStateA = await replicateGoogleDrive<any>({
+                replicationIdentifier: 'foobar',
+                collection: collectionA,
+                googleDrive: options,
+                signalingOptions: options.signalingOptions,
+                live: true,
+                push: {}
+            });
+            ensureReplicationHasNoErrors(replicationStateA as any);
+            await replicationStateA.awaitInitialReplication();
+
+            await collectionA.insert(schemaObjects.humanWithTimestampData({ id: 'from-push-only', name: 'x' }));
+            await replicationStateA.awaitInSync();
+
+            await waitUntil(async () => {
+                const doc = await collectionB.findOne('from-push-only').exec();
+                return !!doc;
+            }, 8 * 1000, 200);
+
+            await replicationStateA.cancel();
+            await replicationStateB.cancel();
+            await collectionA.database.close();
+            await collectionB.database.close();
         });
         it('pause() directly after the creation should pause the started replication', async () => {
             const collection = await humansCollection.createHumanWithTimestamp(0, 'aa' + randomToken(10), false);

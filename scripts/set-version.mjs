@@ -8,6 +8,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import changelogEntries from './changelog-entries.js';
+import { writeReleaseBody } from './release-body.mjs';
 const {
     changelogDir,
     isChangelogEntryFile,
@@ -43,6 +44,36 @@ async function run() {
         path.join(rootPath, 'package.json'),
         JSON.stringify(packageJson, null, 2)
     );
+
+    // update version of the Flutter/Dart package, it is released together with the npm package
+    const pubspecPath = path.join(rootPath, 'src', 'plugins', 'flutter', 'dart', 'pubspec.yaml');
+    const pubspec = await fs.promises.readFile(pubspecPath, 'utf-8');
+    await fs.promises.writeFile(
+        pubspecPath,
+        pubspec.replace(/^version: .*$/m, 'version: ' + version)
+    );
+    const dartChangelogPath = path.join(rootPath, 'src', 'plugins', 'flutter', 'dart', 'CHANGELOG.md');
+    const dartChangelog = await fs.promises.readFile(dartChangelogPath, 'utf-8');
+    if (!dartChangelog.includes('## ' + version + '\n')) {
+        const firstEntry = dartChangelog.indexOf('\n## ');
+        const newEntry = '\n## ' + version + '\n\n- See the [RxDB changelog](https://github.com/pubkey/rxdb/blob/master/CHANGELOG.md).\n';
+        await fs.promises.writeFile(
+            dartChangelogPath,
+            firstEntry === -1 ? dartChangelog + newEntry : dartChangelog.slice(0, firstEntry) + newEntry + dartChangelog.slice(firstEntry)
+        );
+    }
+
+    // the install command for a custom Flutter bundle pins the npm version that matches the Dart package
+    for (const docPath of [
+        path.join(rootPath, 'src', 'plugins', 'flutter', 'dart', 'README.md'),
+        path.join(rootPath, 'docs-src', 'docs', 'articles', 'flutter-database.md')
+    ]) {
+        const content = await fs.promises.readFile(docPath, 'utf-8');
+        await fs.promises.writeFile(
+            docPath,
+            content.replace(/rxdb@[^\s]+ rxdb-premium@[^\s]+/g, 'rxdb@' + version + ' rxdb-premium@' + version)
+        );
+    }
 
 
     /**
@@ -142,40 +173,7 @@ async function run() {
     const indexReleaseBelow = changelogRows.indexOf(changelogReleaseBelowFlag);
 
 
-    /**
-     * Write to release-body.md so the github action
-     * knows what to use as release body
-     */
-    let releaseBodyRows = [
-        // add this line for a backlink and to have a big image appear in peoples github newsfeed.
-        `<p align="center">
-            <a href="https://rxdb.info/">
-                <img src="https://rxdb.info/files/logo/rxdb_javascript_database.svg" width="380px" alt="JavaScript Database" />
-            </a>
-        </p>`,
-        '',
-    ];
-    releaseBodyRows.push(newRows.slice(0));
-    releaseBodyRows.push([
-        '',
-        '',
-        '**NOTICE:** An overview about all releases can be found [at the changelog](https://github.com/pubkey/rxdb/blob/master/CHANGELOG.md)'
-    ]);
-    releaseBodyRows.push([
-        '### Join RxDB:',
-        '- 💬 [Join the RxDB Chat](https://rxdb.info/chat)',
-        '- ⭐ [Star the RxDB Repo](https://github.com/pubkey/rxdb)',
-        '- 📰 [Subscribe to the newsletter](https://rxdb.info/newsletter)',
-        '- 🐦 [Follow at Twitter](https://twitter.com/intent/user?screen_name=rxdbjs)',
-        '- 🔗 [Follow at LinkedIn](https://www.linkedin.com/company/rxdb)'
-    ]);
-    releaseBodyRows = releaseBodyRows.flat();
-
-    await fs.promises.writeFile(
-        path.join(rootPath, 'release-body.md'),
-        releaseBodyRows.join('\n'),
-        'utf-8'
-    );
+    await writeReleaseBody(version, newRows);
 
     changelogRows = changelogRows.slice(indexReleaseBelow + 1);
 

@@ -99,7 +99,7 @@ export class SignalingState {
         ).catch(() => { });
 
         // Send "i exist" message
-        this.sendMessage({ i: 'exist' });
+        this.sendMessage({ i: 'exist' }).catch(() => { });
         this.processNewMessages();
 
         if (typeof window !== 'undefined') {
@@ -193,14 +193,22 @@ export class SignalingState {
                 this.peerBySenderId,
                 senderId,
                 () => {
+                    const initiator = senderId > this.sessionId;
+                    if (!initiator) {
+                        /**
+                         * The other session only finds this session
+                         * by its messages, which can have been cleaned up already.
+                         */
+                        this.sendMessage({ i: 'exist' }).catch(() => { });
+                    }
                     const peer = new _Peer({
-                        initiator: senderId > this.sessionId,
+                        initiator,
                         trickle: true,
                         wrtc: this.signalingOptions.wrtc,
                         config: this.signalingOptions.config
                     })
-                    peer.on("signal", async (signalData: any) => {
-                        await this.sendMessage(Object.assign({ to: senderId }, signalData));
+                    peer.on("signal", (signalData: any) => {
+                        this.sendMessage(Object.assign({ to: senderId }, signalData)).catch(() => { });
                     });
                     peer.on('connect', () => {
                         this._resync$.next();
@@ -362,8 +370,6 @@ export async function cleanupOldSignalingMessages(
     signalingFolderId: string,
     maxAgeMs: number = DEFAULT_MAX_AGE_MS
 ): Promise<number> {
-    return 2;
-
     const cutoffDate = new Date(Date.now() - maxAgeMs).toISOString();
 
     // Hardcoded folderId + query parts (Drive will do the filtering server-side)
@@ -371,18 +377,16 @@ export async function cleanupOldSignalingMessages(
         `'${signalingFolderId}' in parents`,
         `trashed = false`,
         `mimeType = 'application/json'`,
-        `createdTime < '${cutoffDate}'`,
-        // Recommended if folder may contain other JSON:
-        // `name contains 'sig__'`
+        `modifiedTime < '${cutoffDate}'`
     ].join(' and ');
 
     // Hardcoded fields for cleanup
-    const fields = 'files(id,name,createdTime),nextPageToken';
+    const fields = 'files(id,name,modifiedTime),nextPageToken';
 
     const params = new URLSearchParams();
     params.set('q', query);
     params.set('fields', fields);
-    params.set('orderBy', 'createdTime asc');
+    params.set('orderBy', 'modifiedTime asc');
     params.set('pageSize', '1000');
     applyDriveSpace(googleDriveOptions, params);
 

@@ -31,7 +31,7 @@
     "@capacitor/android": "8.6.3",
     "@capacitor/core": "8.6.3",
     "@capacitor/ios": "8.6.3",
-    "@ionic/angular": "9.0.14",
+    "@ionic/angular": "9.0.15",
     "ionicons": "8.1.1",
     "rxdb": "file:rxdb-local.tgz",
     "rxjs": "7.8.2",
@@ -44,9 +44,9 @@
     "@angular/compiler-cli": "22.3.2",
     "@capacitor/cli": "8.6.3",
     "async-test-util": "2.5.0",
-    "concurrently": "10.0.7",
+    "concurrently": "10.1.0",
     "local-web-server": "5.4.2",
-    "testcafe": "3.7.8",
+    "testcafe": "3.7.9",
     "typescript": "6.0.3"
   }
 }
