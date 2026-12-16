@@ -1,0 +1,8 @@
+{
+    "name": "rxdb-flexsearch-example",
+    "version": "1.0.0",
+    "type": "module",
+    "scripts": {
+        "prepare-data": "node ./scripts/prepare-data.mjs"
+    }
+}

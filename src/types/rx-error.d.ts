@@ -67,6 +67,7 @@ export interface RxErrorParameters {
     readonly url?: string;
     readonly key?: string;
     readonly queryObj?: any;
+    readonly ftsValue?: any;
     readonly query?: any;
     readonly op?: string;
     readonly skip?: any;

@@ -44,6 +44,7 @@ import './unit/local-documents.test.ts';
 import './unit/change-event-buffer.test.ts';
 import './unit/reactive-query.test.ts';
 import './unit/key-compression.test.ts';
+import './unit/flexsearch.test.ts';
 import './unit/event-reduce.test.ts';
 import './unit/cache-replacement-policy.test.ts';
 import './unit/query-builder.test.ts';

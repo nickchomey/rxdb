@@ -6,22 +6,48 @@ import {
     fillFileIfEtagMatches,
     readJsonFileContent
 } from './google-drive-helper.ts';
-import { newRxError } from '../../rx-error.ts';
+import { newRxError, newRxFetchError } from '../../rx-error.ts';
 import { DriveStructure } from './init.ts';
 import { ensureNotFalsy, now, promiseWait } from '../utils/index.ts';
 import { processWalFile } from './upstream.ts';
 
 export type DriveTransaction = {
     etag: string;
+    /**
+     * The createdAtClientTime of the marker this transaction wrote.
+     * Carried so a refused commit clear can tell "the file still holds
+     * my marker" (a stale stored etag; safe to retry with the current
+     * etag) from "another writer replaced it" (a timeout steal or a
+     * second tab/device; the commit must fail instead of clearing a
+     * transaction this holder no longer owns).
+     */
+    createdAtClientTime: number;
 };
 export type TransactionFileContent = {
     createdAtClientTime: number;
 };
 
 export const TRANSACTION_FILE_NAME = 'transaction.json';
+/**
+ * Bounded commit-clear retries in commitTransaction when the file
+ * still holds this transaction's own marker. Three covers successive
+ * lagging reads without turning a genuinely refused clear into a long
+ * stall; a marker replaced by another writer breaks out immediately.
+ */
+const COMMIT_CLEAR_ATTEMPTS = 3;
 export const TRANSACTION_BLOCKED_FLAG = {
     retry: true
 } as const;
+
+/**
+ * First local observation of each pending transaction file version,
+ * keyed by file id plus its server modifiedDate. Only the hidden-Date
+ * branch of isTransactionTimedOut() reads this (see below).
+ */
+const TRANSACTION_FILE_OBSERVED_AT = new Map<string, {
+    modifiedDate: string;
+    firstSeenLocalMs: number;
+}>();
 
 export async function startTransactionTryOnce(
     googleDriveOptions: GoogleDriveOptionsWithDefaults,
@@ -56,7 +82,8 @@ export async function startTransactionTryOnce(
     }
 
     return {
-        etag: writeResult.etag
+        etag: writeResult.etag,
+        createdAtClientTime: newTxContent.createdAtClientTime
     };
 }
 
@@ -72,18 +99,12 @@ export async function startTransaction(
     let attempts = 0;
     while ((current as any).retry) {
         /**
-         * Wait a bit.
-         * Exponential backoff: 100, 200, 400, 800, ...
-         */
-
-        const waitTime = Math.min(
-            100 * 1000,
-            100 * Math.pow(1.5, attempts)
-        );
-        await promiseWait(waitTime);
-
-        /**
-         * Check for timeout
+         * Check for timeout first, and sleep only until the
+         * remaining time to expiry (bounded by the exponential
+         * backoff: 100, 200, 400, 800, ... capped at 100s).
+         * Sleeping the raw backoff overshoots a stale holder's
+         * expiry by up to a whole sleep, which can push a
+         * legitimate first sync past its caller's cycle bound.
          */
         const timeoutState = await isTransactionTimedOut(
             googleDriveOptions,
@@ -96,6 +117,12 @@ export async function startTransaction(
                 timeoutState.etag,
                 undefined
             );
+        } else {
+            const backoff = Math.min(
+                100 * 1000,
+                100 * Math.pow(1.5, attempts)
+            );
+            await promiseWait(Math.min(backoff, Math.max(timeoutState.timeLeft, 1)));
         }
 
 
@@ -130,10 +157,31 @@ export async function isTransactionTimedOut(
             }
         }
     );
+    /**
+     * A refused metadata read must surface as its fetch error: parsing
+     * the error body as file data fails the modifiedDate assert below
+     * and disguises a quota refusal as a broken transaction file.
+     */
+    if (!request.ok) {
+        throw await newRxFetchError(request);
+    }
     const data = await request.json();
 
+    // A browser hides the Date header unless the server exposes it. The
+    // local clock must not be compared against the server-stamped
+    // modifiedDate below: the two are different clocks, so any skew
+    // between them reads directly as transaction age and a contending
+    // client steals a just-acquired transaction as "timed out", which
+    // the holder then fails at commit. Without a server Date, expiry
+    // instead requires this same modifiedDate to have been observed
+    // unchanged for a full timeout of local elapsed time - a duration
+    // both clocks agree on - so a live holder is never stolen on the
+    // first check, while a crashed holder stamp still expires, just
+    // one timeout later than the server-clock path would.
     const dateHeader = request.headers.get('date');
-    let serverTime = Date.parse(ensureNotFalsy(dateHeader, 'header time'));
+    const parsedHeaderTime = dateHeader ? Date.parse(dateHeader) : NaN;
+    const hasServerTime = Number.isFinite(parsedHeaderTime);
+    let serverTime = hasServerTime ? parsedHeaderTime : Date.now();
 
     // v2 uses modifiedDate instead of modifiedTime
     const transactionCreation = Date.parse(ensureNotFalsy(data.modifiedDate, 'tx time'));
@@ -148,14 +196,36 @@ export async function isTransactionTimedOut(
         serverTime = transactionCreation;
     }
 
-    const transactionAge = serverTime - transactionCreation;
-    const timeLeft = googleDriveOptions.transactionTimeout - transactionAge;
+    let transactionAge = serverTime - transactionCreation;
+    let timeLeft = googleDriveOptions.transactionTimeout - transactionAge;
+    let expired = timeLeft <= 0;
+    if (hasServerTime) {
+        TRANSACTION_FILE_OBSERVED_AT.delete(init.transactionFile.fileId);
+    } else {
+        const observed = TRANSACTION_FILE_OBSERVED_AT.get(init.transactionFile.fileId);
+        const localNow = Date.now();
+        if (!observed || observed.modifiedDate !== data.modifiedDate) {
+            TRANSACTION_FILE_OBSERVED_AT.set(init.transactionFile.fileId, {
+                modifiedDate: data.modifiedDate,
+                firstSeenLocalMs: localNow
+            });
+            expired = false;
+            timeLeft = googleDriveOptions.transactionTimeout;
+        } else {
+            const locallyObservedMs = localNow - observed.firstSeenLocalMs;
+            expired = locallyObservedMs >= googleDriveOptions.transactionTimeout;
+            timeLeft = googleDriveOptions.transactionTimeout - locallyObservedMs;
+        }
+        transactionAge = googleDriveOptions.transactionTimeout - timeLeft;
+    }
 
     return {
         timeLeft,
         transactionAge,
-        expired: timeLeft <= 0,
-        etag: ensureNotFalsy(request.headers.get('ETag'), 'etag')
+        expired,
+        // The ETag header can likewise be hidden from a browser; the
+        // v2 File body parsed above carries the same value.
+        etag: ensureNotFalsy(request.headers.get('ETag') ?? data.etag, 'etag')
     }
 }
 
@@ -173,12 +243,39 @@ export async function commitTransaction(
     }
 
     const transaction: DriveTransaction = transactionInput as any;
-    const writeResult = await fillFileIfEtagMatches<TransactionFileContent>(
+    let etag = transaction.etag;
+    let writeResult = await fillFileIfEtagMatches<TransactionFileContent>(
         googleDriveOptions,
         init.transactionFile.fileId,
-        transaction.etag,
+        etag,
         undefined
     );
+    /**
+     * A refused clear (non-200, e.g. 412) has two shapes. If the file
+     * still holds this transaction's own marker, the stored etag was
+     * stale (a lagging post-write read at acquire) and nobody else owns
+     * the transaction, so retry the clear with the file's current etag.
+     * If the marker is gone or another writer's, a timeout steal or a
+     * second writer owns the file now: fail as before instead of
+     * clearing their transaction. Bounded retries cover successive
+     * lagging reads; each retry re-checks the marker before clearing.
+     */
+    for (let attempt = 0; attempt < COMMIT_CLEAR_ATTEMPTS && writeResult.status !== 200; attempt++) {
+        const current = await readJsonFileContent<TransactionFileContent>(
+            googleDriveOptions,
+            init.transactionFile.fileId
+        );
+        if (current.content?.createdAtClientTime !== transaction.createdAtClientTime) {
+            break;
+        }
+        etag = current.etag;
+        writeResult = await fillFileIfEtagMatches<TransactionFileContent>(
+            googleDriveOptions,
+            init.transactionFile.fileId,
+            etag,
+            undefined
+        );
+    }
     if (writeResult.status !== 200) {
         throw newRxError('GDR11', {
             args: {

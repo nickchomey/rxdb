@@ -1574,6 +1574,20 @@ export const ERROR_MESSAGES = {
         docs: 'https://rxdb.info/rx-storage.html'
     },
 
+    // plugins/flexsearch
+    FTS1: {
+        message: 'Invalid $fts selector value in a flexsearch plugin query',
+        cause: 'The $fts operator only accepts a string, an object with a string $eq property, or an options object with a string query property.',
+        fix: 'Use one of these shapes as the $fts value, for example $fts: "searchterm" or $fts: { query: "searchterm", limit: 10 }.',
+        docs: ''
+    },
+    FTS2: {
+        message: 'Invalid fts config in a flexsearch plugin schema field',
+        cause: 'The fts property of a schema field must be an options object mapping FlexSearch field options to values of the expected type. Boolean, array, or wrongly-typed/nested-object option values are not accepted.',
+        fix: 'Use an options object such as fts: { tokenize: "forward", resolution: 9 }, or remove the fts property to leave the field unindexed.',
+        docs: ''
+    },
+
     /**
      * Should never be thrown, use this for
      * null checks etc. so you do not have to increase the

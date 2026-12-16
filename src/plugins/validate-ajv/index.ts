@@ -43,6 +43,7 @@ export function createAjv(options: Options = {}): Ajv {
     ret.addKeyword('attachments');
     ret.addKeyword('ref');
     ret.addKeyword('crdt');
+    ret.addKeyword('fts');
     addFormats(ret);
     return ret;
 }

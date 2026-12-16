@@ -1,7 +1,7 @@
 import type { GoogleDriveOptionsWithDefaults } from './google-drive-types.ts';
 import {
     ensureFolderExists,
-    readFolder,
+    readFolderById,
     createEmptyFile,
     fillFileIfEtagMatches,
     readJsonFileContent
@@ -45,7 +45,8 @@ export async function initDriveStructure(
     // root folder
     const rootFolderId = await ensureFolderExists(googleDriveOptions, googleDriveOptions.folderPath);
 
-    const rootFolderContent = await readFolder(googleDriveOptions, googleDriveOptions.folderPath);
+    // By-id listing; see readFolderById for why the path is not re-walked by name search.
+    const rootFolderContent = await readFolderById(googleDriveOptions, rootFolderId, googleDriveOptions.folderPath);
 
     /**
      * Folder but either be empty

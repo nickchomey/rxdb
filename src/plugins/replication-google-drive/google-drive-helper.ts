@@ -45,6 +45,42 @@ export function driveSpaceQuerySuffix(
     return googleDriveOptions.space === 'appDataFolder' ? '&spaces=appDataFolder' : '';
 }
 
+/**
+ * A real Drive name search can lag behind a just-created folder or file
+ * for a few seconds, so the create-then-find sequences below retry the
+ * search a bounded number of times before giving up. Without the retry
+ * the first sync fails on a falsy assert while the created entry exists.
+ */
+const CREATE_VISIBILITY_ATTEMPTS = 10;
+/**
+ * Backoff shared by the create-visibility searches and the post-write
+ * etag re-read below: both wait out a Drive read view lagging a write
+ * that already succeeded (a just-created entry, a just-filled etag).
+ */
+function driveLagWait(attempt: number) {
+    return new Promise<void>(resolve => setTimeout(resolve, Math.min(200 * attempt, 1000)));
+}
+/**
+ * Bounded re-reads of the post-write etag in fillFileIfEtagMatches when
+ * the follow-up read still serves the pre-write etag (see there).
+ */
+const POST_WRITE_ETAG_ATTEMPTS = 10;
+async function findFolderWithRetries(
+    googleDriveOptions: GoogleDriveOptionsWithDefaults,
+    parentId: string,
+    folderName: string
+): Promise<string | undefined> {
+    let found: string | undefined;
+    for (let attempt = 0; attempt < CREATE_VISIBILITY_ATTEMPTS; attempt++) {
+        found = await findFolder(googleDriveOptions, parentId, folderName);
+        if (found) {
+            return found;
+        }
+        await driveLagWait(attempt + 1);
+    }
+    return found;
+}
+
 export async function createFolder(
     googleDriveOptions: GoogleDriveOptionsWithDefaults,
     parentId: string = 'root',
@@ -71,7 +107,7 @@ export async function createFolder(
 
         if (response.status == 409) {
             // someone else created the same folder, return that one instead.
-            const found = await findFolder(googleDriveOptions, parentId, folderName);
+            const found = await findFolderWithRetries(googleDriveOptions, parentId, folderName);
             return ensureNotFalsy(found);
         }
 
@@ -81,20 +117,25 @@ export async function createFolder(
         });
     }
 
-    await response.json();
+    const createdData = await response.json();
 
     /**
-     * To make the function idempotent, we do not use the id from the creation-response.
-     * Instead after creating the folder, we search for it again so that in case
-     * some other instance created the same folder, we use the oldest one always.
+     * To make the function idempotent, we prefer the id from the search over
+     * the creation-response, so that in case some other instance created the
+     * same folder, we use the oldest one always. The search can lag behind
+     * the create on a real Drive, so it is retried; if it never surfaces the
+     * folder, the id from our own creation response is the fallback.
      */
-    const foundFolder = await findFolder(
+    const foundFolder = await findFolderWithRetries(
         googleDriveOptions,
         parentId,
         folderName
     );
+    if (foundFolder) {
+        return foundFolder;
+    }
 
-    return ensureNotFalsy(foundFolder);
+    return ensureNotFalsy(createdData?.id);
 }
 
 
@@ -116,6 +157,19 @@ export async function findFolder(
             Authorization: 'Bearer ' + googleDriveOptions.authToken
         }
     });
+    /**
+     * A refused listing (for example Drive's 403 rate-limit quota) must
+     * surface as its fetch error, never as "folder not found": reading
+     * the error body as an empty result sent callers down the create
+     * path, where a duplicate refusal then burned the whole
+     * create-visibility retry budget before failing on an empty id.
+     */
+    if (!searchResponse.ok) {
+        throw await newRxFetchError(searchResponse, {
+            folderName,
+            parentId
+        });
+    }
     const searchData = await searchResponse.json();
 
     if (searchData.files && searchData.files.length > 0) {
@@ -185,9 +239,18 @@ export async function createEmptyFile(
         });
     }
 
+    let createdId: string | undefined;
+    try {
+        createdId = (await response.clone().json())?.id;
+    } catch {
+        createdId = undefined;
+    }
+
     /**
      * For idempotent runs, fetch the file again
-     * after creating it.
+     * after creating it. The search can lag behind the create on a real
+     * Drive, so it is retried; the creation response id is the fallback
+     * when the search never surfaces the file.
      */
     const query = [
         `name = '${escapeDriveQueryValue(fileName)}'`,
@@ -200,13 +263,30 @@ export async function createEmptyFile(
         '&orderBy=createdTime asc' +
         '&q=' + encodeURIComponent(query) +
         driveSpaceQuerySuffix(googleDriveOptions);
-    const res = await fetch(url2, {
-        headers: {
-            Authorization: 'Bearer ' + googleDriveOptions.authToken,
-        },
-    });
-    const data = await res.json();
-    const fileId = ensureNotFalsy(data.files[0]?.id);
+    let fileId: string | undefined;
+    for (let attempt = 0; attempt < CREATE_VISIBILITY_ATTEMPTS && !fileId; attempt++) {
+        const res = await fetch(url2, {
+            headers: {
+                Authorization: 'Bearer ' + googleDriveOptions.authToken,
+            },
+        });
+        /**
+         * As in findFolder: a refused search is an error to surface,
+         * not an invisible file to keep re-searching for.
+         */
+        if (!res.ok) {
+            throw await newRxFetchError(res, {
+                folderName: fileName,
+                parentId
+            });
+        }
+        const data = await res.json();
+        fileId = data.files?.[0]?.id;
+        if (!fileId) {
+            await driveLagWait(attempt + 1);
+        }
+    }
+    fileId = ensureNotFalsy(fileId ?? createdId);
 
     /**
      * Fetch the file metadata via v2 to get the etag (from the ETag response header)
@@ -251,7 +331,10 @@ async function getFileMetadataV2(
     }
     const meta = await res.json();
     return {
-        etag: ensureNotFalsy(res.headers.get('ETag'), 'ETag missing'),
+        // A browser cross-origin fetch hides the ETag response header
+        // unless the server exposes it, but the v2 File resource carries
+        // the same value in its body, so fall back to that field.
+        etag: ensureNotFalsy(res.headers.get('ETag') ?? meta.etag, 'ETag missing'),
         // v2 uses "fileSize" and "createdDate" instead of the v3 "size" and "createdTime"
         size: parseInt(meta.fileSize ?? '0', 10),
         createdTime: ensureNotFalsy(meta.createdDate)
@@ -297,17 +380,38 @@ export async function fillFileIfEtagMatches<T = any>(
         throw await newRxFetchError(res);
     }
 
-    return readJsonFileContent<T>(
+    let read = await readJsonFileContent<T>(
         googleDriveOptions,
         fileId
-    ).then(r => {
-        return {
-            content: r.content,
-            etag: r.etag,
-            status: res.status,
-            serverTime: r.serverTime
-        };
-    });
+    );
+    if (res.status === 200) {
+        /**
+         * The follow-up read is not atomic in a browser: the ETag header
+         * is hidden, so readJsonFileContent pairs the post-write media
+         * content with an etag from a separate v2 metadata read, and
+         * that metadata read can lag this just-completed PUT and still
+         * serve the pre-write etag we matched on. Handing that stale
+         * etag back poisons every caller that stores it for a later
+         * If-Match write (the transaction commit then fails 412 with
+         * nobody else having written the file), so re-read a bounded
+         * number of times until the served etag moves past the matched
+         * one. A write whose etag genuinely does not change exhausts
+         * the bound and returns the last read unchanged.
+         */
+        for (let attempt = 0; attempt < POST_WRITE_ETAG_ATTEMPTS && read.etag === etag; attempt++) {
+            await driveLagWait(attempt + 1);
+            read = await readJsonFileContent<T>(
+                googleDriveOptions,
+                fileId
+            );
+        }
+    }
+    return {
+        content: read.content,
+        etag: read.etag,
+        status: res.status,
+        serverTime: read.serverTime
+    };
 }
 
 export async function deleteIfEtagMatches(
@@ -383,36 +487,55 @@ export async function readJsonFileContent<T>(
         `${googleDriveOptions.apiEndpoint}` +
         `/drive/v2/files/${encodeURIComponent(fileId)}?alt=media`;
 
-    const res = await fetch(url, {
-        method: "GET",
-        headers: {
-            Authorization: `Bearer ${googleDriveOptions.authToken}`,
-            Accept: "application/json",
-        },
-    });
-
-    if (!res.ok) {
-        throw await newRxFetchError(res, {
-            args: {
-                fileId
-            }
+    async function fetchMedia() {
+        const mediaRes = await fetch(url, {
+            method: "GET",
+            headers: {
+                Authorization: `Bearer ${googleDriveOptions.authToken}`,
+                Accept: "application/json",
+            },
         });
+
+        if (!mediaRes.ok) {
+            throw await newRxFetchError(mediaRes, {
+                args: {
+                    fileId
+                }
+            });
+        }
+
+        const contentType = mediaRes.headers.get("content-type") || "";
+        if (!contentType.includes("application/json")) {
+            const err = new Error("NOT_A_JSON_FILE but " + contentType);
+            (err as any).code = "NOT_A_JSON_FILE";
+            (err as any).contentType = contentType;
+            throw err;
+        }
+        return mediaRes;
     }
 
+    let res = await fetchMedia();
+    let etag = res.headers.get('etag');
+    if (!etag) {
+        // A browser hides the ETag header unless the server exposes it.
+        // Take the etag from a metadata read instead, then refetch the
+        // content: the etag is then never newer than the content, so a
+        // later If-Match write still fails safe with a 412 instead of
+        // silently overwriting a concurrent change.
+        etag = await getFileEtag(googleDriveOptions, fileId);
+        res = await fetchMedia();
+    }
+
+    // The Date response header is likewise hidden from a browser and
+    // is only carried through as serverTime, which no caller decides
+    // on, so fall back to the local clock when it is absent.
     const dateHeader = res.headers.get('date');
-    const unixMs = Date.parse(ensureNotFalsy(dateHeader));
-
-    const contentType = res.headers.get("content-type") || "";
-    if (!contentType.includes("application/json")) {
-        const err = new Error("NOT_A_JSON_FILE but " + contentType);
-        (err as any).code = "NOT_A_JSON_FILE";
-        (err as any).contentType = contentType;
-        throw err;
-    }
+    const parsedDate = dateHeader ? Date.parse(dateHeader) : NaN;
+    const unixMs = Number.isFinite(parsedDate) ? parsedDate : Date.now();
 
     const contentText = await res.text();
     const content = contentText.length > 0 ? JSON.parse(contentText) : undefined;
-    const etag = ensureNotFalsy(res.headers.get('etag'));
+    etag = ensureNotFalsy(etag);
     return {
         etag,
         content: content as T,
@@ -438,6 +561,12 @@ export async function readFolder(
                 Authorization: 'Bearer ' + googleDriveOptions.authToken
             }
         });
+        if (!searchResponse.ok) {
+            throw await newRxFetchError(searchResponse, {
+                folderName: part,
+                parentId
+            });
+        }
         const searchData = await searchResponse.json();
         if (searchData.files && searchData.files.length > 0) {
             parentId = searchData.files[0].id;
@@ -446,8 +575,27 @@ export async function readFolder(
         }
     }
 
-    // List children
-    const query = "'" + parentId + "' in parents and trashed = false";
+    return readFolderById(googleDriveOptions, parentId, folderPath);
+}
+
+/**
+ * List a folder's children by the folder id the caller already holds.
+ *
+ * A real Drive name search can lag behind a just-created folder, so
+ * re-walking the folder path segment by segment right after
+ * ensureFolderExists (which already returned the folder id, from a
+ * search or the creation response) can miss the folder it just
+ * created and throw SNH. Listing by the known id needs no name
+ * search, and a lagging name index cannot hide the folder itself;
+ * children created earlier are listed by the same parent query the
+ * path walk ended with.
+ */
+export async function readFolderById(
+    googleDriveOptions: GoogleDriveOptionsWithDefaults,
+    folderId: string,
+    folderPath: string
+): Promise<DriveFileMetadata[]> {
+    const query = "'" + folderId + "' in parents and trashed = false";
     const listUrl = googleDriveOptions.apiEndpoint + '/drive/v3/files?fields=files(id,name,mimeType,trashed,parents)&q=' + encodeURIComponent(query) + driveSpaceQuerySuffix(googleDriveOptions);
     const listResponse = await fetch(listUrl, {
         method: 'GET',

@@ -21,6 +21,16 @@ export const TRANSACTION_BLOCKED_FLAG = {
     retry: true
 } as const;
 
+/**
+ * First local observation of each pending transaction file version,
+ * keyed by file id plus its server lastModifiedDateTime. Only the
+ * hidden-Date branch of isTransactionTimedOut() reads this (see below).
+ */
+const TRANSACTION_FILE_OBSERVED_AT = new Map<string, {
+    modifiedDate: string;
+    firstSeenLocalMs: number;
+}>();
+
 export async function startTransactionTryOnce(
     oneDriveState: OneDriveState,
     init: DriveStructure,
@@ -70,18 +80,12 @@ export async function startTransaction(
     let attempts = 0;
     while ((current as any).retry) {
         /**
-         * Wait a bit.
-         * Exponential backoff: 100, 200, 400, 800, ...
-         */
-
-        const waitTime = Math.min(
-            100 * 1000,
-            100 * Math.pow(1.5, attempts)
-        );
-        await promiseWait(waitTime);
-
-        /**
-         * Check for timeout
+         * Check for timeout first, and sleep only until the
+         * remaining time to expiry (bounded by the exponential
+         * backoff: 100, 200, 400, 800, ... capped at 100s).
+         * Sleeping the raw backoff overshoots a stale holder's
+         * expiry by up to a whole sleep, which can push a
+         * legitimate first sync past its caller's cycle bound.
          */
         const timeoutState = await isTransactionTimedOut(
             oneDriveState,
@@ -94,6 +98,12 @@ export async function startTransaction(
                 timeoutState.etag,
                 undefined
             );
+        } else {
+            const backoff = Math.min(
+                100 * 1000,
+                100 * Math.pow(1.5, attempts)
+            );
+            await promiseWait(Math.min(backoff, Math.max(timeoutState.timeLeft, 1)));
         }
 
         /**
@@ -125,8 +135,19 @@ export async function isTransactionTimedOut(
     );
     const data = await request.json();
 
+    // A browser hides the Date header unless the server exposes it. The
+    // local clock must not be compared against the server-stamped
+    // lastModifiedDateTime below (different clocks; any skew reads as
+    // transaction age and steals a live lock). Without a server Date,
+    // expiry instead requires this same stamp to have been observed
+    // unchanged for a full timeout of local elapsed time, so a live
+    // holder is never stolen on the first check, while a crashed
+    // holder stamp still expires, one timeout later than the
+    // server-clock path would.
     const dateHeader = request.headers.get('date');
-    let serverTime = Date.parse(ensureNotFalsy(dateHeader, 'header time'));
+    const parsedHeaderTime = dateHeader ? Date.parse(dateHeader) : NaN;
+    const hasServerTime = Number.isFinite(parsedHeaderTime);
+    let serverTime = hasServerTime ? parsedHeaderTime : Date.now();
 
     const transactionCreation = Date.parse(ensureNotFalsy(data.lastModifiedDateTime, 'tx time'));
 
@@ -140,13 +161,34 @@ export async function isTransactionTimedOut(
         serverTime = transactionCreation;
     }
 
-    const transactionAge = serverTime - transactionCreation;
-    const timeLeft = (oneDriveState.transactionTimeout || 10000) - transactionAge;
+    const transactionTimeout = oneDriveState.transactionTimeout || 10000;
+    let transactionAge = serverTime - transactionCreation;
+    let timeLeft = transactionTimeout - transactionAge;
+    let expired = timeLeft <= 0;
+    if (hasServerTime) {
+        TRANSACTION_FILE_OBSERVED_AT.delete(init.transactionFile.fileId);
+    } else {
+        const observed = TRANSACTION_FILE_OBSERVED_AT.get(init.transactionFile.fileId);
+        const localNow = Date.now();
+        if (!observed || observed.modifiedDate !== data.lastModifiedDateTime) {
+            TRANSACTION_FILE_OBSERVED_AT.set(init.transactionFile.fileId, {
+                modifiedDate: data.lastModifiedDateTime,
+                firstSeenLocalMs: localNow
+            });
+            expired = false;
+            timeLeft = transactionTimeout;
+        } else {
+            const locallyObservedMs = localNow - observed.firstSeenLocalMs;
+            expired = locallyObservedMs >= transactionTimeout;
+            timeLeft = transactionTimeout - locallyObservedMs;
+        }
+        transactionAge = transactionTimeout - timeLeft;
+    }
 
     return {
         timeLeft,
         transactionAge,
-        expired: timeLeft <= 0,
+        expired,
         etag: ensureNotFalsy(data.eTag, 'etag')
     }
 }
