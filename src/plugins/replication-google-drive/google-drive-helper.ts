@@ -53,18 +53,13 @@ export function driveSpaceQuerySuffix(
  */
 const CREATE_VISIBILITY_ATTEMPTS = 10;
 /**
- * Backoff shared by the create-visibility searches and the post-write
- * etag re-read below: both wait out a Drive read view lagging a write
- * that already succeeded (a just-created entry, a just-filled etag).
+ * Backoff for the create-visibility searches below: they wait out a
+ * Drive read view lagging a write that already succeeded (a
+ * just-created entry not yet visible to a name search).
  */
 function driveLagWait(attempt: number) {
     return new Promise<void>(resolve => setTimeout(resolve, Math.min(200 * attempt, 1000)));
 }
-/**
- * Bounded re-reads of the post-write etag in fillFileIfEtagMatches when
- * the follow-up read still serves the pre-write etag (see there).
- */
-const POST_WRITE_ETAG_ATTEMPTS = 10;
 async function findFolderWithRetries(
     googleDriveOptions: GoogleDriveOptionsWithDefaults,
     parentId: string,
@@ -206,6 +201,25 @@ export async function ensureFolderExists(
     return parentId;
 }
 
+/**
+ * Find-or-create one folder directly under a parent id the caller
+ * already holds. Unlike ensureFolderExists this never re-walks the
+ * parent path by name search: the parent is known, so only the
+ * child segment is searched (and created through createFolder,
+ * which keeps its 409 and create-visibility confirm semantics).
+ */
+export async function ensureChildFolderExists(
+    googleDriveOptions: GoogleDriveOptionsWithDefaults,
+    parentId: string,
+    folderName: string
+): Promise<string> {
+    const found = await findFolder(googleDriveOptions, parentId, folderName);
+    if (found) {
+        return found;
+    }
+    return createFolder(googleDriveOptions, parentId, folderName);
+}
+
 
 export async function createEmptyFile(
     googleDriveOptions: GoogleDriveOptionsWithDefaults,
@@ -314,7 +328,7 @@ export async function createEmptyFile(
  * this function maps them to "createdTime" and "size" for consistency
  * with the rest of the codebase.
  */
-async function getFileMetadataV2(
+export async function getFileMetadataV2(
     googleDriveOptions: GoogleDriveOptionsWithDefaults,
     fileId: string
 ): Promise<{ etag: string; size: number; createdTime: string }> {
@@ -350,6 +364,21 @@ export async function getFileEtag(
     return meta.etag;
 }
 
+/**
+ * The etag field of a v2 PUT response body (the updated File
+ * resource), or undefined when the response carries none. The body
+ * clone is parsed best-effort: an empty or non-JSON response simply
+ * has no etag to offer.
+ */
+async function readPutResponseEtag(res: Response): Promise<string | undefined> {
+    try {
+        const body = await res.clone().json();
+        return typeof body?.etag === 'string' && body.etag.length > 0 ? body.etag : undefined;
+    } catch {
+        return undefined;
+    }
+}
+
 export async function fillFileIfEtagMatches<T = any>(
     googleDriveOptions: GoogleDriveOptionsWithDefaults,
     fileId: string,
@@ -380,32 +409,39 @@ export async function fillFileIfEtagMatches<T = any>(
         throw await newRxFetchError(res);
     }
 
-    let read = await readJsonFileContent<T>(
+    if (res.status === 200) {
+        /**
+         * Prefer the etag the PUT response itself carries: the v2
+         * upload returns the updated File resource, whose body holds
+         * the new etag even when a browser hides the ETag header, so
+         * no follow-up read is needed and a lagging metadata view
+         * cannot pair the new content with the pre-write etag. The
+         * content returned is the content just written (the OneDrive
+         * helper does the same). Only a PUT response without any
+         * etag falls back to a single re-read: whatever etag that
+         * read serves is returned as-is, and a stale one fails safe
+         * because the next If-Match write is refused with 412
+         * instead of overwriting; commitTransaction additionally
+         * retries its clear while the file still holds its own
+         * marker. Waiting out the lag here cost up to ten re-reads
+         * and about eight seconds per fill on real Drive.
+         */
+        const putEtag = res.headers.get('ETag') ?? await readPutResponseEtag(res);
+        if (putEtag) {
+            const dateHeader = res.headers.get('date');
+            const parsedDate = dateHeader ? Date.parse(dateHeader) : NaN;
+            return {
+                content: jsonContent as T | undefined,
+                etag: putEtag,
+                status: res.status,
+                serverTime: Number.isFinite(parsedDate) ? parsedDate : Date.now()
+            };
+        }
+    }
+    const read = await readJsonFileContent<T>(
         googleDriveOptions,
         fileId
     );
-    if (res.status === 200) {
-        /**
-         * The follow-up read is not atomic in a browser: the ETag header
-         * is hidden, so readJsonFileContent pairs the post-write media
-         * content with an etag from a separate v2 metadata read, and
-         * that metadata read can lag this just-completed PUT and still
-         * serve the pre-write etag we matched on. Handing that stale
-         * etag back poisons every caller that stores it for a later
-         * If-Match write (the transaction commit then fails 412 with
-         * nobody else having written the file), so re-read a bounded
-         * number of times until the served etag moves past the matched
-         * one. A write whose etag genuinely does not change exhausts
-         * the bound and returns the last read unchanged.
-         */
-        for (let attempt = 0; attempt < POST_WRITE_ETAG_ATTEMPTS && read.etag === etag; attempt++) {
-            await driveLagWait(attempt + 1);
-            read = await readJsonFileContent<T>(
-                googleDriveOptions,
-                fileId
-            );
-        }
-    }
     return {
         content: read.content,
         etag: read.etag,
@@ -596,7 +632,7 @@ export async function readFolderById(
     folderPath: string
 ): Promise<DriveFileMetadata[]> {
     const query = "'" + folderId + "' in parents and trashed = false";
-    const listUrl = googleDriveOptions.apiEndpoint + '/drive/v3/files?fields=files(id,name,mimeType,trashed,parents)&q=' + encodeURIComponent(query) + driveSpaceQuerySuffix(googleDriveOptions);
+    const listUrl = googleDriveOptions.apiEndpoint + '/drive/v3/files?fields=files(id,name,mimeType,trashed,parents,createdTime)&q=' + encodeURIComponent(query) + driveSpaceQuerySuffix(googleDriveOptions);
     const listResponse = await fetch(listUrl, {
         method: 'GET',
         headers: {
