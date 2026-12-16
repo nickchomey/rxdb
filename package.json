@@ -57,6 +57,12 @@
       "import": "./dist/esm/index.js",
       "default": "./dist/esm/index.js"
     },
+    "./plugin-helpers": {
+      "types": "./dist/types/plugin-helpers.d.ts",
+      "require": "./dist/cjs/plugin-helpers.js",
+      "import": "./dist/esm/plugin-helpers.js",
+      "default": "./dist/esm/plugin-helpers.js"
+    },
     "./plugins/utils": {
       "types": "./dist/types/plugins/utils/index.d.ts",
       "require": "./dist/cjs/plugins/utils/index.js",
@@ -484,6 +490,7 @@
     "build:types": "npm run build:version && rimraf -rf --max-retries=3 ./dist/types && tsc --project ./config/tsconfig.types.json && cp -r ./src/types ./dist/types/types && node ./scripts/fix-types.mjs",
     "build": "npm run clear && npm run build:version && concurrently \"npm run build:cjs\" \"npm run build:esm\" \"npm run build:types\" \"npm run build:plugins\" && npm run build:dbviewer",
     "build:plugins": "node ./scripts/generate-plugins-package-json.mjs",
+    "prepare": "npm run build:cjs && npm run build:esm && npm run build:types && npm run build:plugins && npm run build:esm-bundled",
     "build:dbviewer": "node ./scripts/build-dbviewer.mjs",
     "build:flutter": "node ./scripts/build-flutter-bundle.mjs",
     "build:webpack": "npm run build && cross-env NODE_ENV=build webpack --config ./config/webpack.config.js",
@@ -555,6 +562,7 @@
     "custom-idle-queue": "5.0.2",
     "dexie": "4.4.2",
     "event-reduce-js": "8.0.0",
+    "flexsearch": "github:nickchomey/flexsearch#b6cd5db273a2421795e2df4a811783053ba1d330",
     "get-graphql-from-jsonschema": "8.1.0",
     "graphql": "17.1.0",
     "graphql-ws": "6.5.0",
