@@ -1,0 +1,6 @@
+{
+    "$schema": "./schema.json",
+    "text": "PERFORMANCE replication-google-drive init: `initDriveStructure` now takes the `docs` and `signaling` folder ids and the existing `rxdb.json`, transaction and WAL files from the single by-id root listing it already performed (one v2 metadata read each for etag and size) instead of re-walking the full folder path by name search for every folder ensure and re-creating every file through `createEmptyFile`; missing folders are ensured as children of the known root folder id and missing files are created as before, keeping the createFolder/createEmptyFile 409 and create-visibility semantics. A settled init on an existing structure drops from roughly 25 sequential requests to about 9, and the listing (trashed entries filtered out) also wins over a stale name-search id after a folder was deleted and recreated. Added a fetch-stub testcase covering the settled request count, the delete-and-recreate stale-id case and the fresh-create child ensures",
+    "links": [],
+    "priority": 7
+}
