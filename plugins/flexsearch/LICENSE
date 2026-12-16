@@ -1,0 +1,13 @@
+RxDB FlexSearch plugin — licence notice
+
+The FlexSearch plugin files in this package (the copies under
+dist/esm/plugins/flexsearch, dist/cjs/plugins/flexsearch,
+dist/types/plugins/flexsearch and dist/esm-bundled/plugins/flexsearch,
+and the stub in plugins/flexsearch) come from the owner's fork
+github.com/nickchomey/rxdb at c1ae8d5f8cf3d114d40b0743cf4ad8c96acfea14
+(branch origin/flexsearch, carried on the life-ledger branch) and are licensed under the Apache License,
+Version 2.0. The full licence text is the LICENSE.txt shipped in this
+package.
+
+The plugin's flexsearch dependency is consumed separately from
+github.com/nickchomey/flexsearch, which ships its own licence file.
