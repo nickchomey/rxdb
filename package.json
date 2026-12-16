@@ -585,7 +585,6 @@
     "mingo": "7.2.7",
     "nostr-tools": "2.26.1",
     "oblivious-set": "2.0.0",
-    "rxdb-premium": "16.21.1",
     "simple-peer": "9.11.1",
     "ws": "8.23.1",
     "z-schema": "12.9.0"
