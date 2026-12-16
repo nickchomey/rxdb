@@ -13,10 +13,6 @@ import { processWalFile } from './upstream.ts';
 
 export type DriveTransaction = {
     etag: string;
-    // Carried so the commit can prove the file still holds this
-    // transaction's marker before retrying a refused clear with a
-    // freshly read etag (see commitTransaction).
-    createdAtClientTime?: number;
 };
 export type TransactionFileContent = {
     createdAtClientTime: number;
@@ -70,8 +66,7 @@ export async function startTransactionTryOnce(
     }
 
     return {
-        etag: writeResult.etag,
-        createdAtClientTime: newTxContent.createdAtClientTime
+        etag: writeResult.etag
     };
 }
 
@@ -223,34 +218,12 @@ export async function commitTransaction(
     }
 
     const transaction: DriveTransaction = transactionInput as any;
-    let writeResult = await fillFileIfEtagMatches<TransactionFileContent>(
+    const writeResult = await fillFileIfEtagMatches<TransactionFileContent>(
         googleDriveOptions,
         init.transactionFile.fileId,
         transaction.etag,
         undefined
     );
-    // Fork hardening (ticket 21): a refused clear is not proof the
-    // lock was stolen - the etag stored at acquire time can itself be
-    // a stale snapshot. While the file still holds this transaction's
-    // own marker, nobody else owns the lock, so re-read the etag and
-    // retry the clear; a different or empty marker means the lock
-    // really was taken or cleared elsewhere and the GDR11 below
-    // stays the answer.
-    for (let attempt = 0; writeResult.status !== 200 && attempt < 3; attempt++) {
-        const current = await readJsonFileContent<TransactionFileContent>(
-            googleDriveOptions,
-            init.transactionFile.fileId
-        );
-        if (!current.content || current.content.createdAtClientTime !== transaction.createdAtClientTime) {
-            break;
-        }
-        writeResult = await fillFileIfEtagMatches<TransactionFileContent>(
-            googleDriveOptions,
-            init.transactionFile.fileId,
-            current.etag,
-            undefined
-        );
-    }
     if (writeResult.status !== 200) {
         throw newRxError('GDR11', {
             args: {
