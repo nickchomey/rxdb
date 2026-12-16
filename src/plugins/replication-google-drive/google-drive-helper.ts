@@ -52,7 +52,12 @@ export function driveSpaceQuerySuffix(
  * the first sync fails on a falsy assert while the created entry exists.
  */
 const CREATE_VISIBILITY_ATTEMPTS = 10;
-function createVisibilityWait(attempt: number) {
+/**
+ * Backoff shared by the create-visibility searches and the post-write
+ * etag re-read below: both wait out a Drive read view lagging a write
+ * that already succeeded (a just-created entry, a just-filled etag).
+ */
+function driveLagWait(attempt: number) {
     return new Promise<void>(resolve => setTimeout(resolve, Math.min(200 * attempt, 1000)));
 }
 /**
@@ -71,7 +76,7 @@ async function findFolderWithRetries(
         if (found) {
             return found;
         }
-        await createVisibilityWait(attempt + 1);
+        await driveLagWait(attempt + 1);
     }
     return found;
 }
@@ -255,7 +260,7 @@ export async function createEmptyFile(
         const data = await res.json();
         fileId = data.files?.[0]?.id;
         if (!fileId) {
-            await createVisibilityWait(attempt + 1);
+            await driveLagWait(attempt + 1);
         }
     }
     fileId = ensureNotFalsy(fileId ?? createdId);
@@ -371,7 +376,7 @@ export async function fillFileIfEtagMatches<T = any>(
          * the bound and returns the last read unchanged.
          */
         for (let attempt = 0; attempt < POST_WRITE_ETAG_ATTEMPTS && read.etag === etag; attempt++) {
-            await createVisibilityWait(attempt + 1);
+            await driveLagWait(attempt + 1);
             read = await readJsonFileContent<T>(
                 googleDriveOptions,
                 fileId
