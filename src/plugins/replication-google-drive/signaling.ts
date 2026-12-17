@@ -64,6 +64,61 @@ const MAX_BACKOFF_STEP_ID = BACKOFF_STEPS.length - 1;
 
 export type SIGNAL = 'RESYNC' | 'NEW_PEER';
 
+/**
+ * The one shared polling loop for every SignalingState in this
+ * process (ticket 77): the collections of one vault each keep their
+ * own signaling folder and their own processNewMessages path, but
+ * they no longer each run a backoff timer. The loop ticks all
+ * registered states on one shared backoff schedule — a message in
+ * any folder still resyncs only its own state, and the per-folder
+ * listing count is unchanged; what is shared is the timer and the
+ * wake-up path, so fifteen collection streams no longer keep
+ * fifteen independent polling loops alive. A state whose messages
+ * keep arriving resets the shared step through resetReadLoop, which
+ * only makes the shared tick sooner for every state.
+ */
+const pollingStates = new Set<SignalingState>();
+let sharedBackoffStepId = 0;
+let sharedSkipBackoff: (() => void) | undefined;
+let sharedPollLoopRunning = false;
+
+function wakeSharedPollLoop() {
+    if (sharedSkipBackoff) {
+        sharedSkipBackoff();
+    }
+}
+
+function registerPollingState(state: SignalingState) {
+    pollingStates.add(state);
+    // A fresh state polls fast at first, as it did with its own
+    // loop: reset the shared schedule and wake the loop (an idle
+    // loop may be sleeping at the maximum step, which would starve
+    // the newcomer's first polls for minutes).
+    sharedBackoffStepId = 0;
+    wakeSharedPollLoop();
+    if (sharedPollLoopRunning) {
+        return;
+    }
+    sharedPollLoopRunning = true;
+    (async () => {
+        while (pollingStates.size > 0) {
+            const time = BACKOFF_STEPS[sharedBackoffStepId];
+            await Promise.all(
+                Array.from(pollingStates).map(state => state.processNewMessages().catch(() => { }))
+            );
+            const skippable = promiseWaitSkippable(time);
+            sharedSkipBackoff = skippable.skip;
+            await skippable.promise;
+            sharedBackoffStepId = sharedBackoffStepId + 1;
+            if (sharedBackoffStepId > MAX_BACKOFF_STEP_ID) {
+                sharedBackoffStepId = MAX_BACKOFF_STEP_ID;
+            }
+        }
+        sharedPollLoopRunning = false;
+        sharedBackoffStepId = 0;
+    })();
+}
+
 export class SignalingState {
     public readonly sessionId = randomToken(12);
     public readonly processedMessageIds = new Set<string>();
@@ -79,8 +134,6 @@ export class SignalingState {
     public peerBySenderId = new Map<string, SimplePeerInstance>();
 
     private processQueue: Promise<any> = PROMISE_RESOLVE_VOID;
-    private backoffStepId = 0;
-    private skipBackoffTime?: () => void;
 
     /**
      * When this state was created, and whether its first poll has
@@ -145,20 +198,8 @@ export class SignalingState {
             document.addEventListener('visibilitychange', this.resetReaderFn);
         }
 
-        // start processing loop
-        (async () => {
-            while (!this.closed) {
-                const time = BACKOFF_STEPS[this.backoffStepId];
-                await this.processNewMessages();
-                const skippable = promiseWaitSkippable(time);
-                this.skipBackoffTime = skippable.skip;
-                await skippable.promise;
-                this.backoffStepId = this.backoffStepId + 1;
-                if (this.backoffStepId > MAX_BACKOFF_STEP_ID) {
-                    this.backoffStepId = MAX_BACKOFF_STEP_ID;
-                }
-            }
-        })();
+        // Join the one shared polling loop (see registerPollingState).
+        registerPollingState(this);
     }
 
     async sendMessage(data: any) {
@@ -191,10 +232,8 @@ export class SignalingState {
 
     async resetReadLoop() {
         await this.processNewMessages();
-        this.backoffStepId = 0;
-        if (this.skipBackoffTime) {
-            this.skipBackoffTime();
-        }
+        sharedBackoffStepId = 0;
+        wakeSharedPollLoop();
     }
 
     async processNewMessages() {
@@ -348,11 +387,11 @@ export class SignalingState {
 
     close() {
         this.closed = true;
-        // Abort a pending backoff wait so the polling loop wakes,
-        // re-checks `closed` and exits instead of sleeping on.
-        if (this.skipBackoffTime) {
-            this.skipBackoffTime();
-        }
+        pollingStates.delete(this);
+        // Abort a pending backoff wait so the shared polling loop
+        // wakes, drops this state and exits when none remain
+        // instead of sleeping on.
+        wakeSharedPollLoop();
         if (typeof window !== 'undefined') {
             window.removeEventListener('online', this.resetReaderFn);
         } else if (typeof (globalThis as any).removeEventListener === 'function') {
